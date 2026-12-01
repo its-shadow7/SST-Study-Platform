@@ -2,21 +2,35 @@
 import hashlib
 import logging
 import os
+import threading
 import time
 from collections import defaultdict
-from typing import Optional
+from typing import Any, List
 from fastapi import HTTPException, Request, status
 
 from api.core.config import settings
 from api.core.upstash import (
     is_upstash_configured,
-    post_upstash_pipeline_async,
-    post_upstash_pipeline_sync,
+    post_upstash_command_async,
+    post_upstash_command_sync,
 )
 
 logger = logging.getLogger("api.core.rate_limiter")
 
 _local_rate_limit_store = defaultdict(list)
+_local_rate_limit_lock = threading.Lock()
+
+# Atomic Redis Lua sliding-window check-and-insert: only adds timestamp if under limit.
+_SLIDING_WINDOW_LUA_SCRIPT = """
+redis.call("ZREMRANGEBYSCORE", KEYS[1], "0", ARGV[1])
+local count = redis.call("ZCARD", KEYS[1])
+if count >= tonumber(ARGV[2]) then
+    return 0
+end
+redis.call("ZADD", KEYS[1], ARGV[3], ARGV[4])
+redis.call("EXPIRE", KEYS[1], tonumber(ARGV[5]))
+return 1
+""".strip()
 
 
 def _is_production() -> bool:
@@ -34,49 +48,49 @@ def get_client_ip(request: Request) -> str:
     return request.client.host if request.client else "127.0.0.1"
 
 
-def _build_sliding_window_commands(key: str, max_requests: int, window_seconds: int) -> list[list[str]]:
+def _build_sliding_window_eval_command(key: str, max_requests: int, window_seconds: int) -> List[Any]:
     now_ts = int(time.time() * 1000)
     window_start = now_ts - (window_seconds * 1000)
+    member = f"{now_ts}:{time.time_ns()}"
     return [
-        ["ZREMRANGEBYSCORE", key, "0", str(window_start)],
-        ["ZCARD", key],
-        ["ZADD", key, str(now_ts), f"{now_ts}:{time.time_ns()}"],
-        ["EXPIRE", key, str(window_seconds + 5)],
+        "EVAL",
+        _SLIDING_WINDOW_LUA_SCRIPT,
+        1,
+        key,
+        str(window_start),
+        str(max_requests),
+        str(now_ts),
+        member,
+        str(window_seconds + 5),
     ]
 
 
-def _evaluate_pipeline_count(data: list, max_requests: int) -> bool:
-    if not data:
-        return True
-    current_count = data[1].get("result", 0) if len(data) > 1 and isinstance(data[1], dict) else 0
-    return current_count < max_requests
-
-
 async def check_upstash_rate_limit_async(key: str, max_requests: int, window_seconds: int) -> bool:
-    commands = _build_sliding_window_commands(key, max_requests, window_seconds)
-    data = await post_upstash_pipeline_async(commands)
-    return _evaluate_pipeline_count(data, max_requests)
+    command = _build_sliding_window_eval_command(key, max_requests, window_seconds)
+    result = await post_upstash_command_async(command)
+    return int(result) == 1 if result is not None else False
 
 
 def check_upstash_rate_limit(key: str, max_requests: int, window_seconds: int) -> bool:
-    commands = _build_sliding_window_commands(key, max_requests, window_seconds)
-    data = post_upstash_pipeline_sync(commands)
-    return _evaluate_pipeline_count(data, max_requests)
+    command = _build_sliding_window_eval_command(key, max_requests, window_seconds)
+    result = post_upstash_command_sync(command)
+    return int(result) == 1 if result is not None else False
 
 
 def check_in_memory_rate_limit(key: str, max_requests: int, window_seconds: int) -> bool:
-    """Sliding window limiter in memory for local development."""
+    """Thread-safe sliding window limiter in memory for local development."""
     now = time.time()
     cutoff = now - window_seconds
 
-    timestamps = [ts for ts in _local_rate_limit_store[key] if ts > cutoff]
-    if len(timestamps) >= max_requests:
-        _local_rate_limit_store[key] = timestamps
-        return False
+    with _local_rate_limit_lock:
+        timestamps = [ts for ts in _local_rate_limit_store[key] if ts > cutoff]
+        if len(timestamps) >= max_requests:
+            _local_rate_limit_store[key] = timestamps
+            return False
 
-    timestamps.append(now)
-    _local_rate_limit_store[key] = timestamps
-    return True
+        timestamps.append(now)
+        _local_rate_limit_store[key] = timestamps
+        return True
 
 
 async def enforce_rate_limit(

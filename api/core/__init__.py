@@ -17,7 +17,14 @@ from api.core.security import (
     is_special_email,
     is_dev_mock_login_allowed
 )
-from api.core.dependencies import get_current_student, require_roles, require_moderator, get_db_or_fail
+from api.core.dependencies import (
+    get_current_student,
+    get_db_or_fail,
+    get_user_max_allowed_term,
+    require_moderator,
+    require_note_access,
+    require_roles,
+)
 from api.core.rate_limiter import check_rate_limit, get_client_ip
 
 __all__ = [
@@ -43,6 +50,8 @@ __all__ = [
     "get_current_student",
     "require_roles",
     "require_moderator",
+    "get_user_max_allowed_term",
+    "require_note_access",
     "get_db_or_fail",
     "check_rate_limit",
     "get_client_ip"

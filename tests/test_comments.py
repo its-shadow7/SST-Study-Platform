@@ -14,10 +14,34 @@ def setup_test_env(monkeypatch):
     in_memory_store.users.clear()
     in_memory_store.sub_to_id.clear()
     in_memory_store.username_to_id.clear()
-    # Clean up test comments in MongoDB if connected
+    for stale_id in [nid for nid in in_memory_store.notes if nid.startswith("test-note-")]:
+        in_memory_store.delete_note(stale_id)
+    # Clean up test comments & notes in MongoDB if connected
     db = get_mongo_db()
     if db is not None:
         db.comments.delete_many({"note_id": {"$regex": "^test-note-"}})
+        db.notes.delete_many({"note_id": {"$regex": "^test-note-"}})
+
+
+def _new_test_note(term_number: int = 1, approval_status: str = "approved") -> str:
+    note_id = f"test-note-{uuid.uuid4().hex[:8]}"
+    payload = {
+        "schema_version": 1,
+        "note_id": note_id,
+        "term": f"Term {term_number}",
+        "term_number": term_number,
+        "subject_code": "TST",
+        "topic_title": f"Test Note {note_id}",
+        "summary": "Fixture note for comment tests",
+        "sections": [],
+        "approval_status": approval_status,
+        "last_updated": "2026-10-27T00:00:00Z",
+    }
+    in_memory_store.save_note(payload)
+    db = get_mongo_db()
+    if db is not None:
+        db.notes.update_one({"note_id": note_id}, {"$set": payload}, upsert=True)
+    return note_id
 
 def _login(client: TestClient, email: str = "alice.25bcs10001@sst.scaler.com"):
     resp = client.post("/api/auth/google", json={"id_token": f"mock:{email}"})
@@ -44,7 +68,7 @@ def test_comments_endpoints_require_jwt():
 def test_comments_create_get_and_lookup():
     client = TestClient(app)
     csrf, user_id = _login(client, f"alice_{uuid.uuid4().hex[:6]}@sst.scaler.com")
-    note_id = f"test-note-{uuid.uuid4().hex[:8]}"
+    note_id = _new_test_note()
 
     # Set avatar and bio in settings
     up_res = client.patch(
@@ -80,7 +104,7 @@ def test_comments_create_get_and_lookup():
 def test_comments_xss_sanitization():
     client = TestClient(app)
     csrf, _ = _login(client, f"sec_{uuid.uuid4().hex[:6]}@sst.scaler.com")
-    note_id = f"test-note-{uuid.uuid4().hex[:8]}"
+    note_id = _new_test_note()
 
     payload = {
         "content": "Check this: <script>alert('xss')</script><img src=x onerror=alert(1)> and javascript:void(0)"
@@ -99,7 +123,7 @@ def test_comments_xss_sanitization():
 def test_comments_rate_limit_10_per_minute():
     client = TestClient(app)
     csrf, _ = _login(client, f"spammer.{uuid.uuid4().hex[:6]}@sst.scaler.com")
-    note_id = f"test-note-{uuid.uuid4().hex[:8]}"
+    note_id = _new_test_note()
 
     # 10 allowed
     for i in range(10):
@@ -126,7 +150,7 @@ def test_delete_comment_author_enforcement():
 
     bob_client = TestClient(app)
     bob_csrf, _ = _login(bob_client, f"bob.{uuid.uuid4().hex[:6]}@sst.scaler.com")
-    note_id = f"test-note-{uuid.uuid4().hex[:8]}"
+    note_id = _new_test_note()
 
     # Alice creates a comment
     post_res = alice_client.post(
@@ -165,7 +189,7 @@ def test_threaded_comments_and_parent_redaction():
 
     bob_client = TestClient(app)
     bob_csrf, _ = _login(bob_client, f"bob.{uuid.uuid4().hex[:6]}@sst.scaler.com")
-    note_id = f"test-note-{uuid.uuid4().hex[:8]}"
+    note_id = _new_test_note()
 
     # Alice posts parent comment
     res1 = alice_client.post(
@@ -207,7 +231,7 @@ def test_reddit_style_voting_3_state():
 
     bob_client = TestClient(app)
     bob_csrf, bob_id = _login(bob_client, f"bob.{uuid.uuid4().hex[:6]}@sst.scaler.com")
-    note_id = f"test-note-{uuid.uuid4().hex[:8]}"
+    note_id = _new_test_note()
 
     post_res = alice_client.post(
         f"/api/notes/{note_id}/comments",
@@ -283,7 +307,7 @@ def test_sorting_newest_and_top():
     client2 = TestClient(app)
     csrf2, _ = _login(client2, f"user2.{uuid.uuid4().hex[:6]}@sst.scaler.com")
 
-    note_id = f"test-note-{uuid.uuid4().hex[:8]}"
+    note_id = _new_test_note()
 
     # Post Comment A
     res_a = client1.post(
@@ -324,7 +348,7 @@ def test_sorting_newest_and_top():
 def test_content_moderation_flags_violation(monkeypatch):
     client = TestClient(app)
     csrf, _ = _login(client, f"mod_{uuid.uuid4().hex[:6]}@sst.scaler.com")
-    note_id = f"test-note-{uuid.uuid4().hex[:8]}"
+    note_id = _new_test_note()
 
     import httpx
 
@@ -423,7 +447,7 @@ def test_comment_reporting_pipeline():
     charlie_client = TestClient(app)
     charlie_csrf, charlie_id = _login(charlie_client, f"charlie.{suffix}.25bcs10003@sst.scaler.com")
 
-    note_id = f"test-note-{uuid.uuid4().hex[:8]}"
+    note_id = _new_test_note()
 
     # Alice posts comment
     post_res = alice_client.post(
@@ -497,7 +521,7 @@ def test_moderation_queue_rbac_and_resolution():
     assert student_queue_res.status_code == 403
 
     # Student posts a comment and reports it
-    note_id = f"test-note-{uuid.uuid4().hex[:8]}"
+    note_id = _new_test_note()
     post_res = student_client.post(
         f"/api/notes/{note_id}/comments",
         json={"content": "Content needing mod review"},
@@ -602,6 +626,100 @@ def test_comment_sanitization_adversarial_xss():
     s6 = sanitize_comment_content("**Bold Title** and `code_snippet()`")
     assert "**Bold Title**" in s6
     assert "`code_snippet()`" in s6
+
+
+def test_comments_reject_nonexistent_term_locked_and_draft_notes():
+    """Comment endpoints must enforce note existence, term eligibility, and publication status."""
+    y1_client = TestClient(app)
+    y1_csrf, _ = _login(y1_client, f"y1.{uuid.uuid4().hex[:6]}.26bcs1001@sst.scaler.com")
+
+    y2_client = TestClient(app)
+    y2_csrf, _ = _login(y2_client, f"y2.{uuid.uuid4().hex[:6]}.25bcs1002@sst.scaler.com")
+
+    mod_client = TestClient(app)
+    mod_csrf, mod_id = _login(mod_client, f"mod.{uuid.uuid4().hex[:6]}.25bcs1003@sst.scaler.com")
+    in_memory_store.users[mod_id]["role"] = "moderator"
+
+    # 1. Missing note -> 404 on GET and POST
+    missing_id = f"test-note-missing-{uuid.uuid4().hex[:6]}"
+    assert y1_client.get(f"/api/notes/{missing_id}/comments").status_code == 404
+    assert y1_client.post(
+        f"/api/notes/{missing_id}/comments",
+        json={"content": "Should fail"},
+        headers={"x-csrf-token": y1_csrf},
+    ).status_code == 404
+
+    # 2. Term 5 approved note -> Year 2 can comment/read, Year 1 is blocked with 403 across actions
+    t5_note_id = _new_test_note(term_number=5, approval_status="approved")
+    seed_comment = y2_client.post(
+        f"/api/notes/{t5_note_id}/comments",
+        json={"content": "Year 2 discussion"},
+        headers={"x-csrf-token": y2_csrf},
+    )
+    assert seed_comment.status_code == 201
+    t5_comment_id = seed_comment.json()["id"]
+
+    assert y1_client.get(f"/api/notes/{t5_note_id}/comments").status_code == 403
+    assert y1_client.post(
+        f"/api/notes/{t5_note_id}/comments",
+        json={"content": "Bypass term gate"},
+        headers={"x-csrf-token": y1_csrf},
+    ).status_code == 403
+    assert y1_client.post(
+        f"/api/comments/{t5_comment_id}/vote",
+        json={"action": "upvote"},
+        headers={"x-csrf-token": y1_csrf},
+    ).status_code == 403
+    assert y1_client.post(
+        f"/api/comments/{t5_comment_id}/report",
+        json={"reason": "Spam"},
+        headers={"x-csrf-token": y1_csrf},
+    ).status_code == 403
+    assert y1_client.delete(
+        f"/api/comments/{t5_comment_id}",
+        headers={"x-csrf-token": y1_csrf},
+    ).status_code == 403
+
+    # 3. Unpublished draft note -> regular student blocked with 403, moderator allowed
+    draft_note_id = _new_test_note(term_number=1, approval_status="draft")
+    assert y1_client.get(f"/api/notes/{draft_note_id}/comments").status_code == 403
+    assert y1_client.post(
+        f"/api/notes/{draft_note_id}/comments",
+        json={"content": "Commenting on unpublished draft"},
+        headers={"x-csrf-token": y1_csrf},
+    ).status_code == 403
+    assert mod_client.get(f"/api/notes/{draft_note_id}/comments").status_code == 200
+    assert mod_client.post(
+        f"/api/notes/{draft_note_id}/comments",
+        json={"content": "Moderator review note"},
+        headers={"x-csrf-token": mod_csrf},
+    ).status_code == 201
+
+
+def test_comments_reject_cross_note_parent_reply():
+    """Replying under note B to a parent_id belonging to note A must fail with 400 Bad Request."""
+    client = TestClient(app)
+    csrf, _ = _login(client, f"reply.{uuid.uuid4().hex[:6]}.25bcs1004@sst.scaler.com")
+
+    note_a = _new_test_note(term_number=1)
+    note_b = _new_test_note(term_number=1)
+
+    parent_res = client.post(
+        f"/api/notes/{note_a}/comments",
+        json={"content": "Parent comment on note A"},
+        headers={"x-csrf-token": csrf},
+    )
+    assert parent_res.status_code == 201
+    parent_id = parent_res.json()["id"]
+
+    cross_reply = client.post(
+        f"/api/notes/{note_b}/comments",
+        json={"content": "Cross-note orphan reply", "parent_id": parent_id},
+        headers={"x-csrf-token": csrf},
+    )
+    assert cross_reply.status_code == 400
+    assert "different" in cross_reply.json()["message"].lower() or "belong" in cross_reply.json()["message"].lower()
+    assert client.get(f"/api/notes/{note_b}/comments").json()["total"] == 0
 
 
 

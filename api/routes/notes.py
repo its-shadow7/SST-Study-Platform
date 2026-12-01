@@ -4,30 +4,19 @@ from typing import List
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from api.core.config import settings
-from api.core.dependencies import get_current_student, require_moderator
-from api.core.security import extract_batch_info, is_special_email, validate_csrf
+from api.core.dependencies import (
+    get_current_student,
+    get_user_max_allowed_term,
+    require_moderator,
+    require_note_access,
+)
+from api.core.security import validate_csrf
 from api.repositories import RepositoryBundle, get_repositories
-from api.schemas.note import NoteDocument, NoteIndexItem, NoteUpsertRequest, extract_term_number
+from api.schemas.note import NoteDocument, NoteIndexItem, NoteUpsertRequest
 
 logger = logging.getLogger("api.routes.notes")
 
 router = APIRouter(prefix="/api/notes", tags=["Notes"])
-
-
-def _get_user_max_allowed_term(user: dict) -> int:
-    """Calculates max allowed curriculum term for user, with moderator/admin full bypass."""
-    role = user.get("role", "student")
-    if role in ("moderator", "admin"):
-        return settings.TOTAL_TERMS
-
-    email = user.get("email", "")
-    if is_special_email(email):
-        return settings.TOTAL_TERMS
-
-    batch_info = extract_batch_info(email)
-    if batch_info and "max_allowed_term" in batch_info:
-        return batch_info["max_allowed_term"]
-    return settings.TERMS_PER_YEAR
 
 
 @router.get("", response_model=List[NoteIndexItem])
@@ -39,7 +28,7 @@ async def list_notes(
     """Returns catalogue index of available course notes filtered by student's active term eligibility."""
     is_elevated = user.get("role") in ("moderator", "admin")
     can_include_drafts = include_drafts and is_elevated
-    max_term = None if is_elevated else _get_user_max_allowed_term(user)
+    max_term = None if is_elevated else get_user_max_allowed_term(user)
 
     items = repos.notes.list_notes(
         max_allowed_term=max_term,
@@ -55,32 +44,7 @@ async def get_note_by_id(
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     """Fetches complete lecture note by note_id with term and draft gating."""
-    is_elevated = user.get("role") in ("moderator", "admin")
-    max_term = _get_user_max_allowed_term(user)
-
-    doc = repos.notes.get_by_id(note_id)
-    if not doc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Lecture note '{note_id}' not found.",
-        )
-
-    term_num = doc.get("term_number") or extract_term_number(doc.get("term", ""))
-    approval_status = doc.get("approval_status", "approved")
-
-    if not is_elevated and term_num > max_term:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Access denied: Term {term_num} notes are beyond your current academic year (up to Term {max_term}).",
-        )
-
-    if not is_elevated and approval_status != "approved":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Access denied: Lecture note '{note_id}' is currently unpublished.",
-        )
-
-    doc["term_number"] = term_num
+    doc = require_note_access(note_id, user, repos)
     return NoteDocument(**doc)
 
 

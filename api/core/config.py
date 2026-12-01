@@ -1,6 +1,7 @@
 import base64
 import os
 from typing import List, Optional
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
@@ -96,20 +97,41 @@ class Settings(BaseModel):
             return None
         return base64.b64decode(self.JWT_PUBLIC_KEY_B64)
 
+    @property
+    def is_production(self) -> bool:
+        return (
+            self.ENVIRONMENT.lower() == "production"
+            or os.getenv("VERCEL_ENV", "").lower() == "production"
+        )
+
     def validate_production_invariants(self) -> List[str]:
-        """Returns list of missing critical settings when running in production."""
-        env = self.ENVIRONMENT.lower()
-        if env != "production" and os.getenv("VERCEL_ENV", "").lower() != "production":
+        """Returns list of missing or unsafe settings when running in production."""
+        if not self.is_production:
             return []
         missing = []
-        if not self.JWT_PRIVATE_KEY_B64 or not self.JWT_PUBLIC_KEY_B64:
+        if not self.JWT_PRIVATE_KEY_B64.strip() or not self.JWT_PUBLIC_KEY_B64.strip():
             missing.append("JWT_PRIVATE_KEY_B64/JWT_PUBLIC_KEY_B64")
-        if not self.MONGODB_URI:
+        if not self.MONGODB_URI.strip():
             missing.append("MONGODB_URI")
-        if not self.UPSTASH_REDIS_REST_URL or not self.UPSTASH_REDIS_REST_TOKEN:
+        if not self.UPSTASH_REDIS_REST_URL.strip() or not self.UPSTASH_REDIS_REST_TOKEN.strip():
             missing.append("UPSTASH_REDIS_REST_URL/UPSTASH_REDIS_REST_TOKEN")
-        if not self.GOOGLE_CLIENT_ID:
+        if not self.GOOGLE_CLIENT_ID.strip():
             missing.append("GOOGLE_CLIENT_ID")
+        if not self.COOKIE_SECURE:
+            missing.append("COOKIE_SECURE (must be true in production)")
+        if self.ALLOW_DEV_MOCK_LOGIN:
+            missing.append("ALLOW_DEV_MOCK_LOGIN (must be false in production)")
+
+        origin = (self.APP_ORIGIN or "").strip()
+        parsed_origin = urlparse(origin)
+        origin_host = (parsed_origin.hostname or "").lower()
+        if (
+            not origin
+            or parsed_origin.scheme not in ("http", "https")
+            or not origin_host
+            or origin_host in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
+        ):
+            missing.append("APP_ORIGIN (must be a non-localhost origin in production)")
         return missing
 
     @classmethod

@@ -6,7 +6,7 @@ interface AuthContextType {
   user: User | null;
   loading: boolean;
   error: string | null;
-  loginWithGoogle: (idToken: string) => Promise<void>;
+  loginWithGoogle: (idToken: string, nonce?: string) => Promise<void>;
   loginDevMock: (email?: string) => Promise<void>;
   logout: () => Promise<void>;
   deleteAccount: () => Promise<void>;
@@ -58,11 +58,15 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     void initAuth();
   }, []);
 
-  const loginWithGoogle = async (idToken: string) => {
+  const loginWithGoogle = async (idToken: string, nonce?: string) => {
     try {
       setLoading(true);
       setError(null);
-      const res = await api.post<{ user: User; csrf_token: string }>('/api/auth/google', { id_token: idToken });
+      const payload: { id_token: string; nonce?: string } = { id_token: idToken };
+      if (nonce) {
+        payload.nonce = nonce;
+      }
+      const res = await api.post<{ user: User; csrf_token: string }>('/api/auth/google', payload);
       setUser(res.user);
       setCsrfToken(res.csrf_token);
     } catch (err: any) {

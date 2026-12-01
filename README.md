@@ -64,14 +64,14 @@ A modern, high-performance academic platform engineered for undergraduate comput
 │   └── requirements.txt      # Python dependencies
 ├── content/
 │   └── fixtures/             # 31 course lecture note JSON seed files
-├── docs/                     # Extended technical architecture & historical docs
+├── docs/                     # Learning guide, architecture docs & historical overview
 ├── scripts/
 │   ├── dev.js                # Concurrent local backend + frontend dev runner
 │   ├── seed_db.py            # MongoDB Atlas database seeder
 │   ├── clean_db.py           # Test database cleanup script
 │   ├── set_role.py           # User role management CLI (student/moderator/admin)
 │   └── generate_keys.py      # Asymmetric RS256 keypair generator
-├── tests/                    # 50 Pytest integration, security, and architecture tests (InMemory by default)
+├── tests/                    # 62 Pytest integration, security, and architecture tests (InMemory by default)
 ├── web/                      # React 19 + TypeScript web application
 ├── .github/workflows/ci.yml  # Automated CI build and test pipeline
 ├── vercel.json               # Serverless edge routing & deployment config
@@ -156,7 +156,7 @@ python scripts/seed_db.py
 The platform includes a test suite covering authentication, domain enforcement, CSRF protection, rate limiting, and RBAC:
 
 ```bash
-# Run all 50 automated backend tests (isolated in-memory by default; set RUN_LIVE_DB_TESTS=1 for Atlas)
+# Run all 62 automated backend tests (isolated in-memory by default; set RUN_LIVE_DB_TESTS=1 for Atlas)
 pytest tests/ -v
 ```
 

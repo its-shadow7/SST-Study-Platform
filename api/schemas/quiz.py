@@ -16,9 +16,6 @@ class SaveQuizAttemptRequest(BaseModel):
         False,
         description="Whether the entire quiz has been submitted/completed"
     )
-    score: int = Field(0, description="Total correct questions")
-    total_questions: int = Field(0, description="Total questions in the quiz")
-    percentage: int = Field(0, description="Accuracy percentage (0-100)")
 
 
 class QuizAttemptResponse(BaseModel):

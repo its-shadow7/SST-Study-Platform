@@ -1,8 +1,9 @@
 import logging
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
-from api.core.dependencies import get_current_student
+from api.core.dependencies import get_current_student, require_note_access
 from api.core.rate_limiter import enforce_rate_limit
+from api.core.security import validate_csrf
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.scratchpad import (
     ScratchpadResponse,
@@ -40,7 +41,8 @@ async def get_scratchpad(
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    clean_note_id = note_id.lower().strip()
+    note = require_note_access(note_id, user, repos)
+    clean_note_id = note["note_id"]
     user_id = user["user_id"]
     doc = repos.scratchpads.get(user_id, clean_note_id)
     if not doc:
@@ -64,10 +66,13 @@ async def get_scratchpad(
 async def save_scratchpad(
     note_id: str,
     body: UpdateScratchpadRequest,
+    request: Request,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    clean_note_id = note_id.lower().strip()
+    validate_csrf(request)
+    note = require_note_access(note_id, user, repos)
+    clean_note_id = note["note_id"]
     user_id = user["user_id"]
     await check_scratchpad_rate_limit(user_id)
 

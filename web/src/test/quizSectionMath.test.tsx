@@ -2,6 +2,7 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { QuizSection } from '@/components/QuizSection';
+import { api } from '@/services/apiClient';
 import { Quiz } from '@/types/note';
 
 // Mock AuthContext
@@ -156,5 +157,12 @@ describe('QuizSection LaTeX Math Rendering Acceptance Test', () => {
     // Verify that the audit section renders KaTeX elements for question, answers, and explanation
     const auditKatex = container.querySelectorAll('.katex');
     expect(auditKatex.length).toBeGreaterThan(0);
+
+    // Verify client submits only answers/checked state and never client-computed score fields
+    expect(api.put).toHaveBeenLastCalledWith('/api/notes/cml-t5-l09/quiz/attempt', {
+      selected_answers: { 'q-cml-l09-04': ['opt-2'] },
+      checked_questions: { 'q-cml-l09-04': true },
+      is_completed: true,
+    });
   });
 });

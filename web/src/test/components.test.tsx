@@ -38,12 +38,13 @@ const mockUser = {
 
 let currentMockUser: any = mockUser;
 let currentMockAuthLoading = false;
+const mockLoginWithGoogle = vi.fn();
 
 vi.mock('@/context/AuthContext', () => ({
   useAuth: () => ({
     user: currentMockUser,
     loading: currentMockAuthLoading,
-    loginWithGoogle: vi.fn(),
+    loginWithGoogle: mockLoginWithGoogle,
     logout: vi.fn(),
     refreshSession: vi.fn(),
   }),
@@ -347,5 +348,74 @@ describe('Frontend Component Acceptance Suite', () => {
       '/api/comments/cmt-vote-1/vote',
       { action: 'upvote' }
     );
+  });
+
+  // 8. Google Sign-In OAuth Nonce Integration Test
+  it('fetches a one-time nonce, configures GIS, and forwards credential + nonce', async () => {
+    const { GoogleSignInButton, _resetGoogleSignInStateForTest } = await import(
+      '@/components/GoogleSignInButton'
+    );
+    _resetGoogleSignInStateForTest();
+    vi.stubEnv('VITE_GOOGLE_CLIENT_ID', 'test-google-client-id.apps.googleusercontent.com');
+
+    let registeredCallback: ((resp: any) => Promise<void>) | null = null;
+    const initMock = vi.fn((opts: any) => {
+      registeredCallback = opts.callback;
+    });
+    const renderMock = vi.fn();
+    (window as any).google = {
+      accounts: {
+        id: {
+          initialize: initMock,
+          renderButton: renderMock,
+          prompt: vi.fn(),
+        },
+      },
+    };
+
+    const getSpy = vi
+      .spyOn(api, 'get')
+      .mockResolvedValueOnce({ nonce: 'server-nonce-1' })
+      .mockResolvedValueOnce({ nonce: 'server-nonce-2' });
+
+    mockLoginWithGoogle.mockRejectedValueOnce(new Error('Domain rejected')).mockResolvedValueOnce(undefined);
+
+    render(<GoogleSignInButton />);
+
+    await waitFor(() => {
+      expect(initMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          client_id: 'test-google-client-id.apps.googleusercontent.com',
+          nonce: 'server-nonce-1',
+        })
+      );
+    });
+    expect(getSpy).toHaveBeenCalledWith('/api/auth/nonce');
+    expect(renderMock).toHaveBeenCalled();
+
+    // Simulate failed first sign-in -> consumes nonce-1 and automatically arms nonce-2
+    await act(async () => {
+      await registeredCallback?.({ credential: 'fake-google-jwt-1' });
+      await Promise.resolve();
+    });
+    expect(mockLoginWithGoogle).toHaveBeenNthCalledWith(1, 'fake-google-jwt-1', 'server-nonce-1');
+
+    await waitFor(() => {
+      expect(initMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          nonce: 'server-nonce-2',
+        })
+      );
+    });
+
+    // Retry uses freshly issued nonce-2
+    await act(async () => {
+      await registeredCallback?.({ credential: 'fake-google-jwt-2' });
+    });
+    expect(mockLoginWithGoogle).toHaveBeenNthCalledWith(2, 'fake-google-jwt-2', 'server-nonce-2');
+
+    vi.unstubAllEnvs();
+    delete (window as any).google;
+    _resetGoogleSignInStateForTest();
   });
 });

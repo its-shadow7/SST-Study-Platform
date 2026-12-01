@@ -257,3 +257,194 @@ def test_moderator_note_crud_lifecycle_and_csrf_protection(client):
     # Verify note is deleted
     get_del = client.get("/api/notes/studio-test-lecture-01", cookies=admin_cookies)
     assert get_del.status_code == 404
+
+
+def test_note_access_enforced_across_quizzes_bookmarks_and_legacy_routes(client):
+    """
+    Quizzes, bookmarks, and legacy /data/notes* endpoints must enforce the same
+    note existence, term progression, and publication restrictions as /api/notes.
+    """
+    in_memory_store.save_note({
+        "note_id": "test-t5-quiz-gate",
+        "term": "Term 5",
+        "term_number": 5,
+        "subject_code": "DL",
+        "topic_title": "Term 5 Note",
+        "summary": "Term 5 gated test note",
+        "sections": [],
+        "approval_status": "approved",
+        "last_updated": "2026-10-27T00:00:00Z",
+    })
+    in_memory_store.save_note({
+        "note_id": "test-t1-draft-gate",
+        "term": "Term 1",
+        "term_number": 1,
+        "subject_code": "CS",
+        "topic_title": "Unpublished Draft Note",
+        "summary": "Draft gated test note",
+        "sections": [],
+        "approval_status": "draft",
+        "last_updated": "2026-10-27T00:00:00Z",
+    })
+
+    try:
+        y1_login = client.post("/api/auth/google", json={"id_token": "mock:student.26bcs777@sst.scaler.com"})
+        assert y1_login.status_code == 200
+        y1_cookies = y1_login.cookies
+        y1_csrf = y1_login.json()["csrf_token"]
+
+        quiz_payload = {
+            "selected_answers": {},
+            "checked_questions": {},
+            "is_completed": False,
+        }
+
+        # Year 1 blocked on Term 5 note & unpublished draft note across all note-scoped routes
+        for restricted_id in ("test-t5-quiz-gate", "test-t1-draft-gate"):
+            assert client.get(f"/api/notes/{restricted_id}/quiz/attempt", cookies=y1_cookies).status_code == 403
+            assert client.put(
+                f"/api/notes/{restricted_id}/quiz/attempt",
+                json=quiz_payload,
+                cookies=y1_cookies,
+                headers={"x-csrf-token": y1_csrf},
+            ).status_code == 403
+            assert client.delete(
+                f"/api/notes/{restricted_id}/quiz/attempt",
+                cookies=y1_cookies,
+                headers={"x-csrf-token": y1_csrf},
+            ).status_code == 403
+            assert client.put(
+                f"/api/bookmarks/{restricted_id}",
+                cookies=y1_cookies,
+                headers={"x-csrf-token": y1_csrf},
+            ).status_code == 403
+            assert client.get(f"/data/notes/{restricted_id}.json", cookies=y1_cookies).status_code == 403
+
+        legacy_ids = {n["note_id"] for n in client.get("/data/notes-index.json", cookies=y1_cookies).json()}
+        assert "test-t5-quiz-gate" not in legacy_ids
+        assert "test-t1-draft-gate" not in legacy_ids
+
+        # Missing note returns 404
+        assert client.get("/api/notes/nonexistent-quiz-note/quiz/attempt", cookies=y1_cookies).status_code == 404
+        assert client.get("/data/notes/nonexistent-quiz-note.json", cookies=y1_cookies).status_code == 404
+    finally:
+        in_memory_store.delete_note("test-t5-quiz-gate")
+        in_memory_store.delete_note("test-t1-draft-gate")
+
+
+def test_server_side_quiz_grading_and_validation(client):
+    """
+    Quiz persistence must ignore client-supplied score/percentage/completion claims,
+    validate question and option IDs against the note, and compute scores server-side.
+    """
+    note_id = "test-t1-graded-quiz"
+    in_memory_store.save_note({
+        "note_id": note_id,
+        "term": "Term 1",
+        "term_number": 1,
+        "subject_code": "CS",
+        "topic_title": "Server Graded Quiz",
+        "summary": "Validates server grading",
+        "sections": [],
+        "quiz": {
+            "title": "Graded Quiz",
+            "description": "Check grading",
+            "estimated_minutes": 5,
+            "questions": [
+                {
+                    "id": "q1",
+                    "type": "single_choice",
+                    "question": "2 + 2 = ?",
+                    "options": [{"id": "a", "text": "3"}, {"id": "b", "text": "4"}],
+                    "correctOptionIds": ["b"],
+                },
+                {
+                    "id": "q2",
+                    "type": "multiple_choice",
+                    "question": "Prime numbers?",
+                    "options": [
+                        {"id": "p1", "text": "2"},
+                        {"id": "p2", "text": "3"},
+                        {"id": "p3", "text": "4"},
+                    ],
+                    "correctOptionIds": ["p1", "p2"],
+                },
+            ],
+        },
+        "approval_status": "approved",
+        "last_updated": "2026-10-27T00:00:00Z",
+    })
+
+    login_resp = client.post("/api/auth/google", json={"id_token": "mock:quizstudent.26bcs555@sst.scaler.com"})
+    assert login_resp.status_code == 200
+    cookies = login_resp.cookies
+    csrf = login_resp.json()["csrf_token"]
+    user_id = login_resp.json()["user"]["user_id"]
+
+    try:
+        # 1. Forged score/percentage/completion with 1 checked wrong answer -> server computes 0/2, incomplete
+        tamper_resp = client.put(
+            f"/api/notes/{note_id}/quiz/attempt",
+            json={
+                "selected_answers": {"q1": ["a"]},
+                "checked_questions": {"q1": True},
+                "is_completed": True,
+                "score": 2,
+                "total_questions": 2,
+                "percentage": 100,
+            },
+            cookies=cookies,
+            headers={"x-csrf-token": csrf},
+        )
+        assert tamper_resp.status_code == 200, tamper_resp.text
+        tampered = tamper_resp.json()
+        assert tampered["score"] == 0
+        assert tampered["total_questions"] == 2
+        assert tampered["percentage"] == 0
+        assert tampered["is_completed"] is False
+
+        # 2. Unknown question ID or invalid option ID or multi-select on single_choice -> 422
+        assert client.put(
+            f"/api/notes/{note_id}/quiz/attempt",
+            json={"selected_answers": {"q999": ["a"]}, "checked_questions": {}},
+            cookies=cookies,
+            headers={"x-csrf-token": csrf},
+        ).status_code == 422
+        assert client.put(
+            f"/api/notes/{note_id}/quiz/attempt",
+            json={"selected_answers": {"q1": ["invalid-opt"]}, "checked_questions": {}},
+            cookies=cookies,
+            headers={"x-csrf-token": csrf},
+        ).status_code == 422
+        assert client.put(
+            f"/api/notes/{note_id}/quiz/attempt",
+            json={"selected_answers": {"q1": ["a", "b"]}, "checked_questions": {}},
+            cookies=cookies,
+            headers={"x-csrf-token": csrf},
+        ).status_code == 422
+
+        # 3. Completing both questions with 1 right and 1 wrong -> 1/2 = 50%, completed=True
+        valid_resp = client.put(
+            f"/api/notes/{note_id}/quiz/attempt",
+            json={
+                "selected_answers": {"q1": ["b"], "q2": ["p1"]},
+                "checked_questions": {"q1": True, "q2": True},
+                "is_completed": True,
+            },
+            cookies=cookies,
+            headers={"x-csrf-token": csrf},
+        )
+        assert valid_resp.status_code == 200
+        graded = valid_resp.json()
+        assert graded["score"] == 1
+        assert graded["total_questions"] == 2
+        assert graded["percentage"] == 50
+        assert graded["is_completed"] is True
+
+        stats = client.get("/api/users/me/quiz-stats", cookies=cookies).json()
+        assert stats["total_correct"] == 1
+        assert stats["total_questions_answered"] == 2
+        assert stats["accuracy"] == 50
+    finally:
+        in_memory_store.delete_note(note_id)
+        in_memory_store.quiz_attempts.pop(f"{user_id}:{note_id}", None)

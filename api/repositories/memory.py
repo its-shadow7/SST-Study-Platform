@@ -67,8 +67,8 @@ class _InMemoryUsersRepo:
     def get_active_session(self, refresh_hash: str) -> Optional[dict]:
         return self._store.get_active_session(refresh_hash)
 
-    def rotate_session(self, old_hash: str, new_hash: str, new_expires: datetime) -> None:
-        self._store.rotate_session(old_hash, new_hash, new_expires)
+    def rotate_session(self, old_hash: str, new_hash: str, new_expires: datetime) -> bool:
+        return self._store.rotate_session(old_hash, new_hash, new_expires)
 
     def revoke_session(self, refresh_hash: str) -> None:
         self._store.revoke_session(refresh_hash)

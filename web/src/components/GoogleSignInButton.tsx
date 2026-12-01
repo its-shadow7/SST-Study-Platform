@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState, useId } from 'react';
 import { useAuth } from '../context/AuthContext';
+import { api } from '../services/apiClient';
 
 declare global {
   interface Window {
@@ -12,10 +13,92 @@ interface GoogleSignInButtonProps {
   size?: 'large' | 'medium' | 'small';
 }
 
-// Module-level singleton state to prevent duplicate google.accounts.id.initialize calls
-let isGoogleInitialized = false;
-let globalAuthHandler: ((credential: string) => Promise<void>) | null = null;
+const NONCE_MAX_AGE_MS = 4 * 60 * 1000; // Refresh proactively before 5-min backend TTL
+
+// Module-level singleton state coordinating GIS initialization and single-use OAuth nonces
+let activeNonce: string | null = null;
+let activeNonceIssuedAt = 0;
+let initializedNonce: string | null = null;
+let pendingNoncePromise: Promise<string> | null = null;
+let globalAuthHandler: ((credential: string, nonce?: string) => Promise<void>) | null = null;
 let globalErrorHandler: ((err: string) => void) | null = null;
+
+export function _resetGoogleSignInStateForTest() {
+  activeNonce = null;
+  activeNonceIssuedAt = 0;
+  initializedNonce = null;
+  pendingNoncePromise = null;
+  globalAuthHandler = null;
+  globalErrorHandler = null;
+}
+
+async function ensureFreshNonce(forceRefresh = false): Promise<string> {
+  const isFresh = Boolean(activeNonce) && Date.now() - activeNonceIssuedAt < NONCE_MAX_AGE_MS;
+  if (!forceRefresh && isFresh && activeNonce) {
+    return activeNonce;
+  }
+  if (pendingNoncePromise && !forceRefresh) {
+    return pendingNoncePromise;
+  }
+  const fetchPromise = api
+    .get<{ nonce: string }>('/api/auth/nonce')
+    .then((res) => {
+      const nonce = typeof res?.nonce === 'string' ? res.nonce.trim() : '';
+      if (!nonce) {
+        throw new Error('Authentication nonce was missing from server response.');
+      }
+      activeNonce = nonce;
+      activeNonceIssuedAt = Date.now();
+      return nonce;
+    })
+    .finally(() => {
+      if (pendingNoncePromise === fetchPromise) {
+        pendingNoncePromise = null;
+      }
+    });
+  pendingNoncePromise = fetchPromise;
+  return fetchPromise;
+}
+
+function initializeGisClient(
+  clientId: string,
+  nonce: string,
+  onRearm?: (freshNonce: string) => void
+): void {
+  if (!window.google?.accounts?.id || initializedNonce === nonce) {
+    return;
+  }
+  window.google.accounts.id.initialize({
+    client_id: clientId,
+    nonce,
+    callback: async (response: any) => {
+      if (response?.credential && globalAuthHandler) {
+        const nonceToUse = activeNonce || nonce;
+        activeNonce = null;
+        activeNonceIssuedAt = 0;
+        initializedNonce = null;
+        try {
+          if (globalErrorHandler) globalErrorHandler('');
+          await globalAuthHandler(response.credential, nonceToUse);
+        } catch (err: any) {
+          const msg = err?.message || 'Google verification failed.';
+          if (globalErrorHandler) globalErrorHandler(msg);
+          ensureFreshNonce(true)
+            .then((fresh) => {
+              initializeGisClient(clientId, fresh, onRearm);
+              onRearm?.(fresh);
+            })
+            .catch(() => {
+              // Error surfaces on next manual trigger if server remains unreachable
+            });
+        }
+      }
+    },
+    auto_select: false,
+    context: 'signin'
+  });
+  initializedNonce = nonce;
+}
 
 export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
   theme = 'outline',
@@ -31,71 +114,85 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
   useEffect(() => {
     // Keep active handler pointed to current instance
     globalAuthHandler = loginWithGoogle;
-    globalErrorHandler = (msg: string) => setErrorMessage(msg);
+    globalErrorHandler = (msg: string) => setErrorMessage(msg || null);
   }, [loginWithGoogle]);
 
   useEffect(() => {
     if (!clientId) return;
 
     let checkInterval: ReturnType<typeof setInterval> | null = null;
+    let refreshInterval: ReturnType<typeof setInterval> | null = null;
     let isCancelled = false;
 
-    const setupGoogleButton = () => {
-      if (isCancelled) return false;
-
-      if (window.google?.accounts?.id && buttonRef.current) {
-        try {
-          // 1. Initialize GIS once globally
-          if (!isGoogleInitialized) {
-            window.google.accounts.id.initialize({
-              client_id: clientId,
-              callback: async (response: any) => {
-                if (response?.credential && globalAuthHandler) {
-                  try {
-                    setErrorMessage(null);
-                    await globalAuthHandler(response.credential);
-                  } catch (err: any) {
-                    const msg = err.message || 'Google verification failed.';
-                    if (globalErrorHandler) globalErrorHandler(msg);
-                  }
-                }
-              },
-              auto_select: false,
-              context: 'signin'
-            });
-            isGoogleInitialized = true;
-          }
-
-          // 2. Render Google button inside dedicated container
-          // Container has no React children, preventing React removeChild DOM conflicts
-          buttonRef.current.innerHTML = '';
-          window.google.accounts.id.renderButton(buttonRef.current, {
-            theme,
-            size,
-            shape: 'rectangular',
-            text: 'signin_with',
-            logo_alignment: 'left'
-          });
-
-          if (!isCancelled) {
-            setIsRendered(true);
-          }
-          return true;
-        } catch (e) {
-          console.error('[GoogleAuth] Error rendering button:', e);
-        }
+    const renderButtonIntoContainer = () => {
+      if (isCancelled || !window.google?.accounts?.id || !buttonRef.current) {
+        return false;
       }
-      return false;
+      // Dedicated container with no React children prevents removeChild DOM conflicts
+      buttonRef.current.innerHTML = '';
+      window.google.accounts.id.renderButton(buttonRef.current, {
+        theme,
+        size,
+        shape: 'rectangular',
+        text: 'signin_with',
+        logo_alignment: 'left'
+      });
+      if (!isCancelled) {
+        setIsRendered(true);
+      }
+      return true;
     };
 
-    if (!setupGoogleButton()) {
+    const initializeGisWithNonce = (nonce: string): boolean => {
+      if (isCancelled || !window.google?.accounts?.id || !buttonRef.current) {
+        return false;
+      }
+      try {
+        initializeGisClient(clientId, nonce, () => {
+          renderButtonIntoContainer();
+        });
+        return renderButtonIntoContainer();
+      } catch (e) {
+        console.error('[GoogleAuth] Error rendering button:', e);
+        return false;
+      }
+    };
+
+    const setupGoogleButton = async () => {
+      try {
+        const nonce = await ensureFreshNonce();
+        if (isCancelled) return false;
+        return initializeGisWithNonce(nonce);
+      } catch (err: any) {
+        if (!isCancelled) {
+          setErrorMessage(err?.message || 'Unable to initialize secure sign-in session.');
+        }
+        return false;
+      }
+    };
+
+    void setupGoogleButton().then((ready) => {
+      if (ready || isCancelled) return;
       checkInterval = setInterval(() => {
-        if (setupGoogleButton() && checkInterval) {
-          clearInterval(checkInterval);
-          checkInterval = null;
+        if (window.google?.accounts?.id && buttonRef.current) {
+          void setupGoogleButton().then((done) => {
+            if (done && checkInterval) {
+              clearInterval(checkInterval);
+              checkInterval = null;
+            }
+          });
         }
       }, 200);
-    }
+    });
+
+    // Periodically rotate nonce before the backend TTL expires if user stays on /login
+    refreshInterval = setInterval(() => {
+      void ensureFreshNonce(true)
+        .then((fresh) => {
+          initializeGisWithNonce(fresh);
+        })
+        .catch(() => {});
+    }, NONCE_MAX_AGE_MS);
 
     const timeout = setTimeout(() => {
       if (checkInterval) {
@@ -107,21 +204,28 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
     return () => {
       isCancelled = true;
       if (checkInterval) clearInterval(checkInterval);
+      if (refreshInterval) clearInterval(refreshInterval);
       clearTimeout(timeout);
     };
   }, [clientId, theme, size]);
 
-  const handleManualTrigger = () => {
+  const handleManualTrigger = async () => {
     if (!clientId) {
       setErrorMessage('Google Sign-In is not configured (missing VITE_GOOGLE_CLIENT_ID).');
       return;
     }
-    if (window.google?.accounts?.id) {
-      window.google.accounts.id.prompt();
-    } else {
+    if (!window.google?.accounts?.id) {
       setErrorMessage(
         'Google Services loading. Please check if an ad-blocker or shields is blocking accounts.google.com.'
       );
+      return;
+    }
+    try {
+      const nonce = await ensureFreshNonce();
+      initializeGisClient(clientId, nonce);
+      window.google.accounts.id.prompt();
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Unable to prepare Google sign-in.');
     }
   };
 

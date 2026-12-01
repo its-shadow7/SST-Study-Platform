@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from api.core.config import settings
-from api.core.dependencies import get_current_student
+from api.core.dependencies import get_current_student, require_note_access
 from api.core.rate_limiter import check_rate_limit_async as _core_check_rate_limit_async
 from api.core.security import (
     clear_auth_cookies,
@@ -133,7 +133,6 @@ async def login_google(
     body: GoogleLoginRequest,
     request: Request,
     response: Response,
-    repos: RepositoryBundle = Depends(get_repositories),
 ):
     is_mock = body.id_token.startswith("mock:")
     in_dev_mode = is_dev_mock_login_allowed()
@@ -156,6 +155,7 @@ async def login_google(
     is_special = is_special_email(email)
     batch_info = _resolve_batch_info_or_forbid(email, allow_dev_keywords=(in_dev_mode and is_mock))
 
+    repos = get_repositories()
     now_utc = datetime.now(timezone.utc)
     raw_refresh, refresh_hash = generate_refresh_token()
     refresh_expires = now_utc + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
@@ -216,7 +216,13 @@ async def refresh_session(
 
     new_raw_refresh, new_refresh_hash = generate_refresh_token()
     new_expires = datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
-    repos.users.rotate_session(old_hash, new_refresh_hash, new_expires)
+    rotated = repos.users.rotate_session(old_hash, new_refresh_hash, new_expires)
+    if not rotated:
+        clear_auth_cookies(response)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh session is expired, revoked, or already rotated.",
+        )
 
     user_role = user_doc.get("role") or ("admin" if is_special_email(email) else "student")
     new_access_jwt = create_access_jwt(sub=sub, email=email, role=user_role)
@@ -399,13 +405,8 @@ async def add_bookmark(
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     validate_csrf(request)
-    clean_note_id = note_id.lower().strip()
-
-    if not repos.notes.exists(clean_note_id):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Note '{clean_note_id}' does not exist in the course catalogue.",
-        )
+    note = require_note_access(note_id, user, repos)
+    clean_note_id = note["note_id"]
 
     created = repos.bookmarks.add(user["user_id"], clean_note_id)
     if created:

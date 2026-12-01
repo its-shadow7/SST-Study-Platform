@@ -4,7 +4,7 @@ from typing import List
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from api.core.config import settings
-from api.core.dependencies import get_current_student
+from api.core.dependencies import get_current_student, require_note_access
 from api.core.moderation_providers import check_spam_heuristics, default_moderation_pipeline
 from api.core.rate_limiter import enforce_rate_limit
 from api.core.security import validate_csrf
@@ -71,7 +71,8 @@ async def get_comments_for_note(
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    raw_comments = repos.comments.list_for_note(note_id.strip(), sort=sort)
+    note = require_note_access(note_id, user, repos)
+    raw_comments = repos.comments.list_for_note(note["note_id"], sort=sort)
     comments = [CommentDocument(**c) for c in raw_comments]
     return CommentListResponse(comments=comments, total=len(comments))
 
@@ -89,7 +90,8 @@ async def create_comment(
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     validate_csrf(request)
-    clean_note_id = note_id.strip()
+    note = require_note_access(note_id, user, repos)
+    clean_note_id = note["note_id"]
     user_id = user["user_id"]
 
     await check_comment_rate_limit(user_id)
@@ -112,6 +114,11 @@ async def create_comment(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Parent comment not found.",
+            )
+        if parent.get("note_id") != clean_note_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Parent comment does not belong to this lecture note.",
             )
 
     created = repos.comments.create(
@@ -163,6 +170,15 @@ async def vote_comment(
 ):
     validate_csrf(request)
     clean_id = comment_id.strip()
+    target = repos.comments.get_by_id(clean_id)
+    if not target:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Comment '{clean_id}' not found.",
+        )
+    if target.get("note_id"):
+        require_note_access(target["note_id"], user, repos)
+
     res = repos.comments.vote(clean_id, user["user_id"], payload.action)
     if res is None:
         raise HTTPException(
@@ -183,6 +199,15 @@ async def delete_comment(
     validate_csrf(request)
     clean_id = comment_id.strip()
     is_privileged = user.get("role") in ("admin", "moderator")
+
+    target = repos.comments.get_by_id(clean_id)
+    if not target:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Comment '{clean_id}' not found.",
+        )
+    if not is_privileged and target.get("note_id"):
+        require_note_access(target["note_id"], user, repos)
 
     try:
         del_status = repos.comments.delete(clean_id, user["user_id"], is_privileged=is_privileged)
@@ -211,6 +236,15 @@ async def report_comment(
 ):
     validate_csrf(request)
     clean_id = comment_id.strip()
+    target = repos.comments.get_by_id(clean_id)
+    if not target:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Comment '{clean_id}' not found.",
+        )
+    if target.get("note_id"):
+        require_note_access(target["note_id"], user, repos)
+
     reason = payload.reason.strip()
     if not reason:
         raise HTTPException(

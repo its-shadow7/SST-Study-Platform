@@ -144,7 +144,7 @@ def consume_login_nonce(nonce: str) -> bool:
                         return True
                     return False
                 return True
-            if settings.MONGODB_URI:
+            if (settings.MONGODB_URI or "").strip():
                 _nonce_store.pop(nonce, None)
                 return False
     except Exception as e:
@@ -198,6 +198,10 @@ def verify_google_id_token(token_str: str, expected_nonce: Optional[str] = None)
                     status_code=403,
                     detail=f"Access restricted: You must sign in with your @{allowed_domain} Google Workspace account."
                 )
+        if expected_nonce:
+            clean_mock_nonce = expected_nonce.strip()
+            if not consume_login_nonce(clean_mock_nonce):
+                raise HTTPException(status_code=401, detail="Nonce has already been used or has expired.")
         return {
             "sub": f"mock_sub_{hashlib.sha256(email.encode()).hexdigest()[:12]}",
             "email": email,
@@ -210,6 +214,13 @@ def verify_google_id_token(token_str: str, expected_nonce: Optional[str] = None)
         raise HTTPException(
             status_code=503,
             detail="Google login is not configured on this server."
+        )
+
+    clean_nonce = (expected_nonce or "").strip()
+    if not clean_nonce:
+        raise HTTPException(
+            status_code=401,
+            detail="Missing login nonce: possible replay attack."
         )
 
     try:
@@ -251,12 +262,11 @@ def verify_google_id_token(token_str: str, expected_nonce: Optional[str] = None)
                     detail=f"Google account hosted domain '{hd}' does not match allowed domain '{settings.GOOGLE_ALLOWED_HD}'."
                 )
 
-    if expected_nonce:
-        token_nonce = id_info.get("nonce")
-        if not token_nonce or token_nonce != expected_nonce:
-            raise HTTPException(status_code=401, detail="Nonce mismatch: possible replay attack.")
-        if not consume_login_nonce(expected_nonce):
-            raise HTTPException(status_code=401, detail="Nonce has already been used or has expired.")
+    token_nonce = id_info.get("nonce")
+    if not token_nonce or token_nonce != clean_nonce:
+        raise HTTPException(status_code=401, detail="Nonce mismatch: possible replay attack.")
+    if not consume_login_nonce(clean_nonce):
+        raise HTTPException(status_code=401, detail="Nonce has already been used or has expired.")
 
     return id_info
 

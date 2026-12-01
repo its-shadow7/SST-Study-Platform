@@ -9,7 +9,11 @@ from fastapi.responses import JSONResponse
 
 from api.core.config import settings
 from api.core.database import get_mongo_db, seed_initial_notes
-from api.core.dependencies import get_current_student
+from api.core.dependencies import (
+    get_current_student,
+    get_user_max_allowed_term,
+    require_note_access,
+)
 from api.core.rate_limiter import check_rate_limit
 from api.repositories import RepositoryBundle, get_repositories
 from api.routes import (
@@ -35,9 +39,17 @@ async def lifespan(app: FastAPI):
     """
     missing = settings.validate_production_invariants()
     if missing:
-        logger.critical("Missing required production environment variables: %s", ", ".join(missing))
+        msg = f"Invalid or incomplete production configuration: {', '.join(missing)}"
+        logger.critical(msg)
+        raise RuntimeError(msg)
+
+    db = get_mongo_db()
+    if settings.is_production and db is None:
+        msg = "Production startup aborted: MongoDB database connection is unavailable."
+        logger.critical(msg)
+        raise RuntimeError(msg)
+
     try:
-        db = get_mongo_db()
         seed_initial_notes(db)
         logger.info("Startup notes catalogue seeding completed successfully.")
     except Exception as exc:
@@ -64,7 +76,7 @@ if settings.APP_ORIGIN:
             "http://localhost:3000",
         ],
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
 
@@ -175,8 +187,10 @@ async def get_legacy_notes_index(
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Backward-compatibility shim for legacy clients and tests."""
-    return repos.notes.list_notes(include_drafts=False)
+    """Backward-compatibility shim enforcing the same term and publication filters as /api/notes."""
+    is_elevated = user.get("role") in ("moderator", "admin")
+    max_term = None if is_elevated else get_user_max_allowed_term(user)
+    return repos.notes.list_notes(max_allowed_term=max_term, include_drafts=False)
 
 
 @app.get("/data/notes/{note_id}.json")
@@ -185,12 +199,8 @@ async def get_legacy_note_content(
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Backward-compatibility shim for legacy clients and tests."""
-    clean_id = note_id.lower().strip()
-    note = repos.notes.get_by_id(clean_id)
-    if not note:
-        raise HTTPException(status_code=404, detail=f"Note '{clean_id}' not found.")
-    return note
+    """Backward-compatibility shim enforcing term and publication access rules."""
+    return require_note_access(note_id, user, repos)
 
 
 # Mount domain routers

@@ -549,3 +549,251 @@ def test_rate_limiter_production_missing_upstash_fails_closed(prod_client, monke
     assert data["error"] == "SERVICE_UNAVAILABLE"
 
 
+def test_real_google_oauth_requires_valid_single_use_nonce(dev_client, monkeypatch):
+    """
+    Non-mock Google OAuth logins must enforce a server-issued one-time nonce
+    so ID tokens cannot be accepted without replay protection or replayed.
+    """
+    from google.oauth2 import id_token as google_id_token
+
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "real-google-client-id.apps.googleusercontent.com")
+    monkeypatch.setattr(settings, "ALLOW_DEV_MOCK_LOGIN", False)
+
+    nonce_resp = dev_client.get("/api/auth/nonce")
+    assert nonce_resp.status_code == 200
+    issued_nonce = nonce_resp.json()["nonce"]
+
+    def fake_verify(token_str, request_adapter, audience):
+        assert token_str == "signed-google-jwt"
+        assert audience == "real-google-client-id.apps.googleusercontent.com"
+        return {
+            "sub": "google_sub_nonce_test",
+            "iss": "https://accounts.google.com",
+            "email": "nonceuser.25bcs123@sst.scaler.com",
+            "email_verified": True,
+            "hd": "sst.scaler.com",
+            "name": "Nonce User",
+            "nonce": issued_nonce,
+        }
+
+    monkeypatch.setattr(google_id_token, "verify_oauth2_token", fake_verify)
+
+    # 1. Missing nonce must be rejected with 401
+    missing_nonce_resp = dev_client.post("/api/auth/google", json={"id_token": "signed-google-jwt"})
+    assert missing_nonce_resp.status_code == 401
+    assert "nonce" in missing_nonce_resp.json()["message"].lower()
+
+    # 2. Mismatched nonce must be rejected with 401 without burning the issued nonce
+    mismatch_resp = dev_client.post(
+        "/api/auth/google",
+        json={"id_token": "signed-google-jwt", "nonce": "wrong-nonce-value"},
+    )
+    assert mismatch_resp.status_code == 401
+    assert "mismatch" in mismatch_resp.json()["message"].lower()
+
+    # 3. Matching valid nonce succeeds on first use
+    ok_resp = dev_client.post(
+        "/api/auth/google",
+        json={"id_token": "signed-google-jwt", "nonce": issued_nonce},
+    )
+    assert ok_resp.status_code == 200, ok_resp.text
+    assert ok_resp.json()["user"]["email"] == "nonceuser.25bcs123@sst.scaler.com"
+
+    # 4. Replaying the same token + consumed nonce fails with 401
+    replay_resp = dev_client.post(
+        "/api/auth/google",
+        json={"id_token": "signed-google-jwt", "nonce": issued_nonce},
+    )
+    assert replay_resp.status_code == 401
+    assert "used" in replay_resp.json()["message"].lower() or "expired" in replay_resp.json()["message"].lower()
+
+
+def test_dev_mock_login_consumes_nonce_when_provided(dev_client):
+    """When a nonce is provided to dev mock login, it is validated and single-use."""
+    nonce_resp = dev_client.get("/api/auth/nonce")
+    assert nonce_resp.status_code == 200
+    nonce = nonce_resp.json()["nonce"]
+
+    first = dev_client.post(
+        "/api/auth/google",
+        json={"id_token": "mock:student@sst.scaler.com", "nonce": nonce},
+    )
+    assert first.status_code == 200
+
+    replay = dev_client.post(
+        "/api/auth/google",
+        json={"id_token": "mock:student@sst.scaler.com", "nonce": nonce},
+    )
+    assert replay.status_code == 401
+
+
+def test_concurrent_refresh_rotation_is_atomic(dev_client):
+    """
+    Two simultaneous /api/auth/refresh calls with the same refresh cookie must rotate
+    atomically: exactly one succeeds (200) and issues a persisted token, and the second fails (401).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from api.index import app
+
+    login_resp = dev_client.post("/api/auth/google", json={"id_token": "mock:student.25bcs333@sst.scaler.com"})
+    assert login_resp.status_code == 200
+    initial_refresh = login_resp.cookies["refresh_token"]
+
+    def _call_refresh():
+        worker_client = TestClient(app)
+        return worker_client.post(
+            "/api/auth/refresh",
+            cookies={"refresh_token": initial_refresh},
+            headers={"origin": "http://localhost:5173"},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_call_refresh)
+        f2 = pool.submit(_call_refresh)
+        r1 = f1.result()
+        r2 = f2.result()
+
+    statuses = sorted([r1.status_code, r2.status_code])
+    assert statuses == [200, 401], f"Unexpected concurrent refresh statuses: {[r1.status_code, r2.status_code]}"
+
+    winner = r1 if r1.status_code == 200 else r2
+    loser = r2 if r1.status_code == 200 else r1
+    assert "refresh_token" in winner.cookies
+    assert not loser.cookies.get("refresh_token")
+
+    # Winner's rotated refresh token works cleanly
+    follow_up = dev_client.post(
+        "/api/auth/refresh",
+        cookies={"refresh_token": winner.cookies["refresh_token"]},
+        headers={"origin": "http://localhost:5173"},
+    )
+    assert follow_up.status_code == 200
+
+
+def test_delete_account_cleans_private_data_and_anonymizes_threads(dev_client):
+    """
+    Account deletion deletes private data (user, sessions, bookmarks, scratchpads,
+    quizzes, notifications), scrubs vote/report/audit references, deletes leaf comments,
+    and redacts/anonymizes comments anchored by peer replies.
+    """
+    import uuid
+    from api.core.database import in_memory_store
+    from api.index import app
+
+    note_id = f"test-del-note-{uuid.uuid4().hex[:6]}"
+    in_memory_store.save_note({
+        "schema_version": 1,
+        "note_id": note_id,
+        "term": "Term 1",
+        "term_number": 1,
+        "subject_code": "TST",
+        "topic_title": "Account Deletion Note",
+        "summary": "Note for deletion test",
+        "sections": [],
+        "quiz": {
+            "title": "Q",
+            "description": "D",
+            "estimated_minutes": 5,
+            "questions": [
+                {
+                    "id": "q1",
+                    "type": "single_choice",
+                    "question": "1+1?",
+                    "options": [{"id": "a", "text": "2"}],
+                    "correctOptionIds": ["a"],
+                }
+            ],
+        },
+        "approval_status": "approved",
+        "last_updated": "2026-10-27T00:00:00Z",
+    })
+
+    client_a = TestClient(app)
+    resp_a = client_a.post("/api/auth/google", json={"id_token": f"mock:alice.{uuid.uuid4().hex[:5]}.25bcs101@sst.scaler.com"})
+    assert resp_a.status_code == 200
+    csrf_a = resp_a.json()["csrf_token"]
+    user_a = resp_a.json()["user"]
+    id_a = user_a["user_id"]
+    uname_a = user_a["username"]
+
+    client_b = TestClient(app)
+    resp_b = client_b.post("/api/auth/google", json={"id_token": f"mock:bob.{uuid.uuid4().hex[:5]}.25bcs102@sst.scaler.com"})
+    assert resp_b.status_code == 200
+    csrf_b = resp_b.json()["csrf_token"]
+
+    try:
+        # User A creates bookmark, scratchpad, quiz attempt, parent comment, and leaf comment
+        assert client_a.put(f"/api/bookmarks/{note_id}", headers={"x-csrf-token": csrf_a}).status_code in (200, 201)
+        assert client_a.put(f"/api/notes/{note_id}/scratchpad", json={"content": "Private notes"}, headers={"x-csrf-token": csrf_a}).status_code == 200
+        assert client_a.put(
+            f"/api/notes/{note_id}/quiz/attempt",
+            json={"selected_answers": {"q1": ["a"]}, "checked_questions": {"q1": True}, "is_completed": True},
+            headers={"x-csrf-token": csrf_a},
+        ).status_code == 200
+
+        parent_c = client_a.post(f"/api/notes/{note_id}/comments", json={"content": "Alice parent thread"}, headers={"x-csrf-token": csrf_a}).json()
+        leaf_c = client_a.post(f"/api/notes/{note_id}/comments", json={"content": "Alice leaf comment"}, headers={"x-csrf-token": csrf_a}).json()
+
+        # Bob replies to Alice's parent comment (creates notification for Alice and anchors parent)
+        bob_reply = client_b.post(
+            f"/api/notes/{note_id}/comments",
+            json={"content": "Bob reply", "parent_id": parent_c["id"]},
+            headers={"x-csrf-token": csrf_b},
+        ).json()
+        bob_root = client_b.post(f"/api/notes/{note_id}/comments", json={"content": "Bob standalone comment"}, headers={"x-csrf-token": csrf_b}).json()
+
+        # Alice votes and reports Bob's standalone comment
+        assert client_a.post(f"/api/comments/{bob_root['id']}/vote", json={"action": "upvote"}, headers={"x-csrf-token": csrf_a}).status_code == 200
+        assert client_a.post(f"/api/comments/{bob_root['id']}/report", json={"reason": "Off-topic"}, headers={"x-csrf-token": csrf_a}).status_code == 200
+
+        # Seed audit log referencing Alice as moderator and her leaf comment
+        in_memory_store.add_audit_log(
+            action="approved",
+            comment_id=leaf_c["id"],
+            moderator_id=id_a,
+            moderator_name=user_a["display_name"],
+            moderator_role="moderator",
+            note_id=note_id,
+            comment_content=leaf_c["content"],
+            reason="Test log",
+        )
+
+        # Delete Account
+        del_resp = client_a.delete("/api/users/me", headers={"x-csrf-token": csrf_a})
+        assert del_resp.status_code == 204
+
+        # Private user data & profile removed
+        assert client_a.get("/api/users/me").status_code == 401
+        assert client_b.get(f"/api/users/{uname_a}/profile").status_code == 404
+        assert not any(k.startswith(f"{id_a}:") for k in in_memory_store.bookmarks)
+        assert not any(k.startswith(f"{id_a}:") for k in in_memory_store.scratchpads)
+        assert not any(k.startswith(f"{id_a}:") for k in in_memory_store.quiz_attempts)
+        assert not any(n.get("user_id") == id_a for n in in_memory_store.notifications.values())
+
+        # Leaf comment hard-deleted; parent anonymized/redacted while preserving Bob's reply
+        comments = client_b.get(f"/api/notes/{note_id}/comments").json()["comments"]
+        by_id = {c["id"]: c for c in comments}
+        assert leaf_c["id"] not in by_id
+        assert bob_reply["id"] in by_id
+        assert parent_c["id"] in by_id
+        assert by_id[parent_c["id"]]["content"] == "[Deleted]"
+        assert by_id[parent_c["id"]]["user_id"] == "[deleted]"
+        assert by_id[parent_c["id"]]["username"] is None
+
+        # Alice scrubbed from Bob's vote & report tracking
+        assert id_a not in by_id[bob_root["id"]]["upvoted_by"]
+        assert id_a not in by_id[bob_root["id"]]["reported_by"]
+
+        # Audit log identity & snippet scrubbed
+        matching_logs = [l for l in in_memory_store.audit_logs if l.get("comment_id") == leaf_c["id"]]
+        assert matching_logs
+        assert matching_logs[0]["moderator_id"] == "[deleted]"
+        assert matching_logs[0]["moderator_name"] == "Deleted User"
+        assert matching_logs[0]["comment_content"] == "[Deleted]"
+    finally:
+        in_memory_store.delete_note(note_id)
+        for cid in [cid for cid, c in list(in_memory_store.comments.items()) if c.get("note_id") == note_id]:
+            del in_memory_store.comments[cid]
+        in_memory_store.audit_logs = [l for l in in_memory_store.audit_logs if l.get("note_id") != note_id]
+
+

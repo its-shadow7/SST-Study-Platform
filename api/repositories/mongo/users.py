@@ -1,0 +1,235 @@
+"""MongoDB users & refresh sessions repository implementation."""
+import re
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
+
+from api.repositories.collections import Collections
+from api.repositories.mongo.common import _id_query
+
+
+class _MongoUsersRepo:
+    def __init__(self, db):
+        self._db = db
+        self._col = db[Collections.USERS]
+        self._sessions = db[Collections.SESSIONS]
+
+    def _normalize(self, doc: Optional[dict]) -> Optional[dict]:
+        if not doc:
+            return None
+        doc["user_id"] = str(doc["_id"])
+        return doc
+
+    def get_by_sub(self, google_sub: str) -> Optional[dict]:
+        return self._normalize(self._col.find_one({"google_sub_id": google_sub}))
+
+    def get_by_id(self, user_id: str) -> Optional[dict]:
+        return self._normalize(self._col.find_one(_id_query(user_id)))
+
+    def get_by_username(self, username: str) -> Optional[dict]:
+        return self._normalize(self._col.find_one({"username": username.strip().lower()}))
+
+    def _unique_username(self, email: str, exclude_id: Any = None) -> str:
+        base = re.sub(r"[^a-zA-Z0-9_]", "_", email.split("@")[0]).lower()[:24]
+        candidate = base
+        count = 1
+        while True:
+            query: Dict[str, Any] = {"username": candidate}
+            if exclude_id is not None:
+                query["_id"] = {"$ne": exclude_id}
+            if not self._col.find_one(query):
+                return candidate
+            candidate = f"{base}_{count}"
+            count += 1
+
+    def upsert_on_login(
+        self,
+        sub: str,
+        email: str,
+        display_name: str,
+        avatar_url: Optional[str],
+        batch_info: Dict[str, Any],
+        is_special: bool,
+    ) -> dict:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        existing = self._col.find_one({"google_sub_id": sub})
+        is_first_login = existing is None
+        needs_setup = is_special and is_first_login
+
+        if not existing:
+            username = self._unique_username(email)
+            active_term = 1
+            resolved_avatar = avatar_url
+            bio = None
+        else:
+            username = existing.get("username") or self._unique_username(email, existing["_id"])
+            active_term = existing.get("active_term", 1)
+            resolved_avatar = existing.get("avatar_url") or avatar_url
+            bio = existing.get("bio")
+            needs_setup = existing.get("needs_profile_setup", False)
+
+        self._col.update_one(
+            {"google_sub_id": sub},
+            {
+                "$set": {
+                    "email": email,
+                    "display_name": display_name,
+                    "username": username,
+                    "active_term": active_term,
+                    "avatar_url": resolved_avatar,
+                    "bio": bio,
+                    "status": "active",
+                    "batch_year": batch_info.get("batch_year"),
+                    "year_of_study": batch_info.get("year_of_study"),
+                    "max_allowed_term": batch_info.get("max_allowed_term"),
+                    "is_special": is_special,
+                    "updated_at": now_iso,
+                },
+                "$setOnInsert": {
+                    "google_sub_id": sub,
+                    "created_at": now_iso,
+                    "needs_profile_setup": needs_setup,
+                },
+            },
+            upsert=True,
+        )
+        doc = self._col.find_one({"google_sub_id": sub})
+        return self._normalize(doc)  # type: ignore[return-value]
+
+    def update_profile(self, user_id: str, updates: Dict[str, Any]) -> dict:
+        target = self._col.find_one(_id_query(user_id))
+        if not target:
+            raise KeyError(user_id)
+
+        if "username" in updates and updates["username"]:
+            clean_uname = updates["username"].strip().lower()
+            existing = self._col.find_one({"username": clean_uname})
+            if existing and str(existing["_id"]) != str(target["_id"]):
+                raise ValueError("Username is already taken. Please choose another.")
+            updates["username"] = clean_uname
+
+        updates["updated_at"] = datetime.now(timezone.utc).isoformat()
+        self._col.update_one({"_id": target["_id"]}, {"$set": updates})
+        return self._normalize(self._col.find_one({"_id": target["_id"]}))  # type: ignore[return-value]
+
+    def delete_cascade(self, user_id: str, raw_id: Any = None) -> None:
+        """
+        Removes private user records, scrubs user tracking references from comment votes,
+        reports, and audit logs, deletes leaf comments, and redacts/anonymizes comments
+        that still anchor active replies.
+        """
+        self._db[Collections.BOOKMARKS].delete_many({"user_id": user_id})
+        self._db[Collections.SCRATCHPADS].delete_many({"user_id": user_id})
+        self._db[Collections.QUIZ_ATTEMPTS].delete_many({"user_id": user_id})
+        self._db[Collections.NOTIFICATIONS].delete_many({"user_id": user_id})
+        self._sessions.delete_many({"user_id": user_id})
+
+        comments_col = self._db[Collections.COMMENTS]
+        logs_col = self._db[Collections.MODERATION_LOGS]
+
+        authored_docs = list(comments_col.find({"user_id": user_id}, {"_id": 1}))
+        authored_ids = [str(d["_id"]) for d in authored_docs]
+
+        comments_col.update_many(
+            {"$or": [{"upvoted_by": user_id}, {"downvoted_by": user_id}, {"reported_by": user_id}]},
+            {
+                "$pull": {
+                    "upvoted_by": user_id,
+                    "downvoted_by": user_id,
+                    "reported_by": user_id,
+                    "report_history": {"user_id": user_id},
+                }
+            },
+        )
+
+        while True:
+            remaining = list(comments_col.find({"user_id": user_id}, {"_id": 1}))
+            if not remaining:
+                break
+            rem_ids = [str(d["_id"]) for d in remaining]
+            parent_ids = set(
+                comments_col.distinct(
+                    "parent_id",
+                    {"parent_id": {"$in": rem_ids}, "status": {"$ne": "deleted"}},
+                )
+            )
+            leaf_oids = [d["_id"] for d in remaining if str(d["_id"]) not in parent_ids]
+            if not leaf_oids:
+                break
+            comments_col.delete_many({"_id": {"$in": leaf_oids}})
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        comments_col.update_many(
+            {"user_id": user_id},
+            {
+                "$set": {
+                    "user_id": "[deleted]",
+                    "content": "[Deleted]",
+                    "username": None,
+                    "avatar_url": None,
+                    "author_role": "student",
+                    "updated_at": now_iso,
+                }
+            },
+        )
+
+        logs_col.update_many(
+            {"moderator_id": user_id},
+            {"$set": {"moderator_id": "[deleted]", "moderator_name": "Deleted User"}},
+        )
+        if authored_ids:
+            logs_col.update_many(
+                {"comment_id": {"$in": authored_ids}},
+                {"$set": {"comment_content": "[Deleted]"}},
+            )
+
+        if raw_id is not None:
+            self._col.delete_one({"_id": raw_id})
+        else:
+            self._col.delete_one(_id_query(user_id))
+
+    def create_session(self, user_id: str, refresh_hash: str, expires_at: datetime) -> None:
+        now_utc = datetime.now(timezone.utc)
+        self._sessions.insert_one({
+            "user_id": user_id,
+            "refresh_token_hash": refresh_hash,
+            "created_at": now_utc,
+            "last_used_at": now_utc,
+            "expires_at": expires_at,
+            "revoked_at": None,
+        })
+
+    def get_active_session(self, refresh_hash: str) -> Optional[dict]:
+        session = self._sessions.find_one({"refresh_token_hash": refresh_hash, "revoked_at": None})
+        if not session:
+            return None
+        sess_exp = session.get("expires_at")
+        if sess_exp:
+            if sess_exp.tzinfo is None:
+                sess_exp = sess_exp.replace(tzinfo=timezone.utc)
+            if sess_exp < datetime.now(timezone.utc):
+                return None
+        return session
+
+    def rotate_session(self, old_hash: str, new_hash: str, new_expires: datetime) -> bool:
+        now_utc = datetime.now(timezone.utc)
+        res = self._sessions.update_one(
+            {
+                "refresh_token_hash": old_hash,
+                "revoked_at": None,
+                "expires_at": {"$gt": now_utc},
+            },
+            {
+                "$set": {
+                    "refresh_token_hash": new_hash,
+                    "last_used_at": now_utc,
+                    "expires_at": new_expires,
+                }
+            },
+        )
+        return res.modified_count == 1
+
+    def revoke_session(self, refresh_hash: str) -> None:
+        self._sessions.update_one(
+            {"refresh_token_hash": refresh_hash},
+            {"$set": {"revoked_at": datetime.now(timezone.utc)}},
+        )

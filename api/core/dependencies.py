@@ -1,9 +1,11 @@
 import logging
 from fastapi import HTTPException, Request, status
 
+from api.core.config import settings
 from api.core.database import get_db_or_fail
-from api.core.security import decode_access_jwt, is_special_email
-from api.repositories import get_repositories
+from api.core.security import decode_access_jwt, extract_batch_info, is_special_email
+from api.repositories import RepositoryBundle, get_repositories
+from api.schemas.note import extract_term_number
 
 logger = logging.getLogger("api.core.dependencies")
 
@@ -64,9 +66,64 @@ async def require_moderator(request: Request) -> dict:
     return await checker(request)
 
 
+def get_user_max_allowed_term(user: dict) -> int:
+    """Calculates max allowed curriculum term for user, with moderator/admin full bypass."""
+    role = user.get("role", "student")
+    if role in ("moderator", "admin"):
+        return settings.TOTAL_TERMS
+
+    email = user.get("email", "")
+    if is_special_email(email):
+        return settings.TOTAL_TERMS
+
+    batch_info = extract_batch_info(email)
+    if batch_info and "max_allowed_term" in batch_info:
+        return batch_info["max_allowed_term"]
+    return settings.TERMS_PER_YEAR
+
+
+def require_note_access(note_id: str, user: dict, repos: RepositoryBundle) -> dict:
+    """
+    Verifies that a note exists and that the authenticated user is allowed to access it
+    based on academic term progression and publication approval status.
+    """
+    clean_id = (note_id or "").strip()
+    is_elevated = user.get("role") in ("moderator", "admin")
+    max_term = get_user_max_allowed_term(user)
+
+    doc = repos.notes.get_by_id(clean_id)
+    if not doc and clean_id.lower() != clean_id:
+        doc = repos.notes.get_by_id(clean_id.lower())
+    if not doc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Lecture note '{clean_id}' not found.",
+        )
+
+    term_num = doc.get("term_number") or extract_term_number(doc.get("term", ""))
+    approval_status = doc.get("approval_status", "approved")
+
+    if not is_elevated and term_num > max_term:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Access denied: Term {term_num} notes are beyond your current academic year (up to Term {max_term}).",
+        )
+
+    if not is_elevated and approval_status != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Access denied: Lecture note '{doc.get('note_id', clean_id)}' is currently unpublished.",
+        )
+
+    doc["term_number"] = term_num
+    return doc
+
+
 __all__ = [
     "get_db_or_fail",
     "get_current_student",
     "require_roles",
     "require_moderator",
+    "get_user_max_allowed_term",
+    "require_note_access",
 ]
