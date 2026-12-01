@@ -136,7 +136,7 @@ export const StudioQuizEditor: React.FC<StudioQuizEditorProps> = ({
             </label>
             <textarea
               rows={2}
-              value={activeQuestion.explanation}
+              value={activeQuestion.explanation || ''}
               onChange={(e) =>
                 updateActiveQuestion((q) => ({ ...q, explanation: e.target.value }))
               }

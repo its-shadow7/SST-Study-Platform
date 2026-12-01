@@ -3,7 +3,7 @@ import { Quiz, QuizQuestion } from '@/types/note';
 import { api } from '@/services/apiClient';
 import { useAuth } from '@/context/AuthContext';
 import { toast } from 'sonner';
-import { isQuestionAnswersCorrect, SavedQuizAttempt } from './quizHelpers';
+import { buildPreviewQuestionFeedback, QuestionFeedback, SavedQuizAttempt } from './quizHelpers';
 
 export function useQuizAttempt(quiz: Quiz, noteId?: string) {
   const { user } = useAuth();
@@ -11,8 +11,11 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
   const [currentIndex, setCurrentIndex] = useState<number>(0);
   const [selectedAnswers, setSelectedAnswers] = useState<Record<string, string[]>>({});
   const [checkedQuestions, setCheckedQuestions] = useState<Record<string, boolean>>({});
+  const [questionFeedback, setQuestionFeedback] = useState<Record<string, QuestionFeedback>>({});
+  const [serverScore, setServerScore] = useState<number>(0);
   const [isCompleted, setIsCompleted] = useState<boolean>(false);
   const [isLoadingSaved, setIsLoadingSaved] = useState<boolean>(Boolean(noteId));
+  const [isSavingAttempt, setIsSavingAttempt] = useState<boolean>(false);
   const [showResetModal, setShowResetModal] = useState<boolean>(false);
   const [isResetting, setIsResetting] = useState<boolean>(false);
 
@@ -21,12 +24,21 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
   const currentSelected = selectedAnswers[currentQ.id] || [];
   const isChecked = checkedQuestions[currentQ.id] || false;
 
-  const isQuestionCorrect = useCallback(
-    (qId: string, answersMap = selectedAnswers) => {
+  const getQuestionFeedback = useCallback(
+    (qId: string): QuestionFeedback | undefined => {
+      if (!checkedQuestions[qId]) return undefined;
+      if (noteId) {
+        return questionFeedback[qId];
+      }
       const q = quiz.questions.find((item) => item.id === qId);
-      return isQuestionAnswersCorrect(q, answersMap);
+      return questionFeedback[qId] || buildPreviewQuestionFeedback(q, selectedAnswers);
     },
-    [quiz.questions, selectedAnswers]
+    [checkedQuestions, noteId, questionFeedback, quiz.questions, selectedAnswers]
+  );
+
+  const isQuestionCorrect = useCallback(
+    (qId: string) => Boolean(getQuestionFeedback(qId)?.is_correct),
+    [getQuestionFeedback]
   );
 
   const { checkedCount, correctCount, liveAccuracy } = useMemo(() => {
@@ -44,18 +56,12 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
     return { checkedCount: checked, correctCount: correct, liveAccuracy: acc };
   }, [quiz.questions, checkedQuestions, isQuestionCorrect]);
 
-  const calculateFinalScore = useCallback(
-    (answersMap = selectedAnswers) => {
-      let count = 0;
-      quiz.questions.forEach((q) => {
-        if (isQuestionCorrect(q.id, answersMap)) {
-          count++;
-        }
-      });
-      return count;
-    },
-    [quiz.questions, isQuestionCorrect]
-  );
+  const calculateFinalScore = useCallback(() => {
+    if (noteId && isCompleted) {
+      return serverScore;
+    }
+    return correctCount;
+  }, [noteId, isCompleted, serverScore, correctCount]);
 
   useEffect(() => {
     if (!noteId || !user) {
@@ -75,6 +81,8 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
 
         setSelectedAnswers(savedAnswers);
         setCheckedQuestions(savedChecked);
+        setQuestionFeedback(attempt.question_feedback || {});
+        setServerScore(attempt.score ?? 0);
         setIsCompleted(savedCompleted);
 
         if (!savedCompleted) {
@@ -101,24 +109,40 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
       newAnswers: Record<string, string[]>,
       newChecked: Record<string, boolean>,
       newCompleted: boolean
-    ) => {
-      if (!noteId || !user) return;
+    ): Promise<SavedQuizAttempt | null> => {
+      if (!noteId || !user) return null;
 
+      setIsSavingAttempt(true);
       try {
-        await api.put(`/api/notes/${encodeURIComponent(noteId)}/quiz/attempt`, {
-          selected_answers: newAnswers,
-          checked_questions: newChecked,
-          is_completed: newCompleted,
-        });
-      } catch (err) {
+        const res = await api.put<SavedQuizAttempt>(
+          `/api/notes/${encodeURIComponent(noteId)}/quiz/attempt`,
+          {
+            selected_answers: newAnswers,
+            checked_questions: newChecked,
+            is_completed: newCompleted,
+          }
+        );
+        if (res && typeof res === 'object') {
+          setSelectedAnswers(res.selected_answers ?? newAnswers);
+          setCheckedQuestions(res.checked_questions ?? newChecked);
+          setQuestionFeedback(res.question_feedback || {});
+          setServerScore(res.score ?? 0);
+          setIsCompleted(Boolean(res.is_completed ?? newCompleted));
+        }
+        return res;
+      } catch (err: any) {
         console.error('Failed to sync quiz attempt to database:', err);
+        toast.error(err?.message || 'Failed to check answer. Please try again.');
+        return null;
+      } finally {
+        setIsSavingAttempt(false);
       }
     },
     [noteId, user]
   );
 
   const handleSelectOption = (optId: string) => {
-    if (isChecked) return;
+    if (isChecked || isSavingAttempt) return;
 
     if (currentQ.type === 'single_choice') {
       setSelectedAnswers((prev) => {
@@ -147,37 +171,63 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
     }
   };
 
-  const handleCheckAnswer = useCallback(() => {
-    if (currentSelected.length === 0) return;
+  const handleCheckAnswer = useCallback(async () => {
+    if (currentSelected.length === 0 || isSavingAttempt) return;
 
     const nextChecked = {
       ...checkedQuestions,
       [currentQ.id]: true,
     };
-    setCheckedQuestions(nextChecked);
-    void persistAttempt(selectedAnswers, nextChecked, isCompleted);
-  }, [currentSelected.length, checkedQuestions, currentQ.id, persistAttempt, selectedAnswers, isCompleted]);
 
-  const handleResetCurrentQuestion = useCallback(() => {
-    setSelectedAnswers((prev) => {
-      const next = { ...prev };
-      delete next[currentQ.id];
-      return next;
-    });
+    if (noteId && user) {
+      await persistAttempt(selectedAnswers, nextChecked, isCompleted);
+    } else {
+      setCheckedQuestions(nextChecked);
+    }
+  }, [
+    currentSelected.length,
+    isSavingAttempt,
+    checkedQuestions,
+    currentQ.id,
+    noteId,
+    user,
+    persistAttempt,
+    selectedAnswers,
+    isCompleted,
+  ]);
+
+  const handleResetCurrentQuestion = useCallback(async () => {
+    const updatedAnswers = { ...selectedAnswers };
+    delete updatedAnswers[currentQ.id];
 
     const nextChecked = { ...checkedQuestions };
     delete nextChecked[currentQ.id];
-    setCheckedQuestions(nextChecked);
 
+    const nextFeedback = { ...questionFeedback };
+    delete nextFeedback[currentQ.id];
+
+    setSelectedAnswers(updatedAnswers);
+    setCheckedQuestions(nextChecked);
+    setQuestionFeedback(nextFeedback);
     if (isCompleted) {
       setIsCompleted(false);
     }
 
-    const updatedAnswers = { ...selectedAnswers };
-    delete updatedAnswers[currentQ.id];
-    void persistAttempt(updatedAnswers, nextChecked, false);
+    if (noteId && user) {
+      await persistAttempt(updatedAnswers, nextChecked, false);
+    }
     toast.info(`Question ${currentIndex + 1} reset. You can try again.`);
-  }, [currentQ.id, checkedQuestions, isCompleted, selectedAnswers, persistAttempt, currentIndex]);
+  }, [
+    currentQ.id,
+    checkedQuestions,
+    questionFeedback,
+    isCompleted,
+    selectedAnswers,
+    noteId,
+    user,
+    persistAttempt,
+    currentIndex,
+  ]);
 
   const handleConfirmResetEntireQuiz = async () => {
     setIsResetting(true);
@@ -187,6 +237,8 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
       }
       setSelectedAnswers({});
       setCheckedQuestions({});
+      setQuestionFeedback({});
+      setServerScore(0);
       setCurrentIndex(0);
       setIsCompleted(false);
       setShowResetModal(false);
@@ -198,14 +250,16 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
     }
   };
 
-  const handleNext = useCallback(() => {
+  const handleNext = useCallback(async () => {
     if (currentIndex < totalQuestions - 1) {
       setCurrentIndex((prev) => prev + 1);
     } else {
       setIsCompleted(true);
-      void persistAttempt(selectedAnswers, checkedQuestions, true);
+      if (noteId && user) {
+        await persistAttempt(selectedAnswers, checkedQuestions, true);
+      }
     }
-  }, [currentIndex, totalQuestions, persistAttempt, selectedAnswers, checkedQuestions]);
+  }, [currentIndex, totalQuestions, noteId, user, persistAttempt, selectedAnswers, checkedQuestions]);
 
   const handlePrev = useCallback(() => {
     if (currentIndex > 0) {
@@ -279,6 +333,7 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
     isCompleted,
     setIsCompleted,
     isLoadingSaved,
+    isSavingAttempt,
     showResetModal,
     setShowResetModal,
     isResetting,
@@ -286,6 +341,7 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
     currentQ,
     currentSelected,
     isChecked,
+    getQuestionFeedback,
     isQuestionCorrect,
     checkedCount,
     correctCount,

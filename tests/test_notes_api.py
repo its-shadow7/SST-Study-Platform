@@ -447,4 +447,142 @@ def test_server_side_quiz_grading_and_validation(client):
         assert stats["accuracy"] == 50
     finally:
         in_memory_store.delete_note(note_id)
-        in_memory_store.quiz_attempts.pop(f"{user_id}:{note_id}", None)
+
+
+def test_student_note_responses_strip_quiz_answer_keys_and_reveal_feedback_per_checked_question(client):
+    """
+    Both /api/notes/{note_id} and /data/notes/{note_id}.json must strip answer keys and
+    explanations for students, while moderators retain full quiz data for Note Studio.
+    Quiz attempt endpoints reveal feedback strictly for already-checked questions.
+    """
+    note_id = "test-t1-answer-strip"
+    in_memory_store.save_note({
+        "note_id": note_id,
+        "term": "Term 1",
+        "term_number": 1,
+        "subject_code": "CS",
+        "topic_title": "Answer Stripping Verification",
+        "summary": "Ensures students cannot read quiz keys from note endpoints.",
+        "sections": [],
+        "quiz": {
+            "title": "Hidden Key Quiz",
+            "description": "Server-authoritative feedback test",
+            "estimated_minutes": 5,
+            "questions": [
+                {
+                    "id": "q1",
+                    "type": "single_choice",
+                    "question": "Capital of France?",
+                    "options": [
+                        {"id": "a", "text": "Paris", "is_correct": True},
+                        {"id": "b", "text": "Lyon", "is_correct": False},
+                    ],
+                    "correctOptionIds": ["a"],
+                    "explanation": "SECRET_EXPLANATION_Q1",
+                },
+                {
+                    "id": "q2",
+                    "type": "single_choice",
+                    "question": "3 * 3 = ?",
+                    "options": [
+                        {"id": "x", "text": "6", "is_correct": False},
+                        {"id": "y", "text": "9", "is_correct": True},
+                    ],
+                    "correctOptionIds": ["y"],
+                    "explanation": "SECRET_EXPLANATION_Q2",
+                },
+            ],
+        },
+        "approval_status": "approved",
+        "last_updated": "2026-10-27T00:00:00Z",
+    })
+
+    student_login = client.post("/api/auth/google", json={"id_token": "mock:stripstudent.26bcs444@sst.scaler.com"})
+    assert student_login.status_code == 200
+    student_cookies = student_login.cookies
+    student_csrf = student_login.json()["csrf_token"]
+    student_user_id = student_login.json()["user"]["user_id"]
+
+    admin_login = client.post("/api/auth/google", json={"id_token": "mock:acca3402@gmail.com"})
+    assert admin_login.status_code == 200
+    admin_cookies = admin_login.cookies
+
+    try:
+        # 1. Both student note endpoints must omit answer keys and explanations completely
+        for endpoint in (f"/api/notes/{note_id}", f"/data/notes/{note_id}.json"):
+            resp = client.get(endpoint, cookies=student_cookies)
+            assert resp.status_code == 200
+            raw_text = resp.text
+            assert "correctOptionIds" not in raw_text
+            assert "is_correct" not in raw_text
+            assert "explanation" not in raw_text
+            assert "SECRET_EXPLANATION_Q1" not in raw_text
+            assert "SECRET_EXPLANATION_Q2" not in raw_text
+            q_list = resp.json()["quiz"]["questions"]
+            assert len(q_list) == 2
+            assert [opt["id"] for opt in q_list[0]["options"]] == ["a", "b"]
+
+        # 2. Moderators retain full answer keys on /api/notes/{note_id} (for Note Studio),
+        #    while /data/notes/{note_id}.json enforces the student-safe projection.
+        studio_resp = client.get(f"/api/notes/{note_id}", cookies=admin_cookies)
+        assert studio_resp.status_code == 200
+        studio_q1 = studio_resp.json()["quiz"]["questions"][0]
+        assert studio_q1["correctOptionIds"] == ["a"]
+        assert studio_q1["explanation"] == "SECRET_EXPLANATION_Q1"
+        assert studio_q1["options"][0]["is_correct"] is True
+
+        legacy_admin_resp = client.get(f"/data/notes/{note_id}.json", cookies=admin_cookies)
+        assert legacy_admin_resp.status_code == 200
+        assert "correctOptionIds" not in legacy_admin_resp.text
+        assert "is_correct" not in legacy_admin_resp.text
+        assert "explanation" not in legacy_admin_resp.text
+
+        # 3. Cannot probe answer keys by marking a question checked without selecting an answer
+        probe_resp = client.put(
+            f"/api/notes/{note_id}/quiz/attempt",
+            json={"selected_answers": {}, "checked_questions": {"q1": True}, "is_completed": False},
+            cookies=student_cookies,
+            headers={"x-csrf-token": student_csrf},
+        )
+        assert probe_resp.status_code == 422
+
+        # 4. Checking q1 reveals ONLY q1 feedback; unchecked q2 remains absent on PUT and GET
+        check_q1 = client.put(
+            f"/api/notes/{note_id}/quiz/attempt",
+            json={"selected_answers": {"q1": ["b"]}, "checked_questions": {"q1": True}, "is_completed": False},
+            cookies=student_cookies,
+            headers={"x-csrf-token": student_csrf},
+        )
+        assert check_q1.status_code == 200
+        fb1 = check_q1.json()["question_feedback"]
+        assert set(fb1.keys()) == {"q1"}
+        assert fb1["q1"]["is_correct"] is False
+        assert fb1["q1"]["correct_option_ids"] == ["a"]
+        assert fb1["q1"]["explanation"] == "SECRET_EXPLANATION_Q1"
+        assert "SECRET_EXPLANATION_Q2" not in check_q1.text
+
+        reload_resp = client.get(f"/api/notes/{note_id}/quiz/attempt", cookies=student_cookies)
+        assert reload_resp.status_code == 200
+        assert set(reload_resp.json()["question_feedback"].keys()) == {"q1"}
+        assert "SECRET_EXPLANATION_Q2" not in reload_resp.text
+
+        # 5. Checking q2 reveals q2 feedback too
+        check_q2 = client.put(
+            f"/api/notes/{note_id}/quiz/attempt",
+            json={
+                "selected_answers": {"q1": ["b"], "q2": ["y"]},
+                "checked_questions": {"q1": True, "q2": True},
+                "is_completed": True,
+            },
+            cookies=student_cookies,
+            headers={"x-csrf-token": student_csrf},
+        )
+        assert check_q2.status_code == 200
+        fb2 = check_q2.json()["question_feedback"]
+        assert set(fb2.keys()) == {"q1", "q2"}
+        assert fb2["q2"]["is_correct"] is True
+        assert fb2["q2"]["correct_option_ids"] == ["y"]
+        assert fb2["q2"]["explanation"] == "SECRET_EXPLANATION_Q2"
+    finally:
+        in_memory_store.delete_note(note_id)
+        in_memory_store.quiz_attempts.pop(f"{student_user_id}:{note_id}", None)

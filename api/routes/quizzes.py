@@ -26,10 +26,38 @@ def _extract_note_questions(note: dict) -> List[QuizQuestion]:
     return NoteQuiz.model_validate(raw_quiz).questions
 
 
+def _expected_option_ids(question: QuizQuestion) -> List[str]:
+    return list(question.correctOptionIds or [opt.id for opt in question.options if opt.is_correct])
+
+
+def _build_question_feedback(
+    questions: List[QuizQuestion],
+    selected_answers: Dict[str, List[str]],
+    checked_questions: Dict[str, bool],
+) -> Dict[str, dict]:
+    """Returns grading feedback strictly for questions the student has already checked."""
+    feedback: Dict[str, dict] = {}
+    for q in questions:
+        if not checked_questions.get(q.id):
+            continue
+        chosen = selected_answers.get(q.id, [])
+        if not chosen:
+            continue
+        expected_ids = _expected_option_ids(q)
+        is_correct = bool(expected_ids) and (set(chosen) == set(expected_ids))
+        feedback[q.id] = {
+            "is_correct": is_correct,
+            "correct_option_ids": expected_ids,
+            "explanation": q.explanation or "",
+        }
+    return feedback
+
+
 def _grade_quiz_attempt(note: dict, payload: SaveQuizAttemptRequest) -> dict:
     """
     Validates submitted question/option IDs against the note's quiz definition and
-    recomputes score, total_questions, percentage, and completion status server-side.
+    recomputes score, total_questions, percentage, completion status, and checked
+    question feedback server-side.
     """
     questions = _extract_note_questions(note)
     question_map: Dict[str, QuizQuestion] = {q.id: q for q in questions}
@@ -75,17 +103,19 @@ def _grade_quiz_attempt(note: dict, payload: SaveQuizAttemptRequest) -> dict:
         if deduped:
             clean_answers[q_id] = deduped
 
-    clean_checked: Dict[str, bool] = {
-        q_id: True for q_id, is_chk in payload.checked_questions.items() if is_chk
-    }
-
-    score = 0
-    for q in questions:
-        if not clean_checked.get(q.id):
+    clean_checked: Dict[str, bool] = {}
+    for q_id, is_chk in payload.checked_questions.items():
+        if not is_chk:
             continue
-        expected_ids = set(q.correctOptionIds or [opt.id for opt in q.options if opt.is_correct])
-        if expected_ids and set(clean_answers.get(q.id, [])) == expected_ids:
-            score += 1
+        if not clean_answers.get(q_id):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Cannot check question '{q_id}' without selecting an answer.",
+            )
+        clean_checked[q_id] = True
+
+    question_feedback = _build_question_feedback(questions, clean_answers, clean_checked)
+    score = sum(1 for item in question_feedback.values() if item["is_correct"])
 
     total_questions = len(questions)
     percentage = round((score / total_questions) * 100) if total_questions > 0 else 0
@@ -102,6 +132,7 @@ def _grade_quiz_attempt(note: dict, payload: SaveQuizAttemptRequest) -> dict:
         "score": score,
         "total_questions": total_questions,
         "percentage": percentage,
+        "question_feedback": question_feedback,
     }
 
 
@@ -111,22 +142,26 @@ async def get_quiz_attempt(
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Fetch student's saved quiz progress / answers for a specific lecture note."""
+    """Fetch student's saved quiz progress and checked-question feedback for a lecture note."""
     note = require_note_access(note_id, user, repos)
     clean_note_id = note["note_id"]
     user_id = user["user_id"]
     doc = repos.quizzes.get_attempt(user_id, clean_note_id)
     if doc:
+        selected = doc.get("selected_answers", {})
+        checked = doc.get("checked_questions", {})
+        feedback = _build_question_feedback(_extract_note_questions(note), selected, checked)
         return QuizAttemptResponse(
             note_id=clean_note_id,
             user_id=user_id,
-            selected_answers=doc.get("selected_answers", {}),
-            checked_questions=doc.get("checked_questions", {}),
+            selected_answers=selected,
+            checked_questions=checked,
             is_completed=doc.get("is_completed", False),
             score=doc.get("score", 0),
             total_questions=doc.get("total_questions", 0),
             percentage=doc.get("percentage", 0),
             updated_at=doc.get("updated_at"),
+            question_feedback=feedback,
         )
 
     return QuizAttemptResponse(
@@ -139,6 +174,7 @@ async def get_quiz_attempt(
         total_questions=0,
         percentage=0,
         updated_at=None,
+        question_feedback={},
     )
 
 
@@ -155,6 +191,7 @@ async def save_quiz_attempt(
     clean_note_id = note["note_id"]
     user_id = user["user_id"]
     graded = _grade_quiz_attempt(note, payload)
+    question_feedback = graded.pop("question_feedback", {})
     update_data = {
         "user_id": user_id,
         "note_id": clean_note_id,
@@ -162,7 +199,7 @@ async def save_quiz_attempt(
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     repos.quizzes.save_attempt(user_id, clean_note_id, update_data)
-    return QuizAttemptResponse(**update_data)
+    return QuizAttemptResponse(**update_data, question_feedback=question_feedback)
 
 
 @router.delete("/api/notes/{note_id}/quiz/attempt", status_code=204)

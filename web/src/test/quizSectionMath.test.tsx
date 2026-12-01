@@ -32,6 +32,7 @@ vi.mock('@/services/apiClient', () => ({
 }));
 
 describe('QuizSection LaTeX Math Rendering Acceptance Test', () => {
+  // Student-safe quiz fixture intentionally omits correctOptionIds and explanation
   const sampleQuiz: Quiz = {
     title: 'Distance Metrics Quiz',
     description: 'Testing LaTeX math rendering in quizzes',
@@ -44,7 +45,6 @@ describe('QuizSection LaTeX Math Rendering Acceptance Test', () => {
         subtopic: 'Distance Metric Formulation',
         question:
           'Which mathematical distance formula corresponds to the straight-line Euclidean distance ($L_2$ norm) between vectors $\\mathbf{x}$ and $\\mathbf{z}$ in $d$ dimensions?',
-        correctOptionIds: ['opt-2'],
         options: [
           {
             id: 'opt-1',
@@ -63,14 +63,33 @@ describe('QuizSection LaTeX Math Rendering Acceptance Test', () => {
             text: '$1 - (\\mathbf{x} \\cdot \\mathbf{z})$',
           },
         ],
-        explanation:
-          'Euclidean distance is the square root of the sum of squared coordinate differences: $\\sqrt{\\sum_{j=1}^d (x_j - z_j)^2}$. Option 1 is Manhattan ($L_1$), and Option 3 is Chebyshev ($L_\\infty$).',
       },
     ],
   };
 
+  const serverFeedback = {
+    'q-cml-l09-04': {
+      is_correct: true,
+      correct_option_ids: ['opt-2'],
+      explanation:
+        'Euclidean distance is the square root of the sum of squared coordinate differences: $\\sqrt{\\sum_{j=1}^d (x_j - z_j)^2}$. Option 1 is Manhattan ($L_1$), and Option 3 is Chebyshev ($L_\\infty$).',
+    },
+  };
+
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(api.get).mockResolvedValue(null);
+    vi.mocked(api.put).mockImplementation(async (_url, body: any) => ({
+      note_id: 'cml-t5-l09',
+      user_id: 'test-user',
+      selected_answers: body?.selected_answers || {},
+      checked_questions: body?.checked_questions || {},
+      is_completed: Boolean(body?.is_completed),
+      score: body?.checked_questions?.['q-cml-l09-04'] ? 1 : 0,
+      total_questions: 1,
+      percentage: body?.checked_questions?.['q-cml-l09-04'] ? 100 : 0,
+      question_feedback: body?.checked_questions?.['q-cml-l09-04'] ? serverFeedback : {},
+    }));
   });
 
   it('renders LaTeX formulas as KaTeX mathematical elements in question and options', async () => {

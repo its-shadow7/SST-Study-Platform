@@ -11,12 +11,17 @@ from api.schemas.auth import (
 )
 from api.schemas.note import (
     NoteSection,
+    StudentQuizOption,
+    StudentQuizQuestion,
+    StudentNoteQuiz,
+    StudentNoteResponse,
     QuizOption,
     QuizQuestion,
     NoteDocument,
     NoteIndexItem,
     NoteUpsertRequest,
-    extract_term_number
+    extract_term_number,
+    serialize_note_for_user,
 )
 from api.schemas.comment import (
     CreateCommentRequest,
@@ -36,9 +41,10 @@ from api.schemas.comment import (
     NotificationListResponse
 )
 from api.schemas.quiz import (
+    QuestionFeedback,
     SaveQuizAttemptRequest,
     QuizAttemptResponse,
-    UserQuizStats
+    UserQuizStats,
 )
 from api.schemas.scratchpad import (
     UpdateScratchpadRequest,
@@ -58,12 +64,17 @@ __all__ = [
     "BookmarkActionResponse",
     "ErrorResponse",
     "NoteSection",
+    "StudentQuizOption",
+    "StudentQuizQuestion",
+    "StudentNoteQuiz",
+    "StudentNoteResponse",
     "QuizOption",
     "QuizQuestion",
     "NoteDocument",
     "NoteIndexItem",
     "NoteUpsertRequest",
     "extract_term_number",
+    "serialize_note_for_user",
     "CreateCommentRequest",
     "VoteCommentRequest",
     "VoteCommentResponse",
@@ -79,6 +90,7 @@ __all__ = [
     "ModerationAuditLogResponse",
     "NotificationItem",
     "NotificationListResponse",
+    "QuestionFeedback",
     "SaveQuizAttemptRequest",
     "QuizAttemptResponse",
     "UserQuizStats",

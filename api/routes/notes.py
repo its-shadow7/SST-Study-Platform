@@ -12,7 +12,7 @@ from api.core.dependencies import (
 )
 from api.core.security import validate_csrf
 from api.repositories import RepositoryBundle, get_repositories
-from api.schemas.note import NoteDocument, NoteIndexItem, NoteUpsertRequest
+from api.schemas.note import NoteDocument, NoteIndexItem, NoteUpsertRequest, serialize_note_for_user
 
 logger = logging.getLogger("api.routes.notes")
 
@@ -37,15 +37,15 @@ async def list_notes(
     return [NoteIndexItem(**item) for item in items]
 
 
-@router.get("/{note_id}", response_model=NoteDocument)
+@router.get("/{note_id}")
 async def get_note_by_id(
     note_id: str,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Fetches complete lecture note by note_id with term and draft gating."""
+    """Fetches lecture note by note_id with term, draft, and role-based quiz answer projection."""
     doc = require_note_access(note_id, user, repos)
-    return NoteDocument(**doc)
+    return serialize_note_for_user(doc, user)
 
 
 @router.post("", response_model=NoteDocument, status_code=status.HTTP_201_CREATED)

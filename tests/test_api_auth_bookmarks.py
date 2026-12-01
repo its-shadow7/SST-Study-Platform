@@ -797,3 +797,128 @@ def test_delete_account_cleans_private_data_and_anonymizes_threads(dev_client):
         in_memory_store.audit_logs = [l for l in in_memory_store.audit_logs if l.get("note_id") != note_id]
 
 
+def test_public_profile_filters_recent_comments_by_viewer_permissions(dev_mode):
+    """
+    Public profile recent_comments must be filtered by the requesting viewer's
+    academic term and draft visibility permissions, not the profile owner's permissions.
+    """
+    import uuid
+    from api.index import app
+    from api.core.database import in_memory_store
+
+    t1_pub = "test-prof-t1-pub"
+    t5_pub = "test-prof-t5-pub"
+    t1_draft = "test-prof-t1-draft"
+    in_memory_store.save_note({
+        "note_id": t1_pub,
+        "term": "Term 1",
+        "term_number": 1,
+        "subject_code": "CS",
+        "topic_title": "Public T1",
+        "summary": "Accessible to all years",
+        "sections": [],
+        "approval_status": "approved",
+        "last_updated": "2026-10-27T00:00:00Z",
+    })
+    in_memory_store.save_note({
+        "note_id": t5_pub,
+        "term": "Term 5",
+        "term_number": 5,
+        "subject_code": "ML",
+        "topic_title": "Public T5",
+        "summary": "Restricted to Year 2+",
+        "sections": [],
+        "approval_status": "approved",
+        "last_updated": "2026-10-27T00:00:00Z",
+    })
+    in_memory_store.save_note({
+        "note_id": t1_draft,
+        "term": "Term 1",
+        "term_number": 1,
+        "subject_code": "CS",
+        "topic_title": "Draft T1",
+        "summary": "Unpublished draft note",
+        "sections": [],
+        "approval_status": "draft",
+        "last_updated": "2026-10-27T00:00:00Z",
+    })
+
+    owner_client = TestClient(app)
+    owner_login = owner_client.post("/api/auth/google", json={"id_token": f"mock:owner.{uuid.uuid4().hex[:5]}.25bcs901@sst.scaler.com"})
+    assert owner_login.status_code == 200
+    owner_user = owner_login.json()["user"]
+    owner_id = owner_user["user_id"]
+    owner_uname = owner_user["username"]
+    owner_csrf = owner_login.json()["csrf_token"]
+
+    y1_client = TestClient(app)
+    assert y1_client.post("/api/auth/google", json={"id_token": f"mock:y1.{uuid.uuid4().hex[:5]}.26bcs902@sst.scaler.com"}).status_code == 200
+
+    y2_client = TestClient(app)
+    assert y2_client.post("/api/auth/google", json={"id_token": f"mock:y2.{uuid.uuid4().hex[:5]}.25bcs903@sst.scaler.com"}).status_code == 200
+
+    admin_client = TestClient(app)
+    assert admin_client.post("/api/auth/google", json={"id_token": "mock:acca3402@gmail.com"}).status_code == 200
+
+    created_cids = []
+    try:
+        # Owner posts 2 Term 1 comments first, then 5 newer Term 5 comments (tests post-filter slicing)
+        for idx in range(2):
+            r = owner_client.post(
+                f"/api/notes/{t1_pub}/comments",
+                json={"content": f"Term 1 visible comment {idx}"},
+                headers={"x-csrf-token": owner_csrf},
+            )
+            assert r.status_code == 201
+            in_memory_store.comments[r.json()["id"]]["created_at"] = f"2026-10-01T00:00:0{idx}+00:00"
+            created_cids.append(r.json()["id"])
+
+        for idx in range(5):
+            r = owner_client.post(
+                f"/api/notes/{t5_pub}/comments",
+                json={"content": f"Term 5 restricted comment {idx}"},
+                headers={"x-csrf-token": owner_csrf},
+            )
+            assert r.status_code == 201
+            in_memory_store.comments[r.json()["id"]]["created_at"] = f"2026-10-02T00:00:0{idx}+00:00"
+            created_cids.append(r.json()["id"])
+
+        # Simulate published comments on an unpublished draft note & nonexistent note
+        c_draft = in_memory_store.add_comment(t1_draft, owner_id, "Draft secret discussion")
+        c_draft["created_at"] = "2026-10-03T00:00:01+00:00"
+        c_missing = in_memory_store.add_comment("deleted-note-999", owner_id, "Orphan note discussion")
+        c_missing["created_at"] = "2026-10-03T00:00:02+00:00"
+        created_cids.extend([c_draft["id"], c_missing["id"]])
+
+        # 1. Year 1 viewer sees ONLY Term 1 published comments (never Term 5, draft, or orphan)
+        y1_prof = y1_client.get(f"/api/users/{owner_uname}/profile")
+        assert y1_prof.status_code == 200
+        y1_recent = y1_prof.json()["recent_comments"]
+        assert len(y1_recent) == 2
+        assert all(rc["note_id"] == t1_pub for rc in y1_recent)
+        assert "Term 5 restricted" not in y1_prof.text
+        assert "Draft secret" not in y1_prof.text
+        assert "Orphan note" not in y1_prof.text
+
+        # 2. Year 2 viewer sees Term 5 comments (the 5 newest) and never draft or orphan
+        y2_prof = y2_client.get(f"/api/users/{owner_uname}/profile")
+        assert y2_prof.status_code == 200
+        y2_recent = y2_prof.json()["recent_comments"]
+        assert len(y2_recent) == 5
+        assert {rc["note_id"] for rc in y2_recent}.issubset({t1_pub, t5_pub})
+        assert "Draft secret" not in y2_prof.text
+        assert "Orphan note" not in y2_prof.text
+
+        # 3. Moderator/admin can see existing draft comments too, while orphan nonexistent note is excluded
+        admin_prof = admin_client.get(f"/api/users/{owner_uname}/profile")
+        assert admin_prof.status_code == 200
+        admin_note_ids = {rc["note_id"] for rc in admin_prof.json()["recent_comments"]}
+        assert t1_draft in admin_note_ids
+        assert "deleted-note-999" not in admin_note_ids
+    finally:
+        for nid in (t1_pub, t5_pub, t1_draft):
+            in_memory_store.delete_note(nid)
+        for cid in created_cids:
+            in_memory_store.comments.pop(cid, None)
+
+

@@ -16,6 +16,7 @@ from api.core.dependencies import (
 )
 from api.core.rate_limiter import check_rate_limit
 from api.repositories import RepositoryBundle, get_repositories
+from api.schemas.note import StudentNoteResponse
 from api.routes import (
     auth_router,
     notes_router,
@@ -193,14 +194,15 @@ async def get_legacy_notes_index(
     return repos.notes.list_notes(max_allowed_term=max_term, include_drafts=False)
 
 
-@app.get("/data/notes/{note_id}.json")
+@app.get("/data/notes/{note_id}.json", response_model=StudentNoteResponse)
 async def get_legacy_note_content(
     note_id: str,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Backward-compatibility shim enforcing term and publication access rules."""
-    return require_note_access(note_id, user, repos)
+    """Backward-compatibility shim enforcing term, publication access rules, and student-safe quiz fields."""
+    doc = require_note_access(note_id, user, repos)
+    return StudentNoteResponse(**doc)
 
 
 # Mount domain routers

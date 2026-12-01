@@ -18,19 +18,19 @@ class NoteSection(BaseModel):
     citations: List[str] = Field(default_factory=list, description="Academic citations and references")
 
 
-class QuizOption(BaseModel):
+class StudentQuizOption(BaseModel):
     id: str = Field(..., description="Option identifier e.g. 'opt-1', 'A'")
     text: str = Field(..., description="Option text")
+
+
+class QuizOption(StudentQuizOption):
     is_correct: Optional[bool] = Field(None, description="Optional correctness flag from fixtures")
 
 
-class QuizQuestion(BaseModel):
+class _QuizQuestionBase(BaseModel):
     id: str = Field(..., description="Unique question identifier")
     type: Literal["single_choice", "multiple_choice"] = Field("single_choice", description="Question choice mode")
     question: str = Field(..., description="Question prompt text with LaTeX math support")
-    options: List[QuizOption] = Field(default_factory=list, description="List of options")
-    correctOptionIds: List[str] = Field(default_factory=list, description="List of correct option IDs")
-    explanation: str = Field("", description="Detailed explanation for the solution")
     difficulty: Literal["easy", "medium", "hard"] = Field("medium", description="Question difficulty tier")
     subtopic: Optional[str] = Field(None, description="Optional subtopic label")
 
@@ -49,12 +49,29 @@ class QuizQuestion(BaseModel):
         return normalized
 
 
-class NoteQuiz(BaseModel):
+class StudentQuizQuestion(_QuizQuestionBase):
+    options: List[StudentQuizOption] = Field(default_factory=list, description="List of student-visible options")
+
+
+class QuizQuestion(_QuizQuestionBase):
+    options: List[QuizOption] = Field(default_factory=list, description="List of options")
+    correctOptionIds: List[str] = Field(default_factory=list, description="List of correct option IDs")
+    explanation: str = Field("", description="Detailed explanation for the solution")
+
+
+class _NoteQuizBase(BaseModel):
     title: str = Field("Topic Comprehension Quiz", description="Quiz title")
     description: str = Field("", description="Quiz overview description")
     estimated_minutes: int = Field(15, ge=1, description="Estimated completion time in minutes")
     quiz_id: Optional[str] = Field(None, description="Optional quiz identifier")
     time_limit: Optional[Union[int, str]] = Field(None, description="Optional time limit in minutes or label")
+
+
+class StudentNoteQuiz(_NoteQuizBase):
+    questions: List[StudentQuizQuestion] = Field(default_factory=list, description="Student-safe quiz questions")
+
+
+class NoteQuiz(_NoteQuizBase):
     questions: List[QuizQuestion] = Field(default_factory=list, description="Quiz questions")
 
 
@@ -79,7 +96,7 @@ def _normalize_note_payload(data: Any) -> Any:
     return normalized
 
 
-class NoteDocument(BaseModel):
+class _NoteBodyBase(BaseModel):
     schema_version: int = Field(1, description="Schema version number")
     note_id: str = Field(..., pattern=r"^[a-z0-9-]+$", description="Kebab-case unique note identifier")
     term: str = Field(..., description="Curriculum term label e.g. 'Term 5'")
@@ -91,7 +108,6 @@ class NoteDocument(BaseModel):
     summary: str = Field(..., description="Short introductory summary")
     key_takeaways: List[str] = Field(default_factory=list, description="Bullet takeaways")
     sections: List[NoteSection] = Field(default_factory=list, description="Lecture sections")
-    quiz: Optional[NoteQuiz] = Field(default=None, description="Interactive comprehension quiz")
     last_updated: str = Field(..., description="ISO 8601 update timestamp")
     approval_status: Literal["draft", "approved"] = Field("approved", description="Publication status")
 
@@ -99,6 +115,21 @@ class NoteDocument(BaseModel):
     @classmethod
     def normalize_fields(cls, data: Any) -> Any:
         return _normalize_note_payload(data)
+
+
+class StudentNoteResponse(_NoteBodyBase):
+    quiz: Optional[StudentNoteQuiz] = Field(default=None, description="Student-safe comprehension quiz without answer keys")
+
+
+class NoteDocument(_NoteBodyBase):
+    quiz: Optional[NoteQuiz] = Field(default=None, description="Interactive comprehension quiz")
+
+
+def serialize_note_for_user(doc: dict, user: dict) -> Union[NoteDocument, StudentNoteResponse]:
+    """Returns full NoteDocument only for moderators/admins; strips quiz answers for students."""
+    if user.get("role") in ("moderator", "admin"):
+        return NoteDocument(**doc)
+    return StudentNoteResponse(**doc)
 
 
 class NoteIndexItem(BaseModel):

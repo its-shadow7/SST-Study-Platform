@@ -4,7 +4,11 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from api.core.config import settings
-from api.core.dependencies import get_current_student, require_note_access
+from api.core.dependencies import (
+    get_current_student,
+    get_user_max_allowed_term,
+    require_note_access,
+)
 from api.core.rate_limiter import check_rate_limit_async as _core_check_rate_limit_async
 from api.core.security import (
     clear_auth_cookies,
@@ -278,7 +282,21 @@ async def get_public_user_profile(
         )
 
     target_user_id = target_user["user_id"]
-    total_comments, total_upvotes, recent_comments = repos.comments.get_user_comment_stats(target_user_id)
+    is_elevated = user.get("role") in ("moderator", "admin")
+    max_term = None if is_elevated else get_user_max_allowed_term(user)
+    accessible_notes = repos.notes.list_notes(
+        max_allowed_term=max_term,
+        include_drafts=is_elevated,
+    )
+    accessible_note_ids = {
+        (n.get("note_id") or "").strip().lower()
+        for n in accessible_notes
+        if n.get("note_id")
+    }
+    total_comments, total_upvotes, recent_comments = repos.comments.get_user_comment_stats(
+        target_user_id,
+        accessible_note_ids=accessible_note_ids,
+    )
     quiz_stats = repos.quizzes.get_user_stats(target_user_id)
 
     user_role = target_user.get("role", "student")

@@ -36,6 +36,8 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
     checkedQuestions,
     isCompleted,
     setIsCompleted,
+    isLoadingSaved,
+    isSavingAttempt,
     showResetModal,
     setShowResetModal,
     isResetting,
@@ -43,6 +45,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
     currentQ,
     currentSelected,
     isChecked,
+    getQuestionFeedback,
     isQuestionCorrect,
     checkedCount,
     correctCount,
@@ -70,6 +73,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
       <QuizSummaryView
         quiz={quiz}
         selectedAnswers={selectedAnswers}
+        getQuestionFeedback={getQuestionFeedback}
         finalScore={calculateFinalScore()}
         totalQuestions={totalQuestions}
         onReviewQuestions={() => {
@@ -83,7 +87,8 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
     );
   }
 
-  const isCurrentQuestionCorrect = isChecked && isQuestionCorrect(currentQ.id);
+  const currentFeedback = isChecked ? getQuestionFeedback(currentQ.id) : undefined;
+  const isCurrentQuestionCorrect = Boolean(isChecked && currentFeedback?.is_correct);
 
   return (
     <div className="max-w-3xl mx-auto py-6 px-4 animate-in fade-in duration-300">
@@ -145,7 +150,9 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
         <div className="space-y-3 mb-6">
           {currentQ.options.map((opt) => {
             const isSelected = currentSelected.includes(opt.id);
-            const isCorrectOption = currentQ.correctOptionIds.includes(opt.id);
+            const isCorrectOption = Boolean(
+              isChecked && currentFeedback?.correct_option_ids.includes(opt.id)
+            );
 
             let optionStyle =
               'bg-white dark:bg-white/[0.02] border-zinc-200 dark:border-white/10 hover:bg-zinc-50 dark:hover:bg-white/[0.05] text-zinc-800 dark:text-zinc-200 shadow-sm dark:shadow-none';
@@ -212,7 +219,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
           })}
         </div>
 
-        {isChecked && (
+        {isChecked && currentFeedback && (
           <div
             className={`p-4 rounded-xl border text-sm mb-6 animate-in fade-in slide-in-from-top-2 duration-200 ${
               isCurrentQuestionCorrect
@@ -236,7 +243,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
               )}
             </div>
             <div className="text-xs sm:text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed font-sans">
-              <QuizMarkdown content={currentQ.explanation} />
+              <QuizMarkdown content={currentFeedback.explanation} />
             </div>
           </div>
         )}
@@ -266,10 +273,10 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
             {!isChecked ? (
               <button
                 onClick={handleCheckAnswer}
-                disabled={currentSelected.length === 0}
+                disabled={currentSelected.length === 0 || isSavingAttempt || isLoadingSaved}
                 className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-blue-600 text-white font-semibold text-xs disabled:opacity-40 disabled:cursor-not-allowed hover:bg-blue-500 transition-all shadow-lg shadow-blue-600/20"
               >
-                Check Answer
+                {isSavingAttempt ? 'Checking...' : 'Check Answer'}
               </button>
             ) : (
               <button

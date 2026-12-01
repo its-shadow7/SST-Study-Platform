@@ -1,6 +1,12 @@
 import React from 'react';
 import { QuizQuestion } from '@/types/note';
 
+export interface QuestionFeedback {
+  is_correct: boolean;
+  correct_option_ids: string[];
+  explanation: string;
+}
+
 export interface SavedQuizAttempt {
   note_id: string;
   selected_answers: Record<string, string[]>;
@@ -9,19 +15,29 @@ export interface SavedQuizAttempt {
   score: number;
   total_questions: number;
   percentage: number;
+  question_feedback?: Record<string, QuestionFeedback>;
 }
 
-export function isQuestionAnswersCorrect(
+/**
+ * Computes local feedback ONLY for unsaved Note Studio previews (where noteId is absent).
+ * Live student quizzes must rely strictly on server-returned question_feedback.
+ */
+export function buildPreviewQuestionFeedback(
   question: QuizQuestion | undefined,
   answersMap: Record<string, string[]>
-): boolean {
-  if (!question) return false;
+): QuestionFeedback | undefined {
+  if (!question) return undefined;
   const userAns = answersMap[question.id] || [];
   const correctAns = question.correctOptionIds || [];
-  return (
+  const isCorrect =
+    correctAns.length > 0 &&
     userAns.length === correctAns.length &&
-    userAns.every((id) => correctAns.includes(id))
-  );
+    userAns.every((id) => correctAns.includes(id));
+  return {
+    is_correct: isCorrect,
+    correct_option_ids: correctAns,
+    explanation: question.explanation || '',
+  };
 }
 
 export const DifficultyBadge: React.FC<{ difficulty: string }> = ({ difficulty }) => {

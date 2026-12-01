@@ -1,7 +1,7 @@
 """Repository protocol contracts decoupling route handlers from storage engines."""
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Protocol, Tuple
+from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
 
 
 class UsersRepository(Protocol):
@@ -87,7 +87,11 @@ class CommentsRepository(Protocol):
         reason: Optional[str] = None,
     ) -> dict: ...
     def list_audit_logs(self, limit: int = 50) -> List[dict]: ...
-    def get_user_comment_stats(self, user_id: str) -> Tuple[int, int, List[dict]]: ...
+    def get_user_comment_stats(
+        self,
+        user_id: str,
+        accessible_note_ids: Optional[Set[str]] = None,
+    ) -> Tuple[int, int, List[dict]]: ...
 
 
 class NotificationsRepository(Protocol):

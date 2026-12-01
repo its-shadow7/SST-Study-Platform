@@ -2,11 +2,12 @@ import React from 'react';
 import { Award, BookOpen, CheckCircle2, ChevronRight, RotateCcw, XCircle } from 'lucide-react';
 import { Quiz } from '@/types/note';
 import { QuizMarkdown } from '../QuizMarkdown';
-import { DifficultyBadge } from './quizHelpers';
+import { DifficultyBadge, QuestionFeedback } from './quizHelpers';
 
 interface QuizSummaryViewProps {
   quiz: Quiz;
   selectedAnswers: Record<string, string[]>;
+  getQuestionFeedback: (qId: string) => QuestionFeedback | undefined;
   finalScore: number;
   totalQuestions: number;
   onReviewQuestions: () => void;
@@ -18,6 +19,7 @@ interface QuizSummaryViewProps {
 export const QuizSummaryView: React.FC<QuizSummaryViewProps> = ({
   quiz,
   selectedAnswers,
+  getQuestionFeedback,
   finalScore,
   totalQuestions,
   onReviewQuestions,
@@ -98,9 +100,10 @@ export const QuizSummaryView: React.FC<QuizSummaryViewProps> = ({
 
         {quiz.questions.map((q, idx) => {
           const userAns = selectedAnswers[q.id] || [];
-          const isCorrect =
-            userAns.length === q.correctOptionIds.length &&
-            userAns.every((id) => q.correctOptionIds.includes(id));
+          const feedback = getQuestionFeedback(q.id);
+          const isCorrect = Boolean(feedback?.is_correct);
+          const correctOptionIds = feedback?.correct_option_ids || [];
+          const explanation = feedback?.explanation || '';
 
           return (
             <div
@@ -154,23 +157,27 @@ export const QuizSummaryView: React.FC<QuizSummaryViewProps> = ({
                     <span className="font-semibold text-zinc-500 dark:text-zinc-400 italic">Not answered</span>
                   )}
                 </div>
-                <div className="text-emerald-600 dark:text-emerald-400 font-semibold flex flex-wrap items-baseline gap-1.5">
-                  <span>Correct answer:</span>
-                  <span className="inline-flex flex-wrap items-center gap-1">
-                    {q.correctOptionIds.map((id, cIdx) => (
-                      <span key={id} className="inline-flex items-center">
-                        {cIdx > 0 && <span className="mr-1 text-emerald-500/60">,</span>}
-                        <QuizMarkdown content={q.options.find((o) => o.id === id)?.text || id} isInline />
-                      </span>
-                    ))}
-                  </span>
-                </div>
+                {correctOptionIds.length > 0 && (
+                  <div className="text-emerald-600 dark:text-emerald-400 font-semibold flex flex-wrap items-baseline gap-1.5">
+                    <span>Correct answer:</span>
+                    <span className="inline-flex flex-wrap items-center gap-1">
+                      {correctOptionIds.map((id, cIdx) => (
+                        <span key={id} className="inline-flex items-center">
+                          {cIdx > 0 && <span className="mr-1 text-emerald-500/60">,</span>}
+                          <QuizMarkdown content={q.options.find((o) => o.id === id)?.text || id} isInline />
+                        </span>
+                      ))}
+                    </span>
+                  </div>
+                )}
               </div>
 
-              <div className="text-xs p-3 rounded-lg bg-zinc-50 dark:bg-black/40 border border-zinc-200 dark:border-white/[0.06] text-zinc-700 dark:text-zinc-300 shadow-sm dark:shadow-none">
-                <span className="font-bold text-zinc-900 dark:text-zinc-100">Explanation: </span>
-                <QuizMarkdown content={q.explanation} isInline />
-              </div>
+              {explanation && (
+                <div className="text-xs p-3 rounded-lg bg-zinc-50 dark:bg-black/40 border border-zinc-200 dark:border-white/[0.06] text-zinc-700 dark:text-zinc-300 shadow-sm dark:shadow-none">
+                  <span className="font-bold text-zinc-900 dark:text-zinc-100">Explanation: </span>
+                  <QuizMarkdown content={explanation} isInline />
+                </div>
+              )}
             </div>
           );
         })}

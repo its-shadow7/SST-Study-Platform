@@ -16,8 +16,8 @@ export interface QuizQuestion {
   type: 'single_choice' | 'multiple_choice';
   question: string;
   options: QuizOption[];
-  correctOptionIds: string[];
-  explanation: string;
+  correctOptionIds?: string[];
+  explanation?: string;
   difficulty: 'easy' | 'medium' | 'hard';
   subtopic?: string | null;
 }

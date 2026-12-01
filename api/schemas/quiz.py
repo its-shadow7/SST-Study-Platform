@@ -18,6 +18,12 @@ class SaveQuizAttemptRequest(BaseModel):
     )
 
 
+class QuestionFeedback(BaseModel):
+    is_correct: bool = False
+    correct_option_ids: List[str] = Field(default_factory=list)
+    explanation: str = ""
+
+
 class QuizAttemptResponse(BaseModel):
     note_id: str
     user_id: str
@@ -28,6 +34,7 @@ class QuizAttemptResponse(BaseModel):
     total_questions: int = 0
     percentage: int = 0
     updated_at: Optional[str] = None
+    question_feedback: Dict[str, QuestionFeedback] = Field(default_factory=dict)
 
 
 class UserQuizStats(BaseModel):

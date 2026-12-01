@@ -1,7 +1,7 @@
 """MongoDB comments, moderation, and notifications repository implementations."""
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from pymongo import ReturnDocument
 
 from api.repositories.collections import Collections
@@ -262,12 +262,21 @@ class _MongoCommentsRepo:
             logs.append(doc)
         return logs
 
-    def get_user_comment_stats(self, user_id: str) -> Tuple[int, int, List[dict]]:
+    def get_user_comment_stats(
+        self,
+        user_id: str,
+        accessible_note_ids: Optional[Set[str]] = None,
+    ) -> Tuple[int, int, List[dict]]:
         comments = list(
             self._col.find({"user_id": user_id, "status": "published"}).sort("created_at", -1)
         )
         total_comments = len(comments)
         total_upvotes = sum(c.get("score", 0) for c in comments)
+        visible_comments = (
+            [c for c in comments if (c.get("note_id") or "").strip().lower() in accessible_note_ids]
+            if accessible_note_ids is not None
+            else comments
+        )
         recent = [
             {
                 "id": str(c["_id"]),
@@ -276,7 +285,7 @@ class _MongoCommentsRepo:
                 "score": c.get("score", 0),
                 "created_at": c.get("created_at", ""),
             }
-            for c in comments[:5]
+            for c in visible_comments[:5]
         ]
         return total_comments, total_upvotes, recent
 
