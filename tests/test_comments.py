@@ -317,7 +317,9 @@ def test_sorting_newest_and_top():
     )
     id_a = res_a.json()["id"]
 
-    # Post Comment B
+    # Post Comment B (brief delay guarantees distinct timestamp on Windows clock tick)
+    import time
+    time.sleep(0.02)
     res_b = client1.post(
         f"/api/notes/{note_id}/comments",
         json={"content": "Second Comment B"},
@@ -720,6 +722,94 @@ def test_comments_reject_cross_note_parent_reply():
     assert cross_reply.status_code == 400
     assert "different" in cross_reply.json()["message"].lower() or "belong" in cross_reply.json()["message"].lower()
     assert client.get(f"/api/notes/{note_b}/comments").json()["total"] == 0
+
+
+def test_mongo_comment_report_quarantine_promotion_is_concurrency_safe():
+    """
+    Concurrent reports arriving simultaneously near the auto-quarantine threshold must
+    evaluate threshold against post-write history and declare newly_quarantined=True
+    for exactly one winning worker.
+    """
+    import copy
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timezone
+    from pymongo import ReturnDocument
+    from api.repositories.mongo.community import _MongoCommentsRepo
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    lock = threading.Lock()
+    docs = {
+        "c-race-1": {
+            "_id": "c-race-1",
+            "note_id": "test-t1-note",
+            "status": "reported",
+            "reported_by": ["u1", "u2", "u3"],
+            "moderation_reasons": ["Spam"],
+            "report_history": [
+                {"user_id": f"u{i}", "reason": "Spam", "reported_at": now_iso}
+                for i in (1, 2, 3)
+            ],
+        }
+    }
+
+    def _matches(doc, query):
+        for k, v in query.items():
+            if k == "_id" and doc.get("_id") != v:
+                return False
+            elif k == "status" and isinstance(v, dict) and "$ne" in v:
+                if doc.get("status") == v["$ne"]:
+                    return False
+            elif k == "status" and not isinstance(v, dict):
+                if doc.get("status") != v:
+                    return False
+            elif k == "reported_by" and isinstance(v, dict) and "$ne" in v:
+                if v["$ne"] in doc.get("reported_by", []):
+                    return False
+        return True
+
+    class _AtomicFakeCommentsCol:
+        def find_one(self, query):
+            with lock:
+                for d in docs.values():
+                    if _matches(d, query):
+                        return copy.deepcopy(d)
+                return None
+
+        def find_one_and_update(self, query, update, return_document=ReturnDocument.AFTER):
+            with lock:
+                for key, d in docs.items():
+                    if not _matches(d, query):
+                        continue
+                    for field, val in update.get("$addToSet", {}).items():
+                        lst = d.setdefault(field, [])
+                        if val not in lst:
+                            lst.append(val)
+                    for field, val in update.get("$push", {}).items():
+                        d.setdefault(field, []).append(val)
+                    for field, val in update.get("$set", {}).items():
+                        d[field] = val
+                    return copy.deepcopy(d)
+                return None
+
+    class _FakeDb:
+        def __getitem__(self, name):
+            return _AtomicFakeCommentsCol()
+
+    repo = _MongoCommentsRepo(_FakeDb())
+
+    barrier = threading.Barrier(2)
+
+    def _worker(uid):
+        barrier.wait()
+        return repo.report("c-race-1", uid, "Abuse", threshold=5, window_hours=2)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(_worker, ["u4", "u5"]))
+
+    assert docs["c-race-1"]["status"] == "quarantined"
+    assert set(docs["c-race-1"]["reported_by"]) == {"u1", "u2", "u3", "u4", "u5"}
+    assert sum(1 for _, newly in results if newly) == 1
 
 
 

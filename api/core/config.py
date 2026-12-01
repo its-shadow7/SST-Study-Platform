@@ -104,6 +104,28 @@ class Settings(BaseModel):
             or os.getenv("VERCEL_ENV", "").lower() == "production"
         )
 
+    def _validate_rsa_keypair(self) -> Optional[str]:
+        """Verifies base64-encoded PEM strings parse as a matching RSA private/public keypair."""
+        try:
+            priv_pem = base64.b64decode(self.JWT_PRIVATE_KEY_B64.strip(), validate=True)
+            pub_pem = base64.b64decode(self.JWT_PUBLIC_KEY_B64.strip(), validate=True)
+        except Exception:
+            return "invalid base64 encoding"
+
+        try:
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
+
+            priv_key = serialization.load_pem_private_key(priv_pem, password=None)
+            pub_key = serialization.load_pem_public_key(pub_pem)
+            if not isinstance(priv_key, RSAPrivateKey) or not isinstance(pub_key, RSAPublicKey):
+                return "keys must be RSA"
+            if priv_key.public_key().public_numbers() != pub_key.public_numbers():
+                return "private/public keys do not match"
+        except Exception:
+            return "invalid PEM keypair"
+        return None
+
     def validate_production_invariants(self) -> List[str]:
         """Returns list of missing or unsafe settings when running in production."""
         if not self.is_production:
@@ -111,6 +133,10 @@ class Settings(BaseModel):
         missing = []
         if not self.JWT_PRIVATE_KEY_B64.strip() or not self.JWT_PUBLIC_KEY_B64.strip():
             missing.append("JWT_PRIVATE_KEY_B64/JWT_PUBLIC_KEY_B64")
+        else:
+            key_err = self._validate_rsa_keypair()
+            if key_err:
+                missing.append(f"JWT_PRIVATE_KEY_B64/JWT_PUBLIC_KEY_B64 ({key_err})")
         if not self.MONGODB_URI.strip():
             missing.append("MONGODB_URI")
         if not self.UPSTASH_REDIS_REST_URL.strip() or not self.UPSTASH_REDIS_REST_TOKEN.strip():

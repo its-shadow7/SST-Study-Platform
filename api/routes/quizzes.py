@@ -118,6 +118,7 @@ def _grade_quiz_attempt(note: dict, payload: SaveQuizAttemptRequest) -> dict:
     score = sum(1 for item in question_feedback.values() if item["is_correct"])
 
     total_questions = len(questions)
+    questions_attempted = len(clean_checked)
     percentage = round((score / total_questions) * 100) if total_questions > 0 else 0
     all_checked = total_questions > 0 and all(
         clean_checked.get(q.id) and len(clean_answers.get(q.id, [])) > 0
@@ -131,6 +132,8 @@ def _grade_quiz_attempt(note: dict, payload: SaveQuizAttemptRequest) -> dict:
         "is_completed": is_completed,
         "score": score,
         "total_questions": total_questions,
+        "questions_available": total_questions,
+        "questions_attempted": questions_attempted,
         "percentage": percentage,
         "question_feedback": question_feedback,
     }
@@ -151,6 +154,7 @@ async def get_quiz_attempt(
         selected = doc.get("selected_answers", {})
         checked = doc.get("checked_questions", {})
         feedback = _build_question_feedback(_extract_note_questions(note), selected, checked)
+        total_q = doc.get("total_questions", 0)
         return QuizAttemptResponse(
             note_id=clean_note_id,
             user_id=user_id,
@@ -158,7 +162,9 @@ async def get_quiz_attempt(
             checked_questions=checked,
             is_completed=doc.get("is_completed", False),
             score=doc.get("score", 0),
-            total_questions=doc.get("total_questions", 0),
+            total_questions=total_q,
+            questions_available=doc.get("questions_available", total_q),
+            questions_attempted=doc.get("questions_attempted", len(checked)),
             percentage=doc.get("percentage", 0),
             updated_at=doc.get("updated_at"),
             question_feedback=feedback,
@@ -172,6 +178,8 @@ async def get_quiz_attempt(
         is_completed=False,
         score=0,
         total_questions=0,
+        questions_available=0,
+        questions_attempted=0,
         percentage=0,
         updated_at=None,
         question_feedback={},

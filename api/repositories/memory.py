@@ -181,46 +181,48 @@ class _InMemoryCommentsRepo:
         threshold: int,
         window_hours: int,
     ) -> Tuple[dict, bool]:
-        c = self._store.get_comment_by_id(comment_id)
-        if not c:
-            raise KeyError(comment_id)
+        with self._store._comment_lock:
+            c = self._store.get_comment_by_id(comment_id)
+            if not c:
+                raise KeyError(comment_id)
 
-        was_quarantined = c.get("status") == "quarantined"
-        if user_id not in c.get("reported_by", []):
-            c.setdefault("reported_by", []).append(user_id)
-            c.setdefault("moderation_reasons", []).append(reason)
-            now_utc = datetime.now(timezone.utc)
-            now_str = now_utc.isoformat()
-            c.setdefault("report_history", []).append({
-                "user_id": user_id,
-                "reason": reason,
-                "reported_at": now_str,
-            })
+            was_quarantined = c.get("status") == "quarantined"
+            if user_id not in c.get("reported_by", []):
+                c.setdefault("reported_by", []).append(user_id)
+                if reason not in c.setdefault("moderation_reasons", []):
+                    c["moderation_reasons"].append(reason)
+                now_utc = datetime.now(timezone.utc)
+                now_str = now_utc.isoformat()
+                c.setdefault("report_history", []).append({
+                    "user_id": user_id,
+                    "reason": reason,
+                    "reported_at": now_str,
+                })
 
-            cutoff = now_utc - timedelta(hours=window_hours)
-            recent_unique = set()
-            for r in c.get("report_history", []):
-                try:
-                    r_dt = datetime.fromisoformat(r["reported_at"])
-                    if r_dt.tzinfo is None:
-                        r_dt = r_dt.replace(tzinfo=timezone.utc)
-                    if r_dt >= cutoff and r.get("user_id"):
-                        recent_unique.add(r["user_id"])
-                except Exception:
-                    pass
+                cutoff = now_utc - timedelta(hours=window_hours)
+                recent_unique = set()
+                for r in c.get("report_history", []):
+                    try:
+                        r_dt = datetime.fromisoformat(r["reported_at"])
+                        if r_dt.tzinfo is None:
+                            r_dt = r_dt.replace(tzinfo=timezone.utc)
+                        if r_dt >= cutoff and r.get("user_id"):
+                            recent_unique.add(r["user_id"])
+                    except Exception:
+                        pass
 
-            if len(recent_unique) >= threshold:
-                c["status"] = "quarantined"
-                quarantine_reason = f"auto_quarantine: {len(recent_unique)} distinct reports within {window_hours}h"
-                if quarantine_reason not in c["moderation_reasons"]:
-                    c["moderation_reasons"].append(quarantine_reason)
-            elif c.get("status", "published") == "published":
-                c["status"] = "reported"
+                if len(recent_unique) >= threshold:
+                    c["status"] = "quarantined"
+                    quarantine_reason = f"auto_quarantine: {len(recent_unique)} distinct reports within {window_hours}h"
+                    if quarantine_reason not in c["moderation_reasons"]:
+                        c["moderation_reasons"].append(quarantine_reason)
+                elif c.get("status", "published") == "published":
+                    c["status"] = "reported"
 
-            c["updated_at"] = now_str
+                c["updated_at"] = now_str
 
-        newly_quarantined = (not was_quarantined) and (c.get("status") == "quarantined")
-        return dict(c), newly_quarantined
+            newly_quarantined = (not was_quarantined) and (c.get("status") == "quarantined")
+            return dict(c), newly_quarantined
 
     def list_moderation_queue(self) -> List[dict]:
         items = []

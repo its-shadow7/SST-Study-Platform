@@ -85,27 +85,50 @@ def test_pluggable_moderation_pipeline_deduplicates_reasons():
 
 
 def test_settings_production_invariant_validation():
+    from scripts.generate_keys import generate_keys
+
     dev_cfg = Settings(ENVIRONMENT="development")
     assert dev_cfg.validate_production_invariants() == []
 
     prod_cfg = Settings(
         ENVIRONMENT="production",
+        JWT_PRIVATE_KEY_B64="priv",
+        JWT_PUBLIC_KEY_B64="pub",
         MONGODB_URI="   ",
         ALLOW_DEV_MOCK_LOGIN=True,
         COOKIE_SECURE=False,
         APP_ORIGIN="http://localhost:5173",
     )
     missing = prod_cfg.validate_production_invariants()
+    assert any("JWT_PRIVATE_KEY_B64/JWT_PUBLIC_KEY_B64" in m for m in missing)
     assert "MONGODB_URI" in missing
     assert "GOOGLE_CLIENT_ID" in missing
     assert any("COOKIE_SECURE" in m for m in missing)
     assert any("ALLOW_DEV_MOCK_LOGIN" in m for m in missing)
     assert any("APP_ORIGIN" in m for m in missing)
 
+    priv_1, pub_1 = generate_keys()
+    _priv_2, pub_2 = generate_keys()
+
+    mismatched_cfg = Settings(
+        ENVIRONMENT="production",
+        JWT_PRIVATE_KEY_B64=priv_1,
+        JWT_PUBLIC_KEY_B64=pub_2,
+        MONGODB_URI="mongodb+srv://user:pass@cluster.mongodb.net/db",
+        UPSTASH_REDIS_REST_URL="https://redis.upstash.io",
+        UPSTASH_REDIS_REST_TOKEN="token",
+        GOOGLE_CLIENT_ID="client-id.apps.googleusercontent.com",
+        COOKIE_SECURE=True,
+        ALLOW_DEV_MOCK_LOGIN=False,
+        APP_ORIGIN="https://study.sst.dev",
+    )
+    mismatch_errors = mismatched_cfg.validate_production_invariants()
+    assert any("do not match" in err for err in mismatch_errors)
+
     valid_prod = Settings(
         ENVIRONMENT="production",
-        JWT_PRIVATE_KEY_B64="priv",
-        JWT_PUBLIC_KEY_B64="pub",
+        JWT_PRIVATE_KEY_B64=priv_1,
+        JWT_PUBLIC_KEY_B64=pub_1,
         MONGODB_URI="mongodb+srv://user:pass@cluster.mongodb.net/db",
         UPSTASH_REDIS_REST_URL="https://redis.upstash.io",
         UPSTASH_REDIS_REST_TOKEN="token",
@@ -184,3 +207,65 @@ def test_upstash_rate_limiter_uses_atomic_lua_eval(monkeypatch):
     assert "ZCARD" in lua_script
     assert "ZADD" in lua_script
     assert lua_script.index("ZCARD") < lua_script.index("ZADD")
+
+
+def test_single_authoritative_nonce_store_prevents_split_brain_and_replay(monkeypatch):
+    """
+    When Upstash is configured, nonces live solely in Upstash (no secondary MongoDB/memory
+    copy that could accept replays on Redis failure); when MongoDB is authoritative,
+    nonces live solely in MongoDB.
+    """
+    from fastapi import HTTPException
+    from api.core import security
+    from api.core.collections import Collections
+
+    security._nonce_store.clear()
+    mongo_docs = {}
+
+    class _FakeNonceCol:
+        def update_one(self, query, update, upsert=False):
+            nonce = query["nonce"]
+            mongo_docs[nonce] = dict(update["$set"])
+
+        def find_one_and_delete(self, query):
+            return mongo_docs.pop(query["nonce"], None)
+
+    fake_db = {Collections.NONCES: _FakeNonceCol()}
+    monkeypatch.setattr(security, "_get_nonce_mongo_db", lambda: fake_db)
+
+    # 1. Upstash authoritative: SET writes only to Redis, DEL consumes once, failure raises 503
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "https://mock-redis.upstash.io")
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "mock-token")
+    redis_map = {}
+
+    def fake_upstash(cmd):
+        op = cmd[0]
+        if op == "SET":
+            redis_map[cmd[1]] = cmd[2]
+            return "OK"
+        if op == "DEL":
+            return 1 if redis_map.pop(cmd[1], None) is not None else 0
+        return None
+
+    monkeypatch.setattr(security, "upstash_exec", fake_upstash)
+    nonce = security.generate_login_nonce()
+    assert nonce not in security._nonce_store
+    assert nonce not in mongo_docs
+    assert security.consume_login_nonce(nonce) is True
+    assert security.consume_login_nonce(nonce) is False
+
+    # Transient Upstash failure must fail closed (503) rather than reading Mongo/memory
+    monkeypatch.setattr(security, "upstash_exec", lambda cmd: None)
+    with pytest.raises(HTTPException) as exc_info:
+        security.consume_login_nonce(nonce)
+    assert exc_info.value.status_code == 503
+
+    # 2. MongoDB authoritative (Upstash unconfigured): writes only to MongoDB, single-use
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "")
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "")
+    monkeypatch.setattr(settings, "MONGODB_URI", "mongodb://fake-host/db")
+    mongo_nonce = security.generate_login_nonce()
+    assert mongo_nonce not in security._nonce_store
+    assert mongo_nonce in mongo_docs
+    assert security.consume_login_nonce(mongo_nonce) is True
+    assert security.consume_login_nonce(mongo_nonce) is False

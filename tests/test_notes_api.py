@@ -423,6 +423,30 @@ def test_server_side_quiz_grading_and_validation(client):
             headers={"x-csrf-token": csrf},
         ).status_code == 422
 
+        # 2b. Checking only 1 right question out of 2 must record questions_attempted=1 (100% accuracy),
+        #     not overcount questions_available=2 as total_questions_answered=2.
+        partial_resp = client.put(
+            f"/api/notes/{note_id}/quiz/attempt",
+            json={
+                "selected_answers": {"q1": ["b"]},
+                "checked_questions": {"q1": True},
+                "is_completed": False,
+            },
+            cookies=cookies,
+            headers={"x-csrf-token": csrf},
+        )
+        assert partial_resp.status_code == 200
+        p_data = partial_resp.json()
+        assert p_data["score"] == 1
+        assert p_data["questions_attempted"] == 1
+        assert p_data["questions_available"] == 2
+        partial_stats = client.get("/api/users/me/quiz-stats", cookies=cookies).json()
+        assert partial_stats["questions_available"] == 2
+        assert partial_stats["questions_attempted"] == 1
+        assert partial_stats["total_questions_answered"] == 1
+        assert partial_stats["questions_correct"] == 1
+        assert partial_stats["accuracy"] == 100
+
         # 3. Completing both questions with 1 right and 1 wrong -> 1/2 = 50%, completed=True
         valid_resp = client.put(
             f"/api/notes/{note_id}/quiz/attempt",
@@ -438,15 +462,21 @@ def test_server_side_quiz_grading_and_validation(client):
         graded = valid_resp.json()
         assert graded["score"] == 1
         assert graded["total_questions"] == 2
+        assert graded["questions_attempted"] == 2
+        assert graded["questions_available"] == 2
         assert graded["percentage"] == 50
         assert graded["is_completed"] is True
 
         stats = client.get("/api/users/me/quiz-stats", cookies=cookies).json()
         assert stats["total_correct"] == 1
+        assert stats["questions_correct"] == 1
         assert stats["total_questions_answered"] == 2
+        assert stats["questions_attempted"] == 2
+        assert stats["questions_available"] == 2
         assert stats["accuracy"] == 50
     finally:
         in_memory_store.delete_note(note_id)
+        in_memory_store.quiz_attempts.pop(f"{user_id}:{note_id}", None)
 
 
 def test_student_note_responses_strip_quiz_answer_keys_and_reveal_feedback_per_checked_question(client):
@@ -586,3 +616,63 @@ def test_student_note_responses_strip_quiz_answer_keys_and_reveal_feedback_per_c
     finally:
         in_memory_store.delete_note(note_id)
         in_memory_store.quiz_attempts.pop(f"{student_user_id}:{note_id}", None)
+
+
+def test_note_term_number_validation_and_consistency(client):
+    """
+    Note creation/upserts must require term_number >= 1 and reject metadata where
+    term_number contradicts the numeric term inside the 'term' label.
+    """
+    admin_login = client.post("/api/auth/google", json={"id_token": "mock:acca3402@gmail.com"})
+    assert admin_login.status_code == 200
+    admin_cookies = admin_login.cookies
+    admin_csrf = admin_login.json()["csrf_token"]
+
+    base_payload = {
+        "schema_version": 1,
+        "note_id": "test-term-validation-note",
+        "subject_code": "CS",
+        "topic_title": "Term Validation Check",
+        "summary": "Ensures term label and term_number agree",
+        "sections": [],
+        "approval_status": "approved",
+    }
+
+    try:
+        # Mismatch: label says Term 12, term_number says 1 -> 422
+        mismatch = client.post(
+            "/api/notes",
+            json={**base_payload, "term": "Term 12", "term_number": 1},
+            cookies=admin_cookies,
+            headers={"x-csrf-token": admin_csrf},
+        )
+        assert mismatch.status_code == 422
+
+        # Zero / negative term_number -> 422
+        zero_term = client.post(
+            "/api/notes",
+            json={**base_payload, "term": "Term 1", "term_number": 0},
+            cookies=admin_cookies,
+            headers={"x-csrf-token": admin_csrf},
+        )
+        assert zero_term.status_code == 422
+
+        neg_term = client.post(
+            "/api/notes",
+            json={**base_payload, "term": "Term 1", "term_number": -2},
+            cookies=admin_cookies,
+            headers={"x-csrf-token": admin_csrf},
+        )
+        assert neg_term.status_code == 422
+
+        # Omitted term_number is derived cleanly from 'Term 5'
+        ok_resp = client.post(
+            "/api/notes",
+            json={**base_payload, "term": "Term 5"},
+            cookies=admin_cookies,
+            headers={"x-csrf-token": admin_csrf},
+        )
+        assert ok_resp.status_code == 201
+        assert ok_resp.json()["term_number"] == 5
+    finally:
+        in_memory_store.delete_note("test-term-validation-note")

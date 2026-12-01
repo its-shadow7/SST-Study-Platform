@@ -34,6 +34,7 @@ class InMemoryStore:
         self.quiz_attempts: Dict[str, dict] = {}   # key: f"{user_id}:{note_id}"
         self.notes: Dict[str, dict] = {}           # key: note_id
         self._session_lock = threading.Lock()
+        self._comment_lock = threading.Lock()
 
     # ---------------------------------------------------------------------------
     # Notes Persistence
@@ -623,14 +624,18 @@ class InMemoryStore:
     def save_quiz_attempt(self, user_id: str, note_id: str, data: dict) -> dict:
         key = f"{user_id}:{note_id}"
         now_str = datetime.now(timezone.utc).isoformat()
+        total_q = data.get("total_questions", 0)
+        checked = data.get("checked_questions", {})
         doc = {
             "user_id": user_id,
             "note_id": note_id,
             "selected_answers": data.get("selected_answers", {}),
-            "checked_questions": data.get("checked_questions", {}),
+            "checked_questions": checked,
             "is_completed": data.get("is_completed", False),
             "score": data.get("score", 0),
-            "total_questions": data.get("total_questions", 0),
+            "total_questions": total_q,
+            "questions_available": data.get("questions_available", total_q),
+            "questions_attempted": data.get("questions_attempted", len(checked)),
             "percentage": data.get("percentage", 0),
             "updated_at": now_str,
         }
@@ -648,13 +653,23 @@ class InMemoryStore:
         user_attempts = [a for a in self.quiz_attempts.values() if a.get("user_id") == user_id]
         total_attempted = len(user_attempts)
         total_completed = sum(1 for a in user_attempts if a.get("is_completed"))
-        total_questions = sum(a.get("total_questions", 0) for a in user_attempts)
+        questions_available = sum(
+            a.get("questions_available", a.get("total_questions", 0))
+            for a in user_attempts
+        )
+        questions_attempted = sum(
+            a.get("questions_attempted", len(a.get("checked_questions", {}) or {}))
+            for a in user_attempts
+        )
         total_correct = sum(a.get("score", 0) for a in user_attempts)
-        accuracy = round((total_correct / total_questions) * 100) if total_questions > 0 else 0
+        accuracy = round((total_correct / questions_attempted) * 100) if questions_attempted > 0 else 0
         return {
             "quizzes_attempted": total_attempted,
             "quizzes_completed": total_completed,
-            "total_questions_answered": total_questions,
+            "total_questions_answered": questions_attempted,
+            "questions_available": questions_available,
+            "questions_attempted": questions_attempted,
+            "questions_correct": total_correct,
             "total_correct": total_correct,
             "accuracy": accuracy,
         }

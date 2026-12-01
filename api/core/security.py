@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional, Tuple
@@ -81,9 +82,10 @@ def extract_batch_info(email: str, ref_date: Optional[datetime] = None) -> Optio
 
 
 # ---------------------------------------------------------------------------
-# One-time nonce store
+# One-time nonce store (single authoritative backend per configuration)
 # ---------------------------------------------------------------------------
 _nonce_store: Dict[str, float] = {}
+_nonce_lock = threading.Lock()
 _NONCE_TTL_SECONDS = 300  # 5 minutes
 
 
@@ -94,69 +96,118 @@ def _purge_expired_nonces() -> None:
         del _nonce_store[k]
 
 
-def generate_login_nonce() -> str:
-    _purge_expired_nonces()
-    nonce = secrets.token_hex(24)
-    _nonce_store[nonce] = time.time()
+def _get_nonce_mongo_db():
+    from api.core.database import get_mongo_db
+    return get_mongo_db()
 
-    upstash_exec(["SET", f"nonce:{nonce}", "1", "EX", str(_NONCE_TTL_SECONDS)])
 
+def _resolve_nonce_backend() -> str:
+    """
+    Selects a single authoritative nonce backend so nonces can never split-brain
+    or replay across multiple independent stores: Upstash -> MongoDB -> In-Memory.
+    """
+    if is_upstash_configured():
+        return "upstash"
+    if (settings.MONGODB_URI or "").strip():
+        return "mongo"
     try:
-        from api.core.database import get_mongo_db
-        db = get_mongo_db()
-        if db is not None:
+        if _get_nonce_mongo_db() is not None:
+            return "mongo"
+    except Exception:
+        pass
+    return "memory"
+
+
+def generate_login_nonce() -> str:
+    nonce = secrets.token_hex(24)
+    backend = _resolve_nonce_backend()
+
+    if backend == "upstash":
+        res = upstash_exec(["SET", f"nonce:{nonce}", "1", "EX", str(_NONCE_TTL_SECONDS)])
+        if res is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Distributed login nonce store is temporarily unavailable.",
+            )
+        return nonce
+
+    if backend == "mongo":
+        try:
+            db = _get_nonce_mongo_db()
+            if db is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Database login nonce store is temporarily unavailable.",
+                )
             db[Collections.NONCES].update_one(
                 {"nonce": nonce},
                 {"$set": {"nonce": nonce, "created_at": datetime.now(timezone.utc)}},
-                upsert=True
+                upsert=True,
             )
-    except Exception as e:
-        logger.warning("Could not persist nonce to MongoDB: %s", e)
+            return nonce
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.warning("Could not persist nonce to MongoDB: %s", e)
+            raise HTTPException(
+                status_code=503,
+                detail="Database login nonce store is temporarily unavailable.",
+            )
 
+    with _nonce_lock:
+        _purge_expired_nonces()
+        _nonce_store[nonce] = time.time()
     return nonce
 
 
 def consume_login_nonce(nonce: str) -> bool:
-    if not nonce:
+    clean = (nonce or "").strip()
+    if not clean:
         return False
 
-    upstash_res = upstash_exec(["DEL", f"nonce:{nonce}"])
-    if upstash_res is not None:
-        if upstash_res == 1:
-            _nonce_store.pop(nonce, None)
-            return True
-        if is_upstash_configured():
-            _nonce_store.pop(nonce, None)
-            return False
+    backend = _resolve_nonce_backend()
 
-    try:
-        from api.core.database import get_mongo_db
-        db = get_mongo_db()
-        if db is not None:
-            doc = db[Collections.NONCES].find_one_and_delete({"nonce": nonce})
-            if doc is not None:
-                _nonce_store.pop(nonce, None)
-                created_at = doc.get("created_at")
-                if created_at:
-                    if created_at.tzinfo is None:
-                        created_at = created_at.replace(tzinfo=timezone.utc)
-                    if (datetime.now(timezone.utc) - created_at).total_seconds() <= _NONCE_TTL_SECONDS:
-                        return True
-                    return False
-                return True
-            if (settings.MONGODB_URI or "").strip():
-                _nonce_store.pop(nonce, None)
+    if backend == "upstash":
+        upstash_res = upstash_exec(["DEL", f"nonce:{clean}"])
+        if upstash_res is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Distributed login nonce store is temporarily unavailable.",
+            )
+        return upstash_res == 1
+
+    if backend == "mongo":
+        try:
+            db = _get_nonce_mongo_db()
+            if db is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Database login nonce store is temporarily unavailable.",
+                )
+            doc = db[Collections.NONCES].find_one_and_delete({"nonce": clean})
+            if doc is None:
                 return False
-    except Exception as e:
-        logger.warning("Could not consume nonce from MongoDB: %s", e)
+            created_at = doc.get("created_at")
+            if created_at:
+                if created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=timezone.utc)
+                return (datetime.now(timezone.utc) - created_at).total_seconds() <= _NONCE_TTL_SECONDS
+            return True
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.warning("Could not consume nonce from MongoDB: %s", e)
+            raise HTTPException(
+                status_code=503,
+                detail="Database login nonce store is temporarily unavailable.",
+            )
 
-    _purge_expired_nonces()
-    ts = _nonce_store.pop(nonce, None)
+    with _nonce_lock:
+        _purge_expired_nonces()
+        ts = _nonce_store.pop(clean, None)
     if ts is None:
         return False
-    if time.time() - ts > _NONCE_TTL_SECONDS:
-        return False
-    return True
+    return (time.time() - ts) <= _NONCE_TTL_SECONDS
 
 
 # ---------------------------------------------------------------------------

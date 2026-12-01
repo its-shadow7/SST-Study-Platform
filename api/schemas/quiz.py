@@ -32,6 +32,8 @@ class QuizAttemptResponse(BaseModel):
     is_completed: bool = False
     score: int = 0
     total_questions: int = 0
+    questions_available: int = 0
+    questions_attempted: int = 0
     percentage: int = 0
     updated_at: Optional[str] = None
     question_feedback: Dict[str, QuestionFeedback] = Field(default_factory=dict)
@@ -41,5 +43,8 @@ class UserQuizStats(BaseModel):
     quizzes_attempted: int = 0
     quizzes_completed: int = 0
     total_questions_answered: int = 0
+    questions_available: int = 0
+    questions_attempted: int = 0
+    questions_correct: int = 0
     total_correct: int = 0
     accuracy: int = 0

@@ -123,27 +123,34 @@ class _MongoCommentsRepo:
         window_hours: int,
     ) -> Tuple[dict, bool]:
         query = _id_query(comment_id)
-        target = self._col.find_one(query)
-        if not target:
-            raise KeyError(comment_id)
-
-        reported_by = list(target.get("reported_by", []))
-        report_history = list(target.get("report_history", []))
-        was_quarantined = target.get("status") == "quarantined"
-
-        if user_id in reported_by:
-            target["id"] = str(target["_id"])
-            return target, False
-
         now_utc = datetime.now(timezone.utc)
         now_iso = now_utc.isoformat()
-        window_threshold = now_utc - timedelta(hours=window_hours)
-
         new_entry = {"user_id": user_id, "reason": reason, "reported_at": now_iso}
-        report_history.append(new_entry)
 
+        # Step 1: Atomically record reporter & history only if user hasn't reported yet
+        updated = self._col.find_one_and_update(
+            {**query, "reported_by": {"$ne": user_id}},
+            {
+                "$addToSet": {
+                    "reported_by": user_id,
+                    "moderation_reasons": reason,
+                },
+                "$push": {"report_history": new_entry},
+                "$set": {"updated_at": now_iso},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        if updated is None:
+            existing = self._col.find_one(query)
+            if not existing:
+                raise KeyError(comment_id)
+            existing["id"] = str(existing["_id"])
+            return existing, False
+
+        # Step 2: Evaluate auto-quarantine threshold from the post-write report_history
+        window_threshold = now_utc - timedelta(hours=window_hours)
         recent_unique = set()
-        for r in report_history:
+        for r in updated.get("report_history", []):
             rep_str = r.get("reported_at")
             rep_user = r.get("user_id")
             if not rep_str or not rep_user:
@@ -157,31 +164,35 @@ class _MongoCommentsRepo:
             except Exception:
                 pass
 
-        is_quarantined = len(recent_unique) >= threshold
-        reasons_to_add = [reason]
-        update_set: Dict[str, Any] = {"updated_at": now_iso}
-
-        if is_quarantined:
-            update_set["status"] = "quarantined"
+        # Step 3: Atomically transition status; only the winning worker reports newly_quarantined=True
+        newly_quarantined = False
+        if len(recent_unique) >= threshold:
             quarantine_reason = f"auto_quarantine: {len(recent_unique)} distinct reports within {window_hours}h"
-            reasons_to_add.append(quarantine_reason)
-        elif target.get("status", "published") == "published":
-            update_set["status"] = "reported"
-
-        updated = self._col.find_one_and_update(
-            query,
-            {
-                "$addToSet": {
-                    "reported_by": user_id,
-                    "moderation_reasons": {"$each": reasons_to_add},
+            promoted = self._col.find_one_and_update(
+                {**query, "status": {"$ne": "quarantined"}},
+                {
+                    "$set": {"status": "quarantined", "updated_at": now_iso},
+                    "$addToSet": {"moderation_reasons": quarantine_reason},
                 },
-                "$push": {"report_history": new_entry},
-                "$set": update_set,
-            },
-            return_document=ReturnDocument.AFTER,
-        )
+                return_document=ReturnDocument.AFTER,
+            )
+            if promoted is not None:
+                updated = promoted
+                newly_quarantined = True
+            else:
+                latest = self._col.find_one(query)
+                if latest is not None:
+                    updated = latest
+        else:
+            reported_doc = self._col.find_one_and_update(
+                {**query, "status": "published"},
+                {"$set": {"status": "reported", "updated_at": now_iso}},
+                return_document=ReturnDocument.AFTER,
+            )
+            if reported_doc is not None:
+                updated = reported_doc
+
         updated["id"] = str(updated["_id"])
-        newly_quarantined = (not was_quarantined) and is_quarantined
         return updated, newly_quarantined
 
     def list_moderation_queue(self) -> List[dict]:

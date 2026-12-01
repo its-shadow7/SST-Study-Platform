@@ -29,13 +29,23 @@ class _MongoQuizzesRepo:
         attempts = list(self._col.find({"user_id": user_id}))
         total_attempted = len(attempts)
         total_completed = sum(1 for a in attempts if a.get("is_completed"))
-        total_questions = sum(a.get("total_questions", 0) for a in attempts)
+        questions_available = sum(
+            a.get("questions_available", a.get("total_questions", 0))
+            for a in attempts
+        )
+        questions_attempted = sum(
+            a.get("questions_attempted", len(a.get("checked_questions", {}) or {}))
+            for a in attempts
+        )
         total_correct = sum(a.get("score", 0) for a in attempts)
-        accuracy = round((total_correct / total_questions) * 100) if total_questions > 0 else 0
+        accuracy = round((total_correct / questions_attempted) * 100) if questions_attempted > 0 else 0
         return {
             "quizzes_attempted": total_attempted,
             "quizzes_completed": total_completed,
-            "total_questions_answered": total_questions,
+            "total_questions_answered": questions_attempted,
+            "questions_available": questions_available,
+            "questions_attempted": questions_attempted,
+            "questions_correct": total_correct,
             "total_correct": total_correct,
             "accuracy": accuracy,
         }

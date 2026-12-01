@@ -149,6 +149,9 @@ export interface PublicUserProfile {
     quizzes_attempted: number;
     quizzes_completed: number;
     total_questions_answered: number;
+    questions_available?: number;
+    questions_attempted?: number;
+    questions_correct?: number;
     total_correct: number;
     accuracy: number;
   };
