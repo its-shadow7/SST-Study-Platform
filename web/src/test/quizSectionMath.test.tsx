@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import { QuizSection } from '@/components/QuizSection';
 import { Quiz } from '@/types/note';
 
@@ -72,8 +72,11 @@ describe('QuizSection LaTeX Math Rendering Acceptance Test', () => {
     vi.clearAllMocks();
   });
 
-  it('renders LaTeX formulas as KaTeX mathematical elements in question and options', () => {
+  it('renders LaTeX formulas as KaTeX mathematical elements in question and options', async () => {
     const { container } = render(<QuizSection quiz={sampleQuiz} noteId="cml-t5-l09" />);
+    await act(async () => {
+      await Promise.resolve();
+    });
 
     // Verify KaTeX math elements exist in the DOM
     const katexElements = container.querySelectorAll('.katex');
@@ -91,8 +94,11 @@ describe('QuizSection LaTeX Math Rendering Acceptance Test', () => {
     });
   });
 
-  it('renders LaTeX in explanation card after checking the answer', () => {
+  it('renders LaTeX in explanation card after checking the answer', async () => {
     const { container } = render(<QuizSection quiz={sampleQuiz} noteId="cml-t5-l09" />);
+    await act(async () => {
+      await Promise.resolve();
+    });
 
     // Select the correct option (option 2: Euclidean distance)
     const optionButtons = screen.getAllByRole('button').filter((b) =>
@@ -102,7 +108,10 @@ describe('QuizSection LaTeX Math Rendering Acceptance Test', () => {
 
     // Click "Check Answer"
     const checkBtn = screen.getByRole('button', { name: /check answer/i });
-    fireEvent.click(checkBtn);
+    await act(async () => {
+      fireEvent.click(checkBtn);
+      await Promise.resolve();
+    });
 
     // Verify explanation card is displayed
     expect(screen.getByText('Explanation')).toBeDefined();
@@ -114,8 +123,11 @@ describe('QuizSection LaTeX Math Rendering Acceptance Test', () => {
     expect(explanationKatex && explanationKatex.length).toBeGreaterThan(0);
   });
 
-  it('renders LaTeX math in question-by-question review screen upon completion', () => {
+  it('renders LaTeX math in question-by-question review screen upon completion', async () => {
     const { container } = render(<QuizSection quiz={sampleQuiz} noteId="cml-t5-l09" />);
+    await act(async () => {
+      await Promise.resolve();
+    });
 
     // Select option 2
     const optionButtons = screen.getAllByRole('button').filter((b) =>
@@ -125,11 +137,17 @@ describe('QuizSection LaTeX Math Rendering Acceptance Test', () => {
 
     // Check answer
     const checkBtn = screen.getByRole('button', { name: /check answer/i });
-    fireEvent.click(checkBtn);
+    await act(async () => {
+      fireEvent.click(checkBtn);
+      await Promise.resolve();
+    });
 
     // Click "View Results" to complete the quiz
     const nextBtn = screen.getByRole('button', { name: /view results/i });
-    fireEvent.click(nextBtn);
+    await act(async () => {
+      fireEvent.click(nextBtn);
+      await Promise.resolve();
+    });
 
     // Verify Review / Summary screen
     expect(screen.getByText('Topic Quiz Completed!')).toBeDefined();

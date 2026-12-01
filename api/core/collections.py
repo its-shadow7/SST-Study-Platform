@@ -1,0 +1,15 @@
+"""Canonical MongoDB collection name constants shared across API and CLI scripts."""
+
+
+class Collections:
+    USERS = "users"
+    SESSIONS = "sessions"
+    BOOKMARKS = "bookmarks"
+    COMMENTS = "comments"
+    SCRATCHPADS = "scratchpads"
+    QUIZ_ATTEMPTS = "quiz_attempts"
+    NOTES = "notes"
+    NOTIFICATIONS = "notifications"
+    MODERATION_LOGS = "moderation_logs"
+    NONCES = "nonces"
+    CSRF_TOKENS = "csrf_tokens"

@@ -1,8 +1,7 @@
 # Environment files
 .env
 .env.*
-.env.local
-.env.*.local
+!.env.example
 
 # Node
 node_modules/
@@ -27,10 +26,7 @@ venv/
 .DS_Store
 Thumbs.db
 
-#origanl notes
-Original_Notes/
-.vercel
-.env*
-
-scratch/
+# Local raw content, archives & PDFs
+content/raw/
+archive/
 *.pdf

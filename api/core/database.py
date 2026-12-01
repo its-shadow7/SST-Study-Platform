@@ -8,6 +8,7 @@ from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional
 from api.core.config import settings
+from api.core.collections import Collections
 
 logger = logging.getLogger("api.core.database")
 
@@ -50,34 +51,34 @@ def get_mongo_db():
         _mongo_db = _mongo_client[settings.MONGODB_DB_NAME]
 
         # Ensure indexes
-        _mongo_db.users.create_index("google_sub_id", unique=True)
-        _mongo_db.users.create_index("username", unique=True, sparse=True)
-        _mongo_db.sessions.create_index("refresh_token_hash", unique=True)
+        _mongo_db[Collections.USERS].create_index("google_sub_id", unique=True)
+        _mongo_db[Collections.USERS].create_index("username", unique=True, sparse=True)
+        _mongo_db[Collections.SESSIONS].create_index("refresh_token_hash", unique=True)
         try:
-            _mongo_db.sessions.create_index("expires_at", expireAfterSeconds=0)
+            _mongo_db[Collections.SESSIONS].create_index("expires_at", expireAfterSeconds=0)
         except Exception:
             try:
-                _mongo_db.sessions.drop_index("expires_at_1")
-                _mongo_db.sessions.create_index("expires_at", expireAfterSeconds=0)
+                _mongo_db[Collections.SESSIONS].drop_index("expires_at_1")
+                _mongo_db[Collections.SESSIONS].create_index("expires_at", expireAfterSeconds=0)
             except Exception as e2:
                 logger.warning("Could not update TTL index on sessions.expires_at: %s", e2)
 
-        _mongo_db.bookmarks.create_index([("user_id", 1), ("note_id", 1)], unique=True)
-        _mongo_db.bookmarks.create_index([("user_id", 1), ("created_at", -1)])
-        _mongo_db.comments.create_index([("note_id", 1), ("created_at", -1)])
-        _mongo_db.comments.create_index("user_id")
-        _mongo_db.scratchpads.create_index([("user_id", 1), ("note_id", 1)], unique=True)
-        _mongo_db.quiz_attempts.create_index([("user_id", 1), ("note_id", 1)], unique=True)
+        _mongo_db[Collections.BOOKMARKS].create_index([("user_id", 1), ("note_id", 1)], unique=True)
+        _mongo_db[Collections.BOOKMARKS].create_index([("user_id", 1), ("created_at", -1)])
+        _mongo_db[Collections.COMMENTS].create_index([("note_id", 1), ("created_at", -1)])
+        _mongo_db[Collections.COMMENTS].create_index("user_id")
+        _mongo_db[Collections.SCRATCHPADS].create_index([("user_id", 1), ("note_id", 1)], unique=True)
+        _mongo_db[Collections.QUIZ_ATTEMPTS].create_index([("user_id", 1), ("note_id", 1)], unique=True)
 
         # Notes collection indexes (Phase 2 requirement)
-        _mongo_db.notes.create_index("note_id", unique=True)
-        _mongo_db.notes.create_index([("approval_status", 1), ("term_number", 1), ("subject_code", 1)])
+        _mongo_db[Collections.NOTES].create_index("note_id", unique=True)
+        _mongo_db[Collections.NOTES].create_index([("approval_status", 1), ("term_number", 1), ("subject_code", 1)])
 
         try:
-            _mongo_db.nonces.create_index("nonce", unique=True)
-            _mongo_db.nonces.create_index("created_at", expireAfterSeconds=300)
-            _mongo_db.csrf_tokens.create_index("token", unique=True)
-            _mongo_db.csrf_tokens.create_index("expires_at", expireAfterSeconds=0)
+            _mongo_db[Collections.NONCES].create_index("nonce", unique=True)
+            _mongo_db[Collections.NONCES].create_index("created_at", expireAfterSeconds=300)
+            _mongo_db[Collections.CSRF_TOKENS].create_index("token", unique=True)
+            _mongo_db[Collections.CSRF_TOKENS].create_index("expires_at", expireAfterSeconds=0)
         except Exception as e_idx:
             logger.warning("Could not create TTL index on nonces/csrf_tokens: %s", e_idx)
 
@@ -86,6 +87,28 @@ def get_mongo_db():
     except Exception as e:
         logger.error(f"Failed to connect to MongoDB Atlas: {e}")
         return None
+
+
+def get_db_or_fail():
+    """
+    Returns the active MongoDB database.
+    In production (MONGODB_URI configured), raises 503 if the connection is
+    unavailable instead of silently falling back to in-memory storage.
+    In local development (no MONGODB_URI), returns None so callers use
+    in_memory_store.
+    """
+    from fastapi import HTTPException
+    from api.core.security import is_dev_mock_login_allowed
+
+    db = get_mongo_db()
+    if db is None and settings.MONGODB_URI:
+        if not is_dev_mock_login_allowed():
+            raise HTTPException(
+                status_code=503,
+                detail="Database unavailable. Please try again shortly.",
+            )
+        logger.warning("MongoDB Atlas unavailable; falling back to in-memory store for development.")
+    return db
 
 
 # ==============================================================================
@@ -736,7 +759,7 @@ def seed_initial_notes(db=None) -> int:
 
     if db is not None and operations:
         try:
-            res = db.notes.bulk_write(operations, ordered=False)
+            res = db[Collections.NOTES].bulk_write(operations, ordered=False)
             logger.info(
                 f"[Seeder] MongoDB Atlas notes seeded: {res.upserted_count} new notes inserted."
             )

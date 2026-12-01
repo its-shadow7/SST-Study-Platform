@@ -11,8 +11,12 @@ import {
   Loader2,
   ExternalLink,
 } from 'lucide-react';
-import { api } from '@/services/apiClient';
-import { NotificationItem, NotificationListResponse } from '@/types/note';
+import { NotificationItem } from '@/types/note';
+import {
+  fetchNotifications as fetchNotificationsApi,
+  markAllNotificationsRead,
+  markNotificationRead,
+} from '@/services/workspaceService';
 
 export const NotificationsDropdown: React.FC = () => {
   const [isOpen, setIsOpen] = useState(false);
@@ -26,7 +30,7 @@ export const NotificationsDropdown: React.FC = () => {
   const fetchNotifications = useCallback(async (showSpinner = false) => {
     try {
       if (showSpinner) setLoading(true);
-      const res = await api.get<NotificationListResponse>('/api/notifications');
+      const res = await fetchNotificationsApi();
       setNotifications(res.notifications || []);
       setUnreadCount(res.unread_count || 0);
     } catch {
@@ -81,7 +85,7 @@ export const NotificationsDropdown: React.FC = () => {
       );
       setUnreadCount((prev) => Math.max(0, prev - 1));
       try {
-        await api.patch(`/api/notifications/${encodeURIComponent(item.id)}/read`);
+        await markNotificationRead(item.id);
       } catch {
         // Ignored
       }
@@ -109,7 +113,7 @@ export const NotificationsDropdown: React.FC = () => {
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
     setUnreadCount(0);
     try {
-      await api.post('/api/notifications/mark-all-read');
+      await markAllNotificationsRead();
     } catch {
       void fetchNotifications();
     } finally {

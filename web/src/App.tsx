@@ -1,21 +1,30 @@
-import React, { useState, useEffect } from 'react';
+import React, { Suspense, lazy, useState, useEffect } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
 import { NoteIndexItem } from '@/types/note';
 import { fetchNotesIndex } from '@/services/notesService';
 import { Navbar } from '@/components/Navbar';
 import { SearchModal } from '@/components/SearchModal';
-import { LoginPage } from '@/pages/LoginPage';
-import { TermsPage } from '@/pages/TermsPage';
-import { ReaderPage } from '@/pages/ReaderPage';
-import { BookmarksPage } from '@/pages/BookmarksPage';
-import { SettingsPage } from '@/pages/SettingsPage';
-import { ModerationPage } from '@/pages/ModerationPage';
-import { ProfilePage } from '@/pages/ProfilePage';
-import { NoteStudioPage } from '@/pages/NoteStudioPage';
 import { ProfileSetupModal } from '@/components/ProfileSetupModal';
 import { NoteRedirector } from '@/components/NoteRedirector';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { Layers, AlertCircle, RotateCcw } from 'lucide-react';
+
+const LoginPage = lazy(() => import('@/pages/LoginPage'));
+const TermsPage = lazy(() => import('@/pages/TermsPage'));
+const ReaderPage = lazy(() => import('@/pages/ReaderPage'));
+const BookmarksPage = lazy(() => import('@/pages/BookmarksPage'));
+const SettingsPage = lazy(() => import('@/pages/SettingsPage'));
+const ModerationPage = lazy(() => import('@/pages/ModerationPage'));
+const ProfilePage = lazy(() => import('@/pages/ProfilePage'));
+const NoteStudioPage = lazy(() => import('@/pages/NoteStudioPage'));
+
+const PageLoadingFallback: React.FC = () => (
+  <div className="flex-1 flex flex-col items-center justify-center py-24 space-y-3 select-none">
+    <Layers className="w-5 h-5 text-blue-500 animate-spin" />
+    <span className="text-xs text-zinc-500 font-mono">Loading view...</span>
+  </div>
+);
 
 export const App: React.FC = () => {
   const { user, loading: authLoading } = useAuth();
@@ -115,7 +124,9 @@ export const App: React.FC = () => {
 
       {/* Main Content Router */}
       <div className="flex-1 flex flex-col">
-        <Routes>
+        <ErrorBoundary>
+          <Suspense fallback={<PageLoadingFallback />}>
+            <Routes>
           {/* Login Wall */}
           <Route path="/login" element={<LoginPage />} />
 
@@ -288,7 +299,9 @@ export const App: React.FC = () => {
               />
             }
           />
-        </Routes>
+            </Routes>
+          </Suspense>
+        </ErrorBoundary>
       </div>
 
       {/* Global Command Palette Search Overlay */}

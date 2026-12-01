@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { BrowserRouter } from 'react-router-dom';
 import { MarkdownViewer } from '@/components/MarkdownViewer';
 import { SearchModal } from '@/components/SearchModal';
@@ -81,6 +81,7 @@ describe('Frontend Component Acceptance Suite', () => {
 
   // 1. Session Restoration Test
   it('renders session restoration loading state when authLoading is true', () => {
+    currentMockUser = null;
     currentMockAuthLoading = true;
     render(
       <BrowserRouter>
@@ -166,8 +167,9 @@ describe('Frontend Component Acceptance Suite', () => {
   });
 
   // 4. Mobile Drawer & Mobile TOC Behavior
-  it('handles mobile drawer dialog accessibility, escape key, and mobile TOC toggle', () => {
+  it('handles mobile drawer dialog accessibility, escape key, and mobile TOC toggle', async () => {
     const handleCloseMobile = vi.fn();
+    vi.spyOn(api, 'get').mockResolvedValue({ bookmarks: [], note_ids: [] });
 
     render(
       <BrowserRouter>
@@ -184,6 +186,9 @@ describe('Frontend Component Acceptance Suite', () => {
         </BookmarkProvider>
       </BrowserRouter>
     );
+    await act(async () => {
+      await Promise.resolve();
+    });
 
     // Dialog accessibility attributes
     const drawer = screen.getByRole('dialog');
@@ -330,9 +335,12 @@ describe('Frontend Component Acceptance Suite', () => {
       expect(screen.getByText('5')).toBeDefined();
     });
 
-    // Click upvote -> score becomes 6 optimistically
+    // Click upvote -> score becomes 6 optimistically and settles cleanly
     const upBtn = screen.getByRole('button', { name: /upvote comment/i });
-    fireEvent.click(upBtn);
+    await act(async () => {
+      fireEvent.click(upBtn);
+      await Promise.resolve();
+    });
     expect(screen.getByText('6')).toBeDefined();
 
     expect(voteSpy).toHaveBeenCalledWith(

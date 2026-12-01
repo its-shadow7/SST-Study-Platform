@@ -10,36 +10,11 @@ import {
   Loader2,
   Target,
 } from 'lucide-react';
-import { api } from '@/services/apiClient';
+import { PublicUserProfile } from '@/types/note';
+import { fetchPublicUserProfile } from '@/services/userService';
 import { RoleBadge } from './RoleBadge';
 
-export interface PublicUserProfile {
-  user_id: string;
-  username: string;
-  display_name: string;
-  avatar_url?: string | null;
-  bio?: string | null;
-  role: 'student' | 'moderator' | 'admin';
-  active_term: number;
-  batch_year?: number | null;
-  total_comments: number;
-  total_upvotes: number;
-  badges: string[];
-  recent_comments: Array<{
-    id: string;
-    note_id: string;
-    content: string;
-    score: number;
-    created_at: string;
-  }>;
-  quiz_stats?: {
-    quizzes_attempted: number;
-    quizzes_completed: number;
-    total_questions_answered: number;
-    total_correct: number;
-    accuracy: number;
-  };
-}
+export type { PublicUserProfile };
 
 interface StudentProfileModalProps {
   username: string | null;
@@ -61,9 +36,7 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
       try {
         setLoading(true);
         setError(null);
-        const data = await api.get<PublicUserProfile>(
-          `/api/users/${encodeURIComponent(username)}/profile`
-        );
+        const data = await fetchPublicUserProfile(username);
         setProfile(data);
       } catch (err: any) {
         setError(err.message || 'Could not load student profile.');

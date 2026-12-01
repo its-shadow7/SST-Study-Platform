@@ -25,10 +25,12 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { RoleBadge } from '@/components/RoleBadge';
+import { useCurriculumConfig } from '@/services/curriculumService';
 
 export const SettingsPage: React.FC = () => {
   const { user, logout, deleteAccount, updateProfile } = useAuth();
   const { theme, resolvedTheme, setTheme } = useTheme();
+  const { total_terms: totalTerms, terms_per_year: termsPerYear } = useCurriculumConfig();
   const navigate = useNavigate();
 
   // Profile Form state
@@ -75,8 +77,11 @@ export const SettingsPage: React.FC = () => {
       return;
     }
 
-    if (activeTerm < 1 || activeTerm > 12) {
-      toast.error('Active term must be between 1 and 12');
+    const maxAllowed = user.role === 'admin' || user.role === 'moderator' || user.is_special
+      ? totalTerms
+      : (user.max_allowed_term ?? totalTerms);
+    if (activeTerm < 1 || activeTerm > maxAllowed) {
+      toast.error(`Active term must be between 1 and ${maxAllowed}`);
       return;
     }
 
@@ -321,17 +326,21 @@ export const SettingsPage: React.FC = () => {
               onChange={(e) => setActiveTerm(parseInt(e.target.value, 10))}
               className="w-full bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-blue-500 transition-colors cursor-pointer shadow-sm dark:shadow-none"
             >
-              {Array.from({ length: 12 }, (_, i) => i + 1).map((t) => {
-                const year = Math.ceil(t / 4);
+              {Array.from({ length: totalTerms }, (_, i) => i + 1).map((t) => {
+                const year = Math.ceil(t / termsPerYear);
+                const maxAllowed = user.role === 'admin' || user.role === 'moderator' || user.is_special
+                  ? totalTerms
+                  : (user.max_allowed_term ?? totalTerms);
+                const locked = t > maxAllowed;
                 return (
-                  <option key={t} value={t} className="bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100">
-                    Term {t} (Year {year} Curriculum)
+                  <option key={t} value={t} disabled={locked} className="bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100">
+                    Term {t} (Year {year} Curriculum){locked ? ' (Locked)' : ''}
                   </option>
                 );
               })}
             </select>
             <p className="text-[11px] text-zinc-500">
-              Restricted to Terms 1–12. Sets your primary term across the study platform.
+              Sets your primary curriculum landing term (Terms 1–{totalTerms}).
             </p>
           </div>
         </div>
@@ -541,3 +550,4 @@ export const SettingsPage: React.FC = () => {
     </div>
   );
 };
+export default SettingsPage;

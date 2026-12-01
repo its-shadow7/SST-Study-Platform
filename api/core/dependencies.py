@@ -1,29 +1,11 @@
 import logging
-from fastapi import Request, HTTPException, status, Depends
-from api.core.security import decode_access_jwt, is_dev_mock_login_allowed, is_special_email
-from api.core.database import get_mongo_db, in_memory_store
-from api.core.config import settings
+from fastapi import HTTPException, Request, status
+
+from api.core.database import get_db_or_fail
+from api.core.security import decode_access_jwt, is_special_email
+from api.repositories import get_repositories
 
 logger = logging.getLogger("api.core.dependencies")
-
-
-def get_db_or_fail():
-    """
-    Returns the active MongoDB database.
-    In production (MONGODB_URI configured), raises 503 if the connection is
-    unavailable instead of silently falling back to in-memory storage.
-    In local development (no MONGODB_URI), returns None so callers use
-    in_memory_store.
-    """
-    db = get_mongo_db()
-    if db is None and settings.MONGODB_URI:
-        if not is_dev_mock_login_allowed():
-            raise HTTPException(
-                status_code=503,
-                detail="Database unavailable. Please try again shortly."
-            )
-        logger.warning("MongoDB Atlas unavailable; falling back to in-memory store for development.")
-    return db
 
 
 async def get_current_student(request: Request) -> dict:
@@ -40,33 +22,22 @@ async def get_current_student(request: Request) -> dict:
     if not access_token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required: No access token provided."
+            detail="Authentication required: No access token provided.",
         )
 
     claims = decode_access_jwt(access_token)
     sub = claims.get("sub")
 
-    db = get_db_or_fail()
-    if db is not None:
-        user = db.users.find_one({"google_sub_id": sub})
-        if not user or user.get("status") != "active":
-            raise HTTPException(status_code=401, detail="User account is inactive or not found.")
-        user["user_id"] = str(user["_id"])
-        if is_special_email(user.get("email")):
-            user["role"] = "admin"
-        else:
-            user["role"] = user.get("role") or "student"
-        return user
+    repos = get_repositories()
+    user = repos.users.get_by_sub(sub)
+    if not user or user.get("status") != "active":
+        raise HTTPException(status_code=401, detail="User account is inactive or not found.")
+
+    if is_special_email(user.get("email")):
+        user["role"] = "admin"
     else:
-        user = in_memory_store.get_user_by_sub(sub)
-        if not user or user.get("status") != "active":
-            raise HTTPException(status_code=401, detail="User account is inactive or not found.")
-        user["user_id"] = user["_id"]
-        if is_special_email(user.get("email")):
-            user["role"] = "admin"
-        else:
-            user["role"] = user.get("role") or "student"
-        return user
+        user["role"] = user.get("role") or "student"
+    return user
 
 
 def require_roles(allowed_roles: list[str]):
@@ -82,7 +53,7 @@ def require_roles(allowed_roles: list[str]):
             return user
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Forbidden: Insufficient permissions."
+            detail="Forbidden: Insufficient permissions.",
         )
     return role_checker
 
@@ -91,3 +62,11 @@ async def require_moderator(request: Request) -> dict:
     """Dependency shorthand requiring moderator or admin privileges."""
     checker = require_roles(["moderator", "admin"])
     return await checker(request)
+
+
+__all__ = [
+    "get_db_or_fail",
+    "get_current_student",
+    "require_roles",
+    "require_moderator",
+]

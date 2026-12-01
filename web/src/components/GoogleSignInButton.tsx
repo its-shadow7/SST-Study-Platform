@@ -26,9 +26,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isRendered, setIsRendered] = useState<boolean>(false);
   const containerId = useId();
-  const clientId =
-    import.meta.env.VITE_GOOGLE_CLIENT_ID ||
-    '444963267728-lorfogrhkf1dscm0nhfrj9ath23n2p6h.apps.googleusercontent.com';
+  const clientId = (import.meta.env.VITE_GOOGLE_CLIENT_ID || '').trim();
 
   useEffect(() => {
     // Keep active handler pointed to current instance
@@ -37,6 +35,8 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
   }, [loginWithGoogle]);
 
   useEffect(() => {
+    if (!clientId) return;
+
     let checkInterval: ReturnType<typeof setInterval> | null = null;
     let isCancelled = false;
 
@@ -112,6 +112,10 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
   }, [clientId, theme, size]);
 
   const handleManualTrigger = () => {
+    if (!clientId) {
+      setErrorMessage('Google Sign-In is not configured (missing VITE_GOOGLE_CLIENT_ID).');
+      return;
+    }
     if (window.google?.accounts?.id) {
       window.google.accounts.id.prompt();
     } else {

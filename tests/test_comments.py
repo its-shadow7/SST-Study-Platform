@@ -1,9 +1,9 @@
 import uuid
 import pytest
 from fastapi.testclient import TestClient
-from api.config import settings
+from api.core.config import settings
 from api.index import app
-from api.database import in_memory_store, get_mongo_db
+from api.core.database import in_memory_store, get_mongo_db
 
 @pytest.fixture(autouse=True)
 def setup_test_env(monkeypatch):
@@ -350,7 +350,6 @@ def test_content_moderation_flags_violation(monkeypatch):
         return MockFlaggedResponse()
 
     monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
-    from api.config import settings
     monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-mock-key")
 
     res_flagged = client.post(
@@ -540,25 +539,23 @@ def test_moderation_queue_rbac_and_resolution():
 def test_comment_rate_limiting_upstash_failure_dev_fallback(monkeypatch):
     """
     Reliability check: When Upstash Redis fails in local development,
-    the fallback path calls os.getenv without raising NameError and uses the
-    in-memory limiter.
+    the fallback path falls back cleanly to the in-memory limiter.
     """
-    from api.comments import check_comment_rate_limit
+    import asyncio
+    from api.routes.comments import check_comment_rate_limit
     from fastapi import HTTPException
 
-    # Simulate Upstash failure
-    def mock_upstash_fail(*args, **kwargs):
+    async def mock_upstash_fail(*args, **kwargs):
         raise HTTPException(status_code=503, detail="Simulated Upstash connection outage")
 
-    monkeypatch.setattr("api.comments.check_upstash_rate_limit", mock_upstash_fail)
+    monkeypatch.setattr("api.core.rate_limiter.check_upstash_rate_limit_async", mock_upstash_fail)
     monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "https://mock-redis.upstash.io")
     monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "mock-token")
     monkeypatch.setattr(settings, "ENVIRONMENT", "development")
     monkeypatch.delenv("VERCEL_ENV", raising=False)
 
-    # In dev mode, this should fall back to memory without raising NameError or unhandled exception
     try:
-        check_comment_rate_limit("test-user-dev-fallback")
+        asyncio.run(check_comment_rate_limit("test-user-dev-fallback"))
     except NameError as ne:
         pytest.fail(f"NameError raised during Upstash fallback: {ne}")
     except HTTPException as he:
@@ -570,7 +567,7 @@ def test_comment_sanitization_adversarial_xss():
     Security check: Adversarial HTML, script tags, event listeners, and dangerous URL protocols
     are stripped from comment bodies.
     """
-    from api.comments import sanitize_comment_content
+    from api.routes.comments import sanitize_comment_content
 
     # 1. Script tag with body
     s1 = sanitize_comment_content("<script>alert('xss')</script>Hello World")

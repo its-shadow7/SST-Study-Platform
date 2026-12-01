@@ -14,9 +14,9 @@ import {
   Target,
 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
-import { api } from '@/services/apiClient';
 import { RoleBadge } from '@/components/RoleBadge';
-import { PublicUserProfile } from '@/components/StudentProfileModal';
+import { PublicUserProfile } from '@/types/note';
+import { fetchPublicUserProfile } from '@/services/userService';
 
 export const ProfilePage: React.FC = () => {
   const { username } = useParams<{ username: string }>();
@@ -33,9 +33,7 @@ export const ProfilePage: React.FC = () => {
       try {
         setLoading(true);
         setError(null);
-        const data = await api.get<PublicUserProfile>(
-          `/api/users/${encodeURIComponent(username)}/profile`
-        );
+        const data = await fetchPublicUserProfile(username);
         setProfile(data);
       } catch (err: any) {
         setError(err.message || 'Could not load student profile.');

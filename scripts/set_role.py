@@ -7,7 +7,7 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 from api.core.database import get_mongo_db
-from api.core.config import settings
+from api.repositories.collections import Collections
 
 
 def print_usage():
@@ -35,7 +35,7 @@ def main():
         sys.exit(1)
 
     if sys.argv[1] == "--list":
-        users = list(db.users.find({}, {"email": 1, "username": 1, "display_name": 1, "role": 1}))
+        users = list(db[Collections.USERS].find({}, {"email": 1, "username": 1, "display_name": 1, "role": 1}))
         if not users:
             print("\nNo users found in database.")
             return
@@ -70,13 +70,13 @@ def main():
         ]
     }
 
-    user = db.users.find_one(query)
+    user = db[Collections.USERS].find_one(query)
     if not user:
         print(f"\n[!] User not found matching identifier: '{target_identifier}'")
         print("    Ensure the student has logged in at least once via Google GIS.")
         sys.exit(1)
 
-    res = db.users.update_one(
+    res = db[Collections.USERS].update_one(
         {"_id": user["_id"]},
         {"$set": {"role": new_role}}
     )

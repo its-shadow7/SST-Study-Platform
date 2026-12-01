@@ -2,10 +2,12 @@ import React from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
 import { GoogleSignInButton } from '@/components/GoogleSignInButton';
+import { useCurriculumConfig } from '@/services/curriculumService';
 import { ShieldCheck, Sparkles, GraduationCap } from 'lucide-react';
 
 export const LoginPage: React.FC = () => {
   const { user, loading, loginDevMock, error } = useAuth();
+  const { allowed_domain } = useCurriculumConfig();
   const navigate = useNavigate();
 
   // If already authenticated, redirect to curriculum hub
@@ -40,7 +42,7 @@ export const LoginPage: React.FC = () => {
           <ShieldCheck className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0" />
           <p className="text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
             Restricted student portal. Only verified SST students with a valid{' '}
-            <strong className="text-zinc-900 dark:text-zinc-100">@sst.scaler.com</strong> account can sign in.
+            <strong className="text-zinc-900 dark:text-zinc-100">@{allowed_domain}</strong> account can sign in.
           </p>
         </div>
 
@@ -58,7 +60,7 @@ export const LoginPage: React.FC = () => {
             <div className="flex items-center gap-2">
               <button
                 onClick={() => {
-                  loginDevMock('student@sst.scaler.com')
+                  loginDevMock(`student@${allowed_domain}`)
                     .then(() => navigate('/terms'))
                     .catch((e) => console.error('Dev bypass error:', e));
                 }}
@@ -69,7 +71,7 @@ export const LoginPage: React.FC = () => {
               </button>
               <button
                 onClick={() => {
-                  loginDevMock('admin@sst.scaler.com')
+                  loginDevMock(`admin@${allowed_domain}`)
                     .then(() => navigate('/terms'))
                     .catch((e) => console.error('Dev bypass error:', e));
                 }}
@@ -96,3 +98,4 @@ export const LoginPage: React.FC = () => {
     </div>
   );
 };
+export default LoginPage;

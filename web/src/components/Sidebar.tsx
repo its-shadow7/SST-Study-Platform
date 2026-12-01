@@ -3,8 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import { NoteIndexItem } from '@/types/note';
 import { useBookmarks } from '@/context/BookmarkContext';
 import { useAuth } from '@/context/AuthContext';
-import { api } from '@/services/apiClient';
-import { ScratchpadSummary } from '@/types/scratchpad';
+import { useCurriculumConfig } from '@/services/curriculumService';
+import { fetchScratchpadSummary } from '@/services/workspaceService';
 import {
   ChevronDown,
   ChevronRight,
@@ -30,8 +30,6 @@ interface SidebarProps {
   onCloseMobile: () => void;
 }
 
-const ALL_TERMS = Array.from({ length: 16 }, (_, i) => `Term ${i + 1}`);
-
 export const Sidebar: React.FC<SidebarProps> = ({
   notes,
   currentTerm,
@@ -46,8 +44,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const navigate = useNavigate();
   const { isBookmarked } = useBookmarks();
   const { user } = useAuth();
-  const isDevOrPrivileged = import.meta.env.DEV || user?.role === 'admin' || user?.role === 'moderator' || user?.is_special;
-  const maxAllowedTerm = isDevOrPrivileged ? 16 : (user?.max_allowed_term ?? 16);
+  const { total_terms: totalTerms } = useCurriculumConfig();
+  const allTerms = useMemo(
+    () => Array.from({ length: totalTerms }, (_, i) => `Term ${i + 1}`),
+    [totalTerms]
+  );
+  const isPrivileged = user?.role === 'admin' || user?.role === 'moderator' || user?.is_special;
+  const maxAllowedTerm = isPrivileged ? totalTerms : (user?.max_allowed_term ?? totalTerms);
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedSubjects, setExpandedSubjects] = useState<Record<string, boolean>>({});
   const [scratchpadNoteIds, setScratchpadNoteIds] = useState<Set<string>>(new Set());
@@ -60,10 +63,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
 
     let isSubscribed = true;
-    api.get<ScratchpadSummary>('/api/scratchpads/summary')
-      .then((data) => {
-        if (isSubscribed && data?.note_ids) {
-          setScratchpadNoteIds(new Set(data.note_ids));
+    fetchScratchpadSummary()
+      .then((noteIds) => {
+        if (isSubscribed) {
+          setScratchpadNoteIds(new Set(noteIds));
         }
       })
       .catch(() => {
@@ -177,7 +180,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             aria-label="Select curriculum term"
             className="w-full appearance-none bg-zinc-50 dark:bg-zinc-900/90 text-zinc-800 dark:text-zinc-200 text-sm font-medium rounded-lg px-3 py-2 border border-zinc-200 dark:border-white/10 hover:border-zinc-300 dark:hover:border-white/20 focus:outline-none focus:border-blue-500 transition-colors cursor-pointer shadow-sm dark:shadow-none"
           >
-            {ALL_TERMS.map((t, idx) => {
+            {allTerms.map((t, idx) => {
               const termNum = idx + 1;
               const isLocked = termNum > maxAllowedTerm;
               return (

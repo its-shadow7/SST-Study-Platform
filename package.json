@@ -10,10 +10,8 @@
     "dev:web": "npm --prefix web run dev",
     "seed": "python scripts/seed_db.py",
     "clean:db": "python scripts/clean_db.py",
-    "set:role": "python scripts/set_role.py"
-  },
-  "devDependencies": {
-    "@types/node": "^26.6.4",
-    "typescript": "^5.7.3"
+    "set:role": "python scripts/set_role.py",
+    "test:api": "pytest tests/ -v",
+    "test:web": "npm --prefix web test"
   }
 }

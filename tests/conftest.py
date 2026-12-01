@@ -1,7 +1,20 @@
 import os
 import pytest
+
+# Isolate tests from local .env cloud services unless RUN_LIVE_DB_TESTS=1 is explicitly set.
+# Must run BEFORE importing api.core.config (which calls load_dotenv() and builds Settings).
+if not os.getenv("RUN_LIVE_DB_TESTS"):
+    os.environ["ENVIRONMENT"] = "development"
+    os.environ["ALLOW_DEV_MOCK_LOGIN"] = "true"
+    os.environ["MONGODB_URI"] = " "
+    os.environ["UPSTASH_REDIS_REST_URL"] = " "
+    os.environ["UPSTASH_REDIS_REST_TOKEN"] = " "
+    os.environ["GOOGLE_CLIENT_ID"] = " "
+    os.environ["OPENAI_API_KEY"] = " "
+
 from scripts.generate_keys import generate_keys
 from api.core.config import settings
+
 
 @pytest.fixture(scope="session", autouse=True)
 def ensure_test_jwt_keys():

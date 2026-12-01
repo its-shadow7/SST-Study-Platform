@@ -63,7 +63,15 @@ class ModerationQueueResponse(BaseModel):
 
 class ModerationAuditLogItem(BaseModel):
     id: str = Field(..., description="Audit log ID")
-    action: Literal["approved", "deleted", "auto_quarantined", "quarantined"] = Field(..., description="Action performed")
+    action: Literal[
+        "approved",
+        "deleted",
+        "auto_quarantined",
+        "quarantined",
+        "created_note",
+        "updated_note",
+        "deleted_note",
+    ] = Field(..., description="Action performed")
     comment_id: str = Field(..., description="Target comment ID")
     note_id: Optional[str] = Field(None, description="Course note ID")
     comment_content: Optional[str] = Field(None, description="Snippet of comment content")

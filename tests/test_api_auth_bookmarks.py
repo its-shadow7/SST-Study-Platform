@@ -15,8 +15,8 @@ Security contract enforced here:
 
 import pytest
 from fastapi.testclient import TestClient
-from api.config import settings
-from api.auth import decode_access_jwt
+from api.core.config import settings
+from api.core.security import decode_access_jwt
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -418,17 +418,16 @@ def test_redis_fail_closed_503_behavior(prod_client, monkeypatch):
     In production, if the Upstash Redis rate limiter is configured but unreachable,
     the endpoint must fail closed and return 503 SERVICE_UNAVAILABLE.
     """
-    import requests
-    from api import rate_limiter
+    import httpx
 
     monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "https://mock-redis.upstash.io")
     monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "mock-token-secret")
     monkeypatch.setattr(settings, "ENVIRONMENT", "production")
 
-    def mock_post_failure(*args, **kwargs):
-        raise requests.exceptions.ConnectionError("Redis connection refused")
+    async def mock_post_failure(self, *args, **kwargs):
+        raise httpx.ConnectError("Redis connection refused")
 
-    monkeypatch.setattr(rate_limiter._http_session, "post", mock_post_failure)
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post_failure)
 
     resp = prod_client.get("/api/auth/nonce")
     assert resp.status_code == 503
@@ -443,7 +442,7 @@ def test_redis_quota_exhaustion_503_behavior(prod_client, monkeypatch):
     If Upstash returns 429 quota exhaustion, the service fails closed with 503.
     """
     from unittest.mock import MagicMock
-    from api import rate_limiter
+    import httpx
 
     monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "https://mock-redis.upstash.io")
     monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "mock-token-secret")
@@ -453,7 +452,10 @@ def test_redis_quota_exhaustion_503_behavior(prod_client, monkeypatch):
     mock_resp.status_code = 429
     mock_resp.text = '{"error": "Daily request limit exceeded"}'
 
-    monkeypatch.setattr(rate_limiter._http_session, "post", lambda *args, **kwargs: mock_resp)
+    async def mock_post_429(self, *args, **kwargs):
+        return mock_resp
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post_429)
 
     resp = prod_client.get("/api/auth/nonce")
     assert resp.status_code == 503
@@ -464,7 +466,7 @@ def test_redis_quota_exhaustion_503_behavior(prod_client, monkeypatch):
 
 def test_rate_limit_exceeded_429(dev_client, monkeypatch):
     """Exceeding the request threshold returns 429 TOO_MANY_REQUESTS."""
-    from api.rate_limiter import _local_rate_limit_store
+    from api.core.rate_limiter import _local_rate_limit_store
     _local_rate_limit_store.clear()
 
     monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "")

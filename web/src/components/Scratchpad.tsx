@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { api } from '@/services/apiClient';
 import { useAuth } from '@/context/AuthContext';
-import { ScratchpadData, ScratchpadSaveStatus } from '@/types/scratchpad';
+import { ScratchpadSaveStatus } from '@/types/scratchpad';
+import { fetchScratchpad, saveScratchpad } from '@/services/workspaceService';
 import { MarkdownViewer } from '@/components/MarkdownViewer';
 import {
   Edit3,
@@ -41,10 +41,7 @@ export const Scratchpad: React.FC<ScratchpadProps> = ({ noteId, onHasNotesChange
     setErrorMessage(null);
 
     try {
-      const data = await api.put<ScratchpadData>(
-        `/api/notes/${targetNoteId}/scratchpad`,
-        { content: textToSave }
-      );
+      await saveScratchpad(targetNoteId, textToSave);
 
       // Only update local UI state if the student is still viewing this note
       if (currentNoteIdRef.current === targetNoteId) {
@@ -81,10 +78,7 @@ export const Scratchpad: React.FC<ScratchpadProps> = ({ noteId, onHasNotesChange
     if (pendingSaveRef.current && pendingSaveRef.current.noteId !== noteId) {
       const toFlush = pendingSaveRef.current;
       pendingSaveRef.current = null;
-      api.put<ScratchpadData>(
-        `/api/notes/${toFlush.noteId}/scratchpad`,
-        { content: toFlush.content }
-      ).catch((err) => {
+      saveScratchpad(toFlush.noteId, toFlush.content).catch((err) => {
         console.error(`[RaceGuard] Error flushing pending auto-save for ${toFlush.noteId}:`, err);
       });
     }
@@ -101,7 +95,7 @@ export const Scratchpad: React.FC<ScratchpadProps> = ({ noteId, onHasNotesChange
     setErrorMessage(null);
     setSaveStatus('saved');
 
-    api.get<ScratchpadData>(`/api/notes/${noteId}/scratchpad`)
+    fetchScratchpad(noteId)
       .then((data) => {
         // Race-condition guard: verify this response corresponds to the active lecture
         if (activeFetchIdRef.current === fetchId) {
@@ -136,10 +130,7 @@ export const Scratchpad: React.FC<ScratchpadProps> = ({ noteId, onHasNotesChange
       if (pendingSaveRef.current) {
         const toFlush = pendingSaveRef.current;
         pendingSaveRef.current = null;
-        api.put<ScratchpadData>(
-          `/api/notes/${toFlush.noteId}/scratchpad`,
-          { content: toFlush.content }
-        ).catch((err) => {
+        saveScratchpad(toFlush.noteId, toFlush.content).catch((err: any) => {
           console.error(`[UnmountGuard] Error flushing scratchpad save for ${toFlush.noteId}:`, err);
         });
       }

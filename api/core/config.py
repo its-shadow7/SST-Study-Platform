@@ -1,59 +1,90 @@
 import base64
 import os
-from typing import Optional
+from typing import List, Optional
 from dotenv import load_dotenv
+from pydantic import BaseModel, Field
 
-# Load .env file from project root
+# Load .env file from project root when not already present in environment
 load_dotenv()
 
-class Settings:
-    # Environment
-    ENVIRONMENT: str = os.getenv("ENVIRONMENT", os.getenv("VERCEL_ENV", "development")).strip().lower()
 
-    # Google OAuth
-    GOOGLE_CLIENT_ID: str = os.getenv("GOOGLE_CLIENT_ID", "").strip()
-    GOOGLE_ALLOWED_HD: str = os.getenv("GOOGLE_ALLOWED_HD", "sst.scaler.com").strip()
-    ALLOW_DEV_MOCK_LOGIN: bool = os.getenv("ALLOW_DEV_MOCK_LOGIN", "false").lower() in ("true", "1")
-    SPECIAL_EMAILS: str = os.getenv("SPECIAL_EMAILS", "").strip()
-    
+def _env_bool(key: str, default: bool = False) -> bool:
+    raw = os.getenv(key)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("true", "1", "yes")
+
+
+def _env_int(key: str, default: int) -> int:
+    raw = os.getenv(key)
+    if raw is None or not raw.strip():
+        return default
+    return int(raw.strip())
+
+
+def _env_str(key: str, default: str = "") -> str:
+    raw = os.getenv(key)
+    return raw.strip() if raw is not None else default
+
+
+class Settings(BaseModel):
+    """Pydantic-validated runtime settings for SST Study Platform."""
+
+    # Environment
+    ENVIRONMENT: str = Field(default="development")
+
+    # Google OAuth & Domain
+    GOOGLE_CLIENT_ID: str = Field(default="")
+    GOOGLE_ALLOWED_HD: str = Field(default="sst.scaler.com")
+    ALLOW_DEV_MOCK_LOGIN: bool = Field(default=False)
+    SPECIAL_EMAILS: str = Field(default="")
+
+    # Curriculum Rules
+    TOTAL_TERMS: int = Field(default=16, ge=1, le=32)
+    TERMS_PER_YEAR: int = Field(default=4, ge=1, le=12)
+    ACADEMIC_START_MONTH: int = Field(default=7, ge=1, le=12)
+
     # JWT Asymmetric Keys (RS256)
-    JWT_PRIVATE_KEY_B64: str = os.getenv("JWT_PRIVATE_KEY_B64", "").strip()
-    JWT_PUBLIC_KEY_B64: str = os.getenv("JWT_PUBLIC_KEY_B64", "").strip()
-    
-    JWT_ISSUER: str = os.getenv("JWT_ISSUER", "sst-study-platform").strip()
-    JWT_AUDIENCE: str = os.getenv("JWT_AUDIENCE", "sst-students").strip()
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "15"))
-    REFRESH_TOKEN_EXPIRE_DAYS: int = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
-    
+    JWT_PRIVATE_KEY_B64: str = Field(default="")
+    JWT_PUBLIC_KEY_B64: str = Field(default="")
+    JWT_ISSUER: str = Field(default="sst-study-platform")
+    JWT_AUDIENCE: str = Field(default="sst-students")
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=15, ge=1)
+    REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=7, ge=1)
+
     # Database
-    MONGODB_URI: str = os.getenv("MONGODB_URI", "").strip()
-    MONGODB_DB_NAME: str = os.getenv("MONGODB_DB_NAME", "sst_study").strip()
-    
+    MONGODB_URI: str = Field(default="")
+    MONGODB_DB_NAME: str = Field(default="sst_study")
+
     # Upstash Redis
-    UPSTASH_REDIS_REST_URL: str = os.getenv("UPSTASH_REDIS_REST_URL", "").strip()
-    UPSTASH_REDIS_REST_TOKEN: str = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
-    
+    UPSTASH_REDIS_REST_URL: str = Field(default="")
+    UPSTASH_REDIS_REST_TOKEN: str = Field(default="")
+
     # OpenAI Moderation
-    OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "").strip()
-    
-    # Rate Limiting Thresholds (Configurable via environment)
-    RATE_LIMIT_NONCE_MAX: int = int(os.getenv("RATE_LIMIT_NONCE_MAX", "60"))
-    RATE_LIMIT_NONCE_WINDOW: int = int(os.getenv("RATE_LIMIT_NONCE_WINDOW", "60"))
-    RATE_LIMIT_LOGIN_MAX: int = int(os.getenv("RATE_LIMIT_LOGIN_MAX", "15"))
-    RATE_LIMIT_LOGIN_WINDOW: int = int(os.getenv("RATE_LIMIT_LOGIN_WINDOW", "60"))
-    RATE_LIMIT_REFRESH_MAX: int = int(os.getenv("RATE_LIMIT_REFRESH_MAX", "30"))
-    RATE_LIMIT_REFRESH_WINDOW: int = int(os.getenv("RATE_LIMIT_REFRESH_WINDOW", "60"))
-    RATE_LIMIT_COMMENT_MAX: int = int(os.getenv("RATE_LIMIT_COMMENT_MAX", "10"))
-    RATE_LIMIT_COMMENT_WINDOW: int = int(os.getenv("RATE_LIMIT_COMMENT_WINDOW", "60"))
-    
+    OPENAI_API_KEY: str = Field(default="")
+
+    # Rate Limiting Thresholds
+    RATE_LIMIT_NONCE_MAX: int = Field(default=60, ge=1)
+    RATE_LIMIT_NONCE_WINDOW: int = Field(default=60, ge=1)
+    RATE_LIMIT_LOGIN_MAX: int = Field(default=15, ge=1)
+    RATE_LIMIT_LOGIN_WINDOW: int = Field(default=60, ge=1)
+    RATE_LIMIT_REFRESH_MAX: int = Field(default=30, ge=1)
+    RATE_LIMIT_REFRESH_WINDOW: int = Field(default=60, ge=1)
+    RATE_LIMIT_COMMENT_MAX: int = Field(default=10, ge=1)
+    RATE_LIMIT_COMMENT_WINDOW: int = Field(default=60, ge=1)
+
     # Auto-quarantine thresholds
-    AUTO_QUARANTINE_REPORT_THRESHOLD: int = int(os.getenv("AUTO_QUARANTINE_REPORT_THRESHOLD", "5"))
-    AUTO_QUARANTINE_WINDOW_HOURS: int = int(os.getenv("AUTO_QUARANTINE_WINDOW_HOURS", "2"))
-    
+    AUTO_QUARANTINE_REPORT_THRESHOLD: int = Field(default=5, ge=1)
+    AUTO_QUARANTINE_WINDOW_HOURS: int = Field(default=2, ge=1)
+
     # Origin & Cookies
-    APP_ORIGIN: str = os.getenv("APP_ORIGIN", "http://localhost:5173").strip()
-    COOKIE_SECURE: bool = os.getenv("COOKIE_SECURE", "false").lower() in ("true", "1")
-    COOKIE_SAMESITE: str = "strict"
+    APP_ORIGIN: str = Field(default="http://localhost:5173")
+    COOKIE_SECURE: bool = Field(default=False)
+    COOKIE_SAMESITE: str = Field(default="strict")
+
+    @property
+    def max_academic_years(self) -> int:
+        return max(1, self.TOTAL_TERMS // self.TERMS_PER_YEAR)
 
     def get_private_key_pem(self) -> Optional[bytes]:
         if not self.JWT_PRIVATE_KEY_B64:
@@ -65,8 +96,62 @@ class Settings:
             return None
         return base64.b64decode(self.JWT_PUBLIC_KEY_B64)
 
-settings = Settings()
+    def validate_production_invariants(self) -> List[str]:
+        """Returns list of missing critical settings when running in production."""
+        env = self.ENVIRONMENT.lower()
+        if env != "production" and os.getenv("VERCEL_ENV", "").lower() != "production":
+            return []
+        missing = []
+        if not self.JWT_PRIVATE_KEY_B64 or not self.JWT_PUBLIC_KEY_B64:
+            missing.append("JWT_PRIVATE_KEY_B64/JWT_PUBLIC_KEY_B64")
+        if not self.MONGODB_URI:
+            missing.append("MONGODB_URI")
+        if not self.UPSTASH_REDIS_REST_URL or not self.UPSTASH_REDIS_REST_TOKEN:
+            missing.append("UPSTASH_REDIS_REST_URL/UPSTASH_REDIS_REST_TOKEN")
+        if not self.GOOGLE_CLIENT_ID:
+            missing.append("GOOGLE_CLIENT_ID")
+        return missing
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        return cls(
+            ENVIRONMENT=_env_str("ENVIRONMENT", _env_str("VERCEL_ENV", "development")).lower(),
+            GOOGLE_CLIENT_ID=_env_str("GOOGLE_CLIENT_ID", ""),
+            GOOGLE_ALLOWED_HD=_env_str("GOOGLE_ALLOWED_HD", "sst.scaler.com"),
+            ALLOW_DEV_MOCK_LOGIN=_env_bool("ALLOW_DEV_MOCK_LOGIN", False),
+            SPECIAL_EMAILS=_env_str("SPECIAL_EMAILS", ""),
+            TOTAL_TERMS=_env_int("CURRICULUM_TOTAL_TERMS", 16),
+            TERMS_PER_YEAR=_env_int("CURRICULUM_TERMS_PER_YEAR", 4),
+            ACADEMIC_START_MONTH=_env_int("CURRICULUM_START_MONTH", 7),
+            JWT_PRIVATE_KEY_B64=_env_str("JWT_PRIVATE_KEY_B64", ""),
+            JWT_PUBLIC_KEY_B64=_env_str("JWT_PUBLIC_KEY_B64", ""),
+            JWT_ISSUER=_env_str("JWT_ISSUER", "sst-study-platform"),
+            JWT_AUDIENCE=_env_str("JWT_AUDIENCE", "sst-students"),
+            ACCESS_TOKEN_EXPIRE_MINUTES=_env_int("ACCESS_TOKEN_EXPIRE_MINUTES", 15),
+            REFRESH_TOKEN_EXPIRE_DAYS=_env_int("REFRESH_TOKEN_EXPIRE_DAYS", 7),
+            MONGODB_URI=_env_str("MONGODB_URI", ""),
+            MONGODB_DB_NAME=_env_str("MONGODB_DB_NAME", "sst_study"),
+            UPSTASH_REDIS_REST_URL=_env_str("UPSTASH_REDIS_REST_URL", ""),
+            UPSTASH_REDIS_REST_TOKEN=_env_str("UPSTASH_REDIS_REST_TOKEN", ""),
+            OPENAI_API_KEY=_env_str("OPENAI_API_KEY", ""),
+            RATE_LIMIT_NONCE_MAX=_env_int("RATE_LIMIT_NONCE_MAX", 60),
+            RATE_LIMIT_NONCE_WINDOW=_env_int("RATE_LIMIT_NONCE_WINDOW", 60),
+            RATE_LIMIT_LOGIN_MAX=_env_int("RATE_LIMIT_LOGIN_MAX", 15),
+            RATE_LIMIT_LOGIN_WINDOW=_env_int("RATE_LIMIT_LOGIN_WINDOW", 60),
+            RATE_LIMIT_REFRESH_MAX=_env_int("RATE_LIMIT_REFRESH_MAX", 30),
+            RATE_LIMIT_REFRESH_WINDOW=_env_int("RATE_LIMIT_REFRESH_WINDOW", 60),
+            RATE_LIMIT_COMMENT_MAX=_env_int("RATE_LIMIT_COMMENT_MAX", 10),
+            RATE_LIMIT_COMMENT_WINDOW=_env_int("RATE_LIMIT_COMMENT_WINDOW", 60),
+            AUTO_QUARANTINE_REPORT_THRESHOLD=_env_int("AUTO_QUARANTINE_REPORT_THRESHOLD", 5),
+            AUTO_QUARANTINE_WINDOW_HOURS=_env_int("AUTO_QUARANTINE_WINDOW_HOURS", 2),
+            APP_ORIGIN=_env_str("APP_ORIGIN", "http://localhost:5173"),
+            COOKIE_SECURE=_env_bool("COOKIE_SECURE", False),
+            COOKIE_SAMESITE="strict",
+        )
+
+
+settings = Settings.from_env()
+
 
 def get_settings() -> Settings:
     return settings
-

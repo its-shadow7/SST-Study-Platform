@@ -32,6 +32,7 @@ except ImportError:
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from api.core.database import get_mongo_db
+from api.repositories.collections import Collections
 
 
 def clean_database(dry_run: bool = False):
@@ -45,7 +46,7 @@ def clean_database(dry_run: bool = False):
     # 1. Identify special admin user records from SPECIAL_EMAILS
     special_raw = os.getenv("SPECIAL_EMAILS", "")
     special_emails = [e.strip().lower() for e in special_raw.split(",") if e.strip()]
-    special_users = list(db.users.find({"email": {"$in": special_emails}})) if special_emails else []
+    special_users = list(db[Collections.USERS].find({"email": {"$in": special_emails}})) if special_emails else []
     special_ids = [str(u["_id"]) for u in special_users]
 
     if special_users:
@@ -55,45 +56,41 @@ def clean_database(dry_run: bool = False):
 
     # 2. Count items to delete
     comment_filter = {"user_id": {"$nin": special_ids}} if special_ids else {}
-    comments_to_delete = db.comments.count_documents(comment_filter)
+    comments_to_delete = db[Collections.COMMENTS].count_documents(comment_filter)
 
     user_filter = {"email": {"$nin": special_emails}} if special_emails else {}
-    users_to_delete = db.users.count_documents(user_filter)
+    users_to_delete = db[Collections.USERS].count_documents(user_filter)
 
     session_filter = {"user_id": {"$nin": special_ids}} if special_ids else {}
-    sessions_to_delete = db.sessions.count_documents(session_filter)
+    sessions_to_delete = db[Collections.SESSIONS].count_documents(session_filter)
 
     notif_filter = {"user_id": {"$nin": special_ids}} if special_ids else {}
-    notifs_to_delete = db.notifications.count_documents(notif_filter)
+    notifs_to_delete = db[Collections.NOTIFICATIONS].count_documents(notif_filter)
 
-    logs_to_delete = db.moderation_logs.count_documents({})
-    reports_to_delete = db.comment_reports.count_documents({})
+    logs_to_delete = db[Collections.MODERATION_LOGS].count_documents({})
 
     print("\n--- Items to be deleted ---")
-    print(f"  Users:           {users_to_delete}")
-    print(f"  Sessions:        {sessions_to_delete}")
-    print(f"  Comments:        {comments_to_delete}")
-    print(f"  Comment Reports: {reports_to_delete}")
-    print(f"  Audit Logs:      {logs_to_delete}")
-    print(f"  Notifications:   {notifs_to_delete}")
+    print(f"  Users:         {users_to_delete}")
+    print(f"  Sessions:      {sessions_to_delete}")
+    print(f"  Comments:      {comments_to_delete}")
+    print(f"  Audit Logs:    {logs_to_delete}")
+    print(f"  Notifications: {notifs_to_delete}")
 
     if dry_run:
         print("\n[DRY RUN] No changes were made.")
         return
 
     print("\nExecuting deletions...")
-    res_comments = db.comments.delete_many(comment_filter)
-    res_reports = db.comment_reports.delete_many({})
-    res_logs = db.moderation_logs.delete_many({})
-    res_notifs = db.notifications.delete_many(notif_filter)
-    res_users = db.users.delete_many(user_filter)
-    res_sessions = db.sessions.delete_many(session_filter)
+    res_comments = db[Collections.COMMENTS].delete_many(comment_filter)
+    res_logs = db[Collections.MODERATION_LOGS].delete_many({})
+    res_notifs = db[Collections.NOTIFICATIONS].delete_many(notif_filter)
+    res_users = db[Collections.USERS].delete_many(user_filter)
+    res_sessions = db[Collections.SESSIONS].delete_many(session_filter)
 
     print("[SUCCESS] Cleanup complete:")
     print(f"  Deleted {res_users.deleted_count} users")
     print(f"  Deleted {res_sessions.deleted_count} sessions")
     print(f"  Deleted {res_comments.deleted_count} comments")
-    print(f"  Deleted {res_reports.deleted_count} comment reports")
     print(f"  Deleted {res_logs.deleted_count} moderation logs")
     print(f"  Deleted {res_notifs.deleted_count} notifications")
 

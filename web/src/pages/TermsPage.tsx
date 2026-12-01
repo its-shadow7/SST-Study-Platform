@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { NoteIndexItem } from '@/types/note';
 import { useAuth } from '@/context/AuthContext';
+import { useCurriculumConfig } from '@/services/curriculumService';
 import {
   Layers,
   ArrowRight,
@@ -25,25 +26,27 @@ type YearFilter = 'all' | 'unlocked' | 1 | 2 | 3 | 4;
 export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
   const navigate = useNavigate();
   const { user } = useAuth();
+  const { total_terms: totalTerms, terms_per_year: termsPerYear } = useCurriculumConfig();
 
-  const isDevOrPrivileged = import.meta.env.DEV || user?.role === 'admin' || user?.role === 'moderator';
-  const maxAllowedTerm = isDevOrPrivileged ? 16 : (user?.max_allowed_term ?? 16);
-  const yearOfStudy = user?.year_of_study ?? 4;
+  const isPrivileged = user?.role === 'admin' || user?.role === 'moderator' || user?.is_special;
+  const maxAllowedTerm = isPrivileged ? totalTerms : (user?.max_allowed_term ?? totalTerms);
+  const yearOfStudy = user?.year_of_study ?? Math.max(1, Math.floor(totalTerms / termsPerYear));
   const batchYear = user?.batch_year;
+  const totalYears = Math.max(1, Math.ceil(totalTerms / termsPerYear));
 
   const [orderMode, setOrderMode] = useState<OrderMode>('standard');
   const [selectedFilter, setSelectedFilter] = useState<YearFilter>('all');
 
-  // Compute all 16 terms
+  // Compute all curriculum terms dynamically from config
   const allTerms = useMemo(() => {
-    return Array.from({ length: 16 }, (_, i) => {
+    return Array.from({ length: totalTerms }, (_, i) => {
       const termNumber = i + 1;
       const termName = `Term ${termNumber}`;
       const termNotes = notes.filter((n) => n.term.toLowerCase() === termName.toLowerCase());
       const subjects = Array.from(new Set(termNotes.map((n) => n.subject_code)));
       const isLocked = termNumber > maxAllowedTerm;
-      const yearNumber = Math.ceil(termNumber / 4); // 4 terms per academic year
-      const termInYear = ((termNumber - 1) % 4) + 1;
+      const yearNumber = Math.ceil(termNumber / termsPerYear);
+      const termInYear = ((termNumber - 1) % termsPerYear) + 1;
       const isCurrentYear = yearNumber === yearOfStudy;
       const isActiveTerm = termNumber === (user?.active_term || 1);
 
@@ -61,7 +64,7 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
         firstNote: termNotes[0] || null,
       };
     });
-  }, [notes, maxAllowedTerm, yearOfStudy, user?.active_term]);
+  }, [notes, maxAllowedTerm, yearOfStudy, user?.active_term, totalTerms, termsPerYear]);
 
   // Apply filters and dynamic ordering
   const displayedTerms = useMemo(() => {
@@ -126,8 +129,8 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
             Academic Terms
           </h1>
           <p className="text-sm text-zinc-600 dark:text-zinc-400 mt-2 max-w-2xl leading-relaxed">
-            Browse course notes, lecture materials, and curriculum archives. The degree comprises
-            4 years with 4 terms per academic year (16 terms total).
+            Browse course notes, lecture materials, and curriculum archives. The degree comprises{' '}
+            {totalYears} years with {termsPerYear} terms per academic year ({totalTerms} terms total).
           </p>
         </div>
 
@@ -165,7 +168,7 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
                 : 'bg-white dark:bg-white/[0.03] border-zinc-200 dark:border-white/10 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/[0.06] shadow-sm dark:shadow-none'
               }`}
           >
-            All Terms (16)
+            All Terms ({totalTerms})
           </button>
           <button
             onClick={() => setSelectedFilter('unlocked')}
@@ -176,7 +179,7 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
           >
             Unlocked (1–{maxAllowedTerm})
           </button>
-          {[1, 2, 3, 4].map((year) => (
+          {Array.from({ length: totalYears }, (_, i) => i + 1).map((year) => (
             <button
               key={year}
               onClick={() => setSelectedFilter(year as YearFilter)}
@@ -202,10 +205,10 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
             onChange={(e) => setOrderMode(e.target.value as OrderMode)}
             className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-white/10 text-zinc-800 dark:text-zinc-200 rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:border-blue-500 cursor-pointer shadow-sm dark:shadow-none"
           >
-            <option value="standard">Curriculum (1 → 16)</option>
+            <option value="standard">Curriculum (1 → {totalTerms})</option>
             <option value="current-year-first">My Year First (Year {yearOfStudy})</option>
             <option value="unlocked-first">Unlocked First</option>
-            <option value="reverse">Reverse (16 → 1)</option>
+            <option value="reverse">Reverse ({totalTerms} → 1)</option>
           </select>
         </div>
       </div>
@@ -345,3 +348,4 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
     </div>
   );
 };
+export default TermsPage;

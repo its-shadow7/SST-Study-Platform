@@ -8,6 +8,7 @@ export interface NoteSection {
 export interface QuizOption {
   id: string;
   text: string;
+  is_correct?: boolean;
 }
 
 export interface QuizQuestion {
@@ -18,13 +19,15 @@ export interface QuizQuestion {
   correctOptionIds: string[];
   explanation: string;
   difficulty: 'easy' | 'medium' | 'hard';
-  subtopic?: string;
+  subtopic?: string | null;
 }
 
 export interface Quiz {
   title: string;
   description: string;
   estimated_minutes: number;
+  quiz_id?: string | null;
+  time_limit?: number | string | null;
   questions: QuizQuestion[];
 }
 
@@ -32,6 +35,7 @@ export interface Note {
   schema_version: number;
   note_id: string;
   term: string;
+  term_number?: number;
   subject_code: string;
   topic_title: string;
   tags: string[];
@@ -40,19 +44,23 @@ export interface Note {
   key_takeaways: string[];
   sections: NoteSection[];
   last_updated: string;
-  approval_status: string;
-  quiz?: Quiz;
+  approval_status: 'draft' | 'approved' | string;
+  quiz?: Quiz | null;
 }
 
 export interface NoteIndexItem {
+  schema_version?: number;
   note_id: string;
   term: string;
+  term_number?: number;
   subject_code: string;
   topic_title: string;
   tags: string[];
   summary: string;
   learning_objectives: string[];
+  key_takeaways?: string[];
   last_updated: string;
+  approval_status?: 'draft' | 'approved' | string;
 }
 
 export interface User {
@@ -102,7 +110,7 @@ export interface NotificationListResponse {
 
 export interface ModerationAuditLogItem {
   id: string;
-  action: 'approved' | 'deleted' | 'auto_quarantined' | 'quarantined';
+  action: 'approved' | 'deleted' | 'auto_quarantined' | 'quarantined' | 'created_note' | 'updated_note' | 'deleted_note';
   comment_id: string;
   note_id?: string | null;
   comment_content?: string | null;
@@ -116,5 +124,33 @@ export interface ModerationAuditLogItem {
 export interface ModerationAuditLogResponse {
   logs: ModerationAuditLogItem[];
   total: number;
+}
+
+export interface PublicUserProfile {
+  user_id: string;
+  username: string;
+  display_name: string;
+  avatar_url?: string | null;
+  bio?: string | null;
+  role: 'student' | 'moderator' | 'admin';
+  active_term: number;
+  batch_year?: number | null;
+  total_comments: number;
+  total_upvotes: number;
+  badges: string[];
+  recent_comments: Array<{
+    id: string;
+    note_id: string;
+    content: string;
+    score: number;
+    created_at: string;
+  }>;
+  quiz_stats?: {
+    quizzes_attempted: number;
+    quizzes_completed: number;
+    total_questions_answered: number;
+    total_correct: number;
+    accuracy: number;
+  };
 }
 

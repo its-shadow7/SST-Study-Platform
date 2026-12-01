@@ -4,6 +4,7 @@ import { Note, NoteIndexItem } from '@/types/note';
 import { fetchNoteById } from '@/services/notesService';
 import { useBookmarks } from '@/context/BookmarkContext';
 import { useAuth } from '@/context/AuthContext';
+import { useCurriculumConfig } from '@/services/curriculumService';
 import { Sidebar } from '@/components/Sidebar';
 import { TableOfContents, MobileTableOfContents } from '@/components/TableOfContents';
 import { RightSidebar } from '@/components/RightSidebar';
@@ -79,9 +80,10 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
 
   const { isBookmarked, toggleBookmark } = useBookmarks();
   const { user } = useAuth();
+  const { total_terms: totalTerms } = useCurriculumConfig();
 
-  const isDevOrPrivileged = import.meta.env.DEV || user?.role === 'admin' || user?.role === 'moderator' || user?.is_special;
-  const maxAllowedTerm = isDevOrPrivileged ? 16 : (user?.max_allowed_term ?? 16);
+  const isPrivileged = user?.role === 'admin' || user?.role === 'moderator' || user?.is_special;
+  const maxAllowedTerm = isPrivileged ? totalTerms : (user?.max_allowed_term ?? totalTerms);
   const requestedTermNum = parseInt(termId?.replace(/\D/g, '') || '0', 10);
   const isTermLocked = requestedTermNum > 0 && requestedTermNum > maxAllowedTerm;
 
@@ -571,3 +573,4 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
     </div>
   );
 };
+export default ReaderPage;

@@ -1,5 +1,8 @@
 # Antigravity Study Platform — Comprehensive Architecture & Technical Guide
 
+> [!NOTE]
+> **Historical v1.0 Snapshot:** This document describes the initial static-CDN + Vercel Edge Middleware (`middleware.ts`) architecture. The live v1.1 codebase stores and serves notes directly via MongoDB Atlas and FastAPI (`/api/notes`) with Note Studio support—see [`README.md`](../README.md) and [`AI_PROJECT_CONTEXT.md`](./AI_PROJECT_CONTEXT.md) for current details.
+
 Welcome to the **Antigravity Study Platform (SST Study Site)**. This platform is a secure, high-performance, private digital portal designed specifically for students at **Scaler School of Technology (SST)**. It enables students to browse, read, search, and bookmark lecture notes across their computer science and machine learning curriculum.
 
 ---

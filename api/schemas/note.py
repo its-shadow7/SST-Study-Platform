@@ -1,13 +1,13 @@
 import re
-from typing import List, Optional, Literal, Union, Dict, Any
+from typing import Any, Dict, List, Literal, Optional, Union
 from pydantic import BaseModel, Field, model_validator
 
 
 def extract_term_number(term: str) -> int:
-    """Helper to extract integer term number from string like 'Term 5' or 'term-3'."""
+    """Extracts integer term number from string like 'Term 5' or 'term-3'."""
     if not term:
         return 1
-    match = re.search(r'(\d+)', str(term))
+    match = re.search(r"(\d+)", str(term))
     return int(match.group(1)) if match else 1
 
 
@@ -19,22 +19,69 @@ class NoteSection(BaseModel):
 
 
 class QuizOption(BaseModel):
-    id: str = Field(..., description="Option identifier e.g. 'A', 'B', 'C'")
+    id: str = Field(..., description="Option identifier e.g. 'opt-1', 'A'")
     text: str = Field(..., description="Option text")
+    is_correct: Optional[bool] = Field(None, description="Optional correctness flag from fixtures")
 
 
 class QuizQuestion(BaseModel):
-    question_id: str = Field(..., description="Unique question identifier")
+    id: str = Field(..., description="Unique question identifier")
+    type: Literal["single_choice", "multiple_choice"] = Field("single_choice", description="Question choice mode")
     question: str = Field(..., description="Question prompt text with LaTeX math support")
     options: List[QuizOption] = Field(default_factory=list, description="List of options")
-    correct_answer: List[str] = Field(default_factory=list, description="List of correct option IDs")
+    correctOptionIds: List[str] = Field(default_factory=list, description="List of correct option IDs")
     explanation: str = Field("", description="Detailed explanation for the solution")
-    multi_select: bool = Field(False, description="Whether multiple options can be selected")
+    difficulty: Literal["easy", "medium", "hard"] = Field("medium", description="Question difficulty tier")
+    subtopic: Optional[str] = Field(None, description="Optional subtopic label")
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_legacy_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        normalized = dict(data)
+        if "id" not in normalized and "question_id" in normalized:
+            normalized["id"] = normalized.pop("question_id")
+        if "correctOptionIds" not in normalized and "correct_answer" in normalized:
+            normalized["correctOptionIds"] = normalized.pop("correct_answer")
+        if "type" not in normalized and "multi_select" in normalized:
+            normalized["type"] = "multiple_choice" if normalized.pop("multi_select") else "single_choice"
+        return normalized
+
+
+class NoteQuiz(BaseModel):
+    title: str = Field("Topic Comprehension Quiz", description="Quiz title")
+    description: str = Field("", description="Quiz overview description")
+    estimated_minutes: int = Field(15, ge=1, description="Estimated completion time in minutes")
+    quiz_id: Optional[str] = Field(None, description="Optional quiz identifier")
+    time_limit: Optional[Union[int, str]] = Field(None, description="Optional time limit in minutes or label")
+    questions: List[QuizQuestion] = Field(default_factory=list, description="Quiz questions")
+
+
+def _normalize_note_payload(data: Any) -> Any:
+    if not isinstance(data, dict):
+        return data
+    normalized = dict(data)
+    term = normalized.get("term", "")
+    term_num = normalized.get("term_number")
+    if not term_num or term_num == 0:
+        normalized["term_number"] = extract_term_number(term)
+
+    raw_quiz = normalized.get("quiz")
+    if isinstance(raw_quiz, list):
+        title_prefix = normalized.get("topic_title") or "Topic"
+        normalized["quiz"] = {
+            "title": f"{title_prefix} Quiz",
+            "description": "Comprehension questions",
+            "estimated_minutes": 15,
+            "questions": raw_quiz,
+        }
+    return normalized
 
 
 class NoteDocument(BaseModel):
     schema_version: int = Field(1, description="Schema version number")
-    note_id: str = Field(..., pattern=r'^[a-z0-9-]+$', description="Kebab-case unique note identifier")
+    note_id: str = Field(..., pattern=r"^[a-z0-9-]+$", description="Kebab-case unique note identifier")
     term: str = Field(..., description="Curriculum term label e.g. 'Term 5'")
     term_number: int = Field(0, description="Integer term number e.g. 5")
     subject_code: str = Field(..., description="Course code e.g. 'CML', 'CN'")
@@ -44,19 +91,14 @@ class NoteDocument(BaseModel):
     summary: str = Field(..., description="Short introductory summary")
     key_takeaways: List[str] = Field(default_factory=list, description="Bullet takeaways")
     sections: List[NoteSection] = Field(default_factory=list, description="Lecture sections")
-    quiz: Optional[Union[Dict[str, Any], List[Any]]] = Field(default=None, description="Interactive comprehension quiz questions or object")
+    quiz: Optional[NoteQuiz] = Field(default=None, description="Interactive comprehension quiz")
     last_updated: str = Field(..., description="ISO 8601 update timestamp")
     approval_status: Literal["draft", "approved"] = Field("approved", description="Publication status")
 
     @model_validator(mode="before")
     @classmethod
-    def populate_term_number(cls, data):
-        if isinstance(data, dict):
-            term = data.get("term", "")
-            term_num = data.get("term_number")
-            if not term_num or term_num == 0:
-                data["term_number"] = extract_term_number(term)
-        return data
+    def normalize_fields(cls, data: Any) -> Any:
+        return _normalize_note_payload(data)
 
 
 class NoteIndexItem(BaseModel):
@@ -75,7 +117,7 @@ class NoteIndexItem(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def populate_term_number(cls, data):
+    def populate_term_number(cls, data: Any) -> Any:
         if isinstance(data, dict):
             term = data.get("term", "")
             term_num = data.get("term_number")
@@ -86,7 +128,7 @@ class NoteIndexItem(BaseModel):
 
 class NoteUpsertRequest(BaseModel):
     schema_version: int = Field(1, description="Schema version")
-    note_id: str = Field(..., pattern=r'^[a-z0-9-]+$', description="Kebab-case note ID")
+    note_id: str = Field(..., pattern=r"^[a-z0-9-]+$", description="Kebab-case note ID")
     term: str = Field(..., description="Term label e.g. 'Term 5'")
     term_number: Optional[int] = Field(None, description="Integer term number")
     subject_code: str = Field(..., description="Subject code e.g. 'CML'")
@@ -96,16 +138,11 @@ class NoteUpsertRequest(BaseModel):
     summary: str = Field(..., description="Summary")
     key_takeaways: List[str] = Field(default_factory=list)
     sections: List[NoteSection] = Field(default_factory=list)
-    quiz: Optional[Union[Dict[str, Any], List[Any]]] = Field(default=None)
+    quiz: Optional[NoteQuiz] = Field(default=None)
     approval_status: Literal["draft", "approved"] = Field("approved")
     last_updated: Optional[str] = Field(None, description="Optional ISO timestamp")
 
     @model_validator(mode="before")
     @classmethod
-    def populate_term_number(cls, data):
-        if isinstance(data, dict):
-            term = data.get("term", "")
-            term_num = data.get("term_number")
-            if not term_num or term_num == 0:
-                data["term_number"] = extract_term_number(term)
-        return data
+    def normalize_fields(cls, data: Any) -> Any:
+        return _normalize_note_payload(data)

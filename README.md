@@ -12,7 +12,7 @@ A modern, high-performance academic platform engineered for undergraduate comput
   - **Year 3 (Juniors)**: Terms 1 – 12
   - **Year 4 (Seniors & Admins)**: Terms 1 – 16 (Full Catalogue Access)
 - **Institutional Single Sign-On (SSO)**: Secure Google OAuth 2.0 restricted to `@sst.scaler.com` accounts with configurable administrator bypasses.
-- **Asymmetric RS256 Token Authentication**: Ephemeral 15-minute access tokens signed via RSA-2048 private key and verified via public keys, accompanied by sliding 7-day refresh tokens stored as cryptographic SHA-256 hashes in `HttpOnly`, `SameSite=Lax` cookies.
+- **Asymmetric RS256 Token Authentication**: Ephemeral 15-minute access tokens signed via RSA-2048 private key and verified via public keys, accompanied by sliding 7-day refresh tokens stored as cryptographic SHA-256 hashes in `HttpOnly`, `SameSite=Strict` cookies.
 - **CSRF & Edge Protection**: Per-session double-submit CSRF tokens required on all mutating HTTP requests (`POST`, `PUT`, `PATCH`, `DELETE`).
 - **Distributed Rate Limiting**: Upstash Redis sliding-window limiters with fail-closed production semantics and automatic in-memory fallback for local development.
 - **3-Panel Desktop & Mobile Reader**: Clean reading environment featuring a collapsible navigation tree, responsive table-of-contents sidebar, code syntax highlighting, and `Ctrl+K` metadata search.
@@ -36,10 +36,10 @@ A modern, high-performance academic platform engineered for undergraduate comput
 ### Frontend
 - **Framework**: React 19 + TypeScript
 - **Bundler & Dev Server**: Vite
-- **Styling**: Tailwind CSS + Custom CSS Design Tokens (zero gradients, clean interface)
+- **Styling**: Tailwind CSS + Custom CSS Design Tokens (dark/light/system themes)
 - **Icons**: Lucide React
-- **Markdown Processing**: `react-markdown`, `remark-gfm` (tables, task lists), `rehype-highlight` (code syntax highlighting)
-- **Routing**: React Router v6
+- **Markdown & Math Processing**: `react-markdown`, `remark-gfm`, `remark-math`, `rehype-katex`, `rehype-sanitize`, `react-syntax-highlighter`
+- **Routing**: React Router v7
 
 ### Backend
 - **Framework**: FastAPI (Python 3.12)
@@ -56,30 +56,22 @@ A modern, high-performance academic platform engineered for undergraduate comput
 
 ```text
 ├── api/
-│   ├── core/                 # Core security, config, database & dependencies
-│   │   ├── config.py         # Environment variables & RSA key loader
-│   │   ├── database.py       # MongoDB Atlas connection & in-memory dev store
-│   │   ├── dependencies.py   # Auth, CSRF & RBAC dependency injectors
-│   │   └── security.py       # Asymmetric RS256 JWT, tokens & password hashing
-│   ├── routes/               # Modular REST API endpoints
-│   │   ├── auth.py           # Google SSO, session refresh & profile setup
-│   │   ├── bookmarks.py      # User note bookmark management
-│   │   ├── comments.py       # Threaded comments, voting & report handling
-│   │   ├── moderation.py     # Moderation queue & audit log management
-│   │   ├── notes.py          # Notes catalogue, term filtering & CRUD
-│   │   ├── notifications.py  # User notifications feed
-│   │   ├── quizzes.py        # Interactive quizzes & progress stats
-│   │   └── scratchpad.py     # Student notes scratchpad
+│   ├── core/                 # Config, DB, collections, security, Upstash, rate limiter & moderation providers
+│   ├── repositories/         # Storage protocol contracts + MongoDB Atlas & InMemory adapters
+│   ├── routes/               # Modular REST API endpoints (auth, notes, comments, moderation, quizzes, scratchpad, notifications)
 │   ├── schemas/              # Pydantic v2 request & response contracts
-│   ├── index.py              # Application entrypoint & middleware pipeline
+│   ├── index.py              # Application entrypoint, lifespan seeding, curriculum config & handlers
 │   └── requirements.txt      # Python dependencies
 ├── content/
 │   └── fixtures/             # 31 course lecture note JSON seed files
+├── docs/                     # Extended technical architecture & historical docs
 ├── scripts/
+│   ├── dev.js                # Concurrent local backend + frontend dev runner
 │   ├── seed_db.py            # MongoDB Atlas database seeder
 │   ├── clean_db.py           # Test database cleanup script
+│   ├── set_role.py           # User role management CLI (student/moderator/admin)
 │   └── generate_keys.py      # Asymmetric RS256 keypair generator
-├── tests/                    # 45 Pytest integration and security test cases
+├── tests/                    # 50 Pytest integration, security, and architecture tests (InMemory by default)
 ├── web/                      # React 19 + TypeScript web application
 ├── .github/workflows/ci.yml  # Automated CI build and test pipeline
 ├── vercel.json               # Serverless edge routing & deployment config
@@ -130,28 +122,29 @@ If you need fresh asymmetric RSA keys:
 python scripts/generate_keys.py
 ```
 
-### 4. Start the Backend API Server
+### 4. Start Both Servers (Quick Start)
 ```bash
-# Install Python dependencies
+# Install dependencies once
 pip install -r api/requirements.txt
+npm --prefix web install
 
-# Start FastAPI with hot reload
-uvicorn api.index:app --reload --port 8000
-```
-- Health check: `http://localhost:8000/api/health`
-- OpenAPI Documentation: `http://localhost:8000/docs`
-
-### 5. Start the Frontend Application
-In a separate terminal:
-```bash
-cd web
-npm install
+# Start FastAPI (:8000) and Vite (:5173) together
 npm run dev
 ```
-Navigate to `http://localhost:5173`. The Vite development server automatically proxies all `/api` requests to port `8000`.
 
-### 6. Seed the Database
-To populate the MongoDB database with all 31 course lecture notes from `content/fixtures/`:
+Or run them in separate terminals:
+```bash
+# Terminal 1: Backend API (with hot reload)
+npm run dev:api
+# Terminal 2: Frontend App
+npm run dev:web
+```
+- Health check: `http://localhost:8000/api/health`
+- OpenAPI Documentation: `http://localhost:8000/api/docs`
+- Frontend App: `http://localhost:5173` (Vite automatically proxies `/api` requests to port `8000`)
+
+### 5. Seed the Database
+FastAPI automatically seeds missing fixtures on startup, or you can manually seed/overwrite MongoDB Atlas from `content/fixtures/`:
 ```bash
 python scripts/seed_db.py
 ```
@@ -163,7 +156,7 @@ python scripts/seed_db.py
 The platform includes a test suite covering authentication, domain enforcement, CSRF protection, rate limiting, and RBAC:
 
 ```bash
-# Run all 45 automated backend tests
+# Run all 50 automated backend tests (isolated in-memory by default; set RUN_LIVE_DB_TESTS=1 for Atlas)
 pytest tests/ -v
 ```
 

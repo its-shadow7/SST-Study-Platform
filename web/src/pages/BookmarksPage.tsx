@@ -125,3 +125,4 @@ export const BookmarksPage: React.FC<BookmarksPageProps> = ({ notesIndex }) => {
     </div>
   );
 };
+export default BookmarksPage;

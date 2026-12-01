@@ -1,88 +1,80 @@
+import inspect
 import logging
-import re
 from datetime import datetime, timedelta, timezone
-from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from api.core.config import settings
-from api.core.database import in_memory_store
-from api.core.dependencies import get_current_student, get_db_or_fail
+from api.core.dependencies import get_current_student
+from api.core.rate_limiter import check_rate_limit_async as _core_check_rate_limit_async
 from api.core.security import (
-    generate_login_nonce,
-    verify_google_id_token,
-    is_dev_mock_login_allowed,
+    clear_auth_cookies,
     create_access_jwt,
+    extract_batch_info,
+    generate_csrf_token,
+    generate_login_nonce,
     generate_refresh_token,
     hash_token,
-    generate_csrf_token,
-    validate_csrf,
     invalidate_csrf_token,
+    is_dev_mock_login_allowed,
+    is_special_email,
     set_auth_cookies,
-    clear_auth_cookies,
-    extract_batch_info,
-    is_special_email
+    validate_csrf,
+    verify_google_id_token,
 )
-from api.core.rate_limiter import check_rate_limit as _core_check_rate_limit
+from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.auth import (
-    GoogleLoginRequest,
-    UserResponse,
-    UpdateProfileRequest,
-    PublicUserProfileResponse,
     AuthResponse,
+    BookmarkActionResponse,
     BookmarkItem,
     BookmarkListResponse,
-    BookmarkActionResponse,
+    GoogleLoginRequest,
+    PublicUserProfileResponse,
+    UpdateProfileRequest,
+    UserResponse,
 )
 
 logger = logging.getLogger("api.routes.auth")
 
 router = APIRouter(tags=["Auth & Users"])
 
+_DEV_MOCK_EMAIL_KEYWORDS = (
+    "student", "testuser", "bm_test", "csrf_test",
+    "verified", "alice", "bob", "sec_", "spammer", "mod_", "user",
+)
 
-def check_rate_limit(*args, **kwargs):
+
+async def check_rate_limit(*args, **kwargs):
     try:
         import api.index
-        fn = getattr(api.index, "check_rate_limit", _core_check_rate_limit)
-        return fn(*args, **kwargs)
+        fn = getattr(api.index, "check_rate_limit", _core_check_rate_limit_async)
+        res = fn(*args, **kwargs)
+        if inspect.isawaitable(res):
+            return await res
+        return res
     except Exception:
-        return _core_check_rate_limit(*args, **kwargs)
+        return await _core_check_rate_limit_async(*args, **kwargs)
 
 
-# ==============================================================================
-# Authentication Endpoints
-# ==============================================================================
-
-@router.get("/api/auth/nonce")
-async def get_login_nonce(request: Request):
-    """
-    Issues a one-time nonce that the frontend must pass to Google Sign-In
-    and then echo back in the login request body.
-    """
-    check_rate_limit(
-        request,
-        action="nonce",
-        identifier="global",
-        max_requests=settings.RATE_LIMIT_NONCE_MAX,
-        window_seconds=settings.RATE_LIMIT_NONCE_WINDOW
+def _resolve_batch_info_or_forbid(email: str, allow_dev_keywords: bool = False, clear_resp: Response = None) -> dict:
+    batch_info = extract_batch_info(email)
+    if batch_info:
+        return batch_info
+    if allow_dev_keywords and any(k in email for k in _DEV_MOCK_EMAIL_KEYWORDS):
+        return {
+            "batch_year": 2024,
+            "year_of_study": 2,
+            "max_allowed_term": 8,
+            "allowed_terms": [f"Term {i}" for i in range(1, 9)],
+        }
+    if clear_resp is not None:
+        clear_auth_cookies(clear_resp)
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Access restricted: Only SST students can login.",
     )
-    nonce = generate_login_nonce()
-    return {"nonce": nonce}
 
 
-@router.post("/api/auth/google", response_model=AuthResponse)
-async def login_google(body: GoogleLoginRequest, request: Request, response: Response):
-    is_mock = body.id_token.startswith("mock:")
-    in_dev_mode = is_dev_mock_login_allowed()
-    if not (in_dev_mode and is_mock):
-        check_rate_limit(
-            request,
-            action="login",
-            identifier=body.id_token[:20],
-            max_requests=settings.RATE_LIMIT_LOGIN_MAX,
-            window_seconds=settings.RATE_LIMIT_LOGIN_WINDOW
-        )
-
-    # Origin validation
+def _validate_login_origin(request: Request, in_dev_mode: bool) -> None:
     origin = request.headers.get("origin", "")
     if origin and settings.APP_ORIGIN:
         clean_origin = origin.rstrip("/")
@@ -100,274 +92,152 @@ async def login_google(body: GoogleLoginRequest, request: Request, response: Res
         if clean_origin not in allowed:
             raise HTTPException(status_code=403, detail="Forbidden: Origin mismatch on login.")
 
+
+def _to_user_response(user_doc: dict, batch_info: dict) -> UserResponse:
+    email = user_doc["email"]
+    is_special = user_doc.get("is_special", is_special_email(email))
+    user_role = user_doc.get("role") or ("admin" if is_special else "student")
+    return UserResponse(
+        user_id=str(user_doc.get("user_id") or user_doc.get("_id")),
+        email=email,
+        display_name=user_doc.get("display_name", "SST Student"),
+        username=user_doc.get("username", email.split("@")[0].replace(".", "_")),
+        active_term=user_doc.get("active_term", 1),
+        avatar_url=user_doc.get("avatar_url"),
+        bio=user_doc.get("bio"),
+        status=user_doc.get("status", "active"),
+        role=user_role,
+        batch_year=batch_info.get("batch_year"),
+        year_of_study=batch_info.get("year_of_study"),
+        max_allowed_term=batch_info.get("max_allowed_term"),
+        is_special=is_special,
+        needs_profile_setup=user_doc.get("needs_profile_setup", False),
+    )
+
+
+@router.get("/api/auth/nonce")
+async def get_login_nonce(request: Request):
+    """Issues a one-time nonce echoed back in the Google login request body."""
+    await check_rate_limit(
+        request,
+        action="nonce",
+        identifier="global",
+        max_requests=settings.RATE_LIMIT_NONCE_MAX,
+        window_seconds=settings.RATE_LIMIT_NONCE_WINDOW,
+    )
+    return {"nonce": generate_login_nonce()}
+
+
+@router.post("/api/auth/google", response_model=AuthResponse)
+async def login_google(
+    body: GoogleLoginRequest,
+    request: Request,
+    response: Response,
+    repos: RepositoryBundle = Depends(get_repositories),
+):
+    is_mock = body.id_token.startswith("mock:")
+    in_dev_mode = is_dev_mock_login_allowed()
+    if not (in_dev_mode and is_mock):
+        await check_rate_limit(
+            request,
+            action="login",
+            identifier=body.id_token[:20],
+            max_requests=settings.RATE_LIMIT_LOGIN_MAX,
+            window_seconds=settings.RATE_LIMIT_LOGIN_WINDOW,
+        )
+
+    _validate_login_origin(request, in_dev_mode)
     id_info = verify_google_id_token(body.id_token, expected_nonce=body.nonce)
     sub = id_info["sub"]
     email = id_info.get("email", "").lower().strip()
     name = id_info.get("name", "SST Student")
     picture = id_info.get("picture")
 
-    db = get_db_or_fail()
+    is_special = is_special_email(email)
+    batch_info = _resolve_batch_info_or_forbid(email, allow_dev_keywords=(in_dev_mode and is_mock))
+
     now_utc = datetime.now(timezone.utc)
     raw_refresh, refresh_hash = generate_refresh_token()
     refresh_expires = now_utc + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
 
-    batch_info = extract_batch_info(email)
-    is_special = is_special_email(email)
-    if not batch_info:
-        if in_dev_mode and is_mock and any(k in email for k in ["student", "testuser", "bm_test", "csrf_test", "verified", "alice", "bob", "sec_", "spammer", "mod_", "user"]):
-            batch_info = {
-                "batch_year": 2024,
-                "year_of_study": 2,
-                "max_allowed_term": 8,
-                "allowed_terms": [f"Term {i}" for i in range(1, 9)]
-            }
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Access restricted: Only SST students can login."
-            )
-
-    if db is not None:
-        user_doc = db.users.find_one({"google_sub_id": sub})
-        is_first_login = user_doc is None
-        needs_setup = is_special and is_first_login
-
-        if not user_doc:
-            base_username = re.sub(r'[^a-zA-Z0-9_]', '_', email.split('@')[0]).lower()[:24]
-            candidate = base_username
-            count = 1
-            while db.users.find_one({"username": candidate}):
-                candidate = f"{base_username}_{count}"
-                count += 1
-            username = candidate
-            active_term = 1
-            avatar_url = picture
-            bio = None
-        else:
-            username = user_doc.get("username")
-            if not username:
-                base_username = re.sub(r'[^a-zA-Z0-9_]', '_', email.split('@')[0]).lower()[:24]
-                candidate = base_username
-                count = 1
-                while db.users.find_one({"username": candidate, "_id": {"$ne": user_doc["_id"]}}):
-                    candidate = f"{base_username}_{count}"
-                    count += 1
-                username = candidate
-            active_term = user_doc.get("active_term", 1)
-            avatar_url = user_doc.get("avatar_url") or picture
-            bio = user_doc.get("bio")
-            needs_setup = user_doc.get("needs_profile_setup", False)
-
-        db.users.update_one(
-            {"google_sub_id": sub},
-            {
-                "$set": {
-                    "email": email,
-                    "display_name": name,
-                    "username": username,
-                    "active_term": active_term,
-                    "avatar_url": avatar_url,
-                    "bio": bio,
-                    "status": "active",
-                    "batch_year": batch_info["batch_year"],
-                    "year_of_study": batch_info["year_of_study"],
-                    "max_allowed_term": batch_info["max_allowed_term"],
-                    "is_special": is_special,
-                    "updated_at": now_utc.isoformat()
-                },
-                "$setOnInsert": {
-                    "google_sub_id": sub,
-                    "created_at": now_utc.isoformat(),
-                    "needs_profile_setup": needs_setup
-                }
-            },
-            upsert=True
-        )
-        user_doc = db.users.find_one({"google_sub_id": sub})
-        user_id = str(user_doc["_id"])
-        needs_setup = user_doc.get("needs_profile_setup", False)
-
-        db.sessions.insert_one({
-            "user_id": user_id,
-            "refresh_token_hash": refresh_hash,
-            "created_at": now_utc,
-            "last_used_at": now_utc,
-            "expires_at": refresh_expires,
-            "revoked_at": None
-        })
-    else:
-        user_doc = in_memory_store.upsert_user(sub, email, name, avatar_url=picture, is_special=is_special)
-        user_id = user_doc["_id"]
-        username = user_doc["username"]
-        active_term = user_doc.get("active_term", 1)
-        avatar_url = user_doc.get("avatar_url")
-        bio = user_doc.get("bio")
-        needs_setup = user_doc.get("needs_profile_setup", False)
-        in_memory_store.create_session(user_id, refresh_hash, refresh_expires)
+    user_doc = repos.users.upsert_on_login(
+        sub=sub,
+        email=email,
+        display_name=name,
+        avatar_url=picture,
+        batch_info=batch_info,
+        is_special=is_special,
+    )
+    user_id = user_doc["user_id"]
+    repos.users.create_session(user_id, refresh_hash, refresh_expires)
 
     user_role = user_doc.get("role") or ("admin" if is_special else "student")
     access_jwt = create_access_jwt(sub=sub, email=email, role=user_role)
     csrf_token = generate_csrf_token(sub=sub)
     set_auth_cookies(response, access_jwt, raw_refresh)
 
-    return AuthResponse(
-        user=UserResponse(
-            user_id=user_id,
-            email=email,
-            display_name=name,
-            username=username,
-            active_term=active_term,
-            avatar_url=avatar_url,
-            bio=bio,
-            status="active",
-            role=user_role,
-            batch_year=batch_info["batch_year"],
-            year_of_study=batch_info["year_of_study"],
-            max_allowed_term=batch_info["max_allowed_term"],
-            is_special=is_special,
-            needs_profile_setup=needs_setup
-        ),
-        csrf_token=csrf_token
-    )
+    return AuthResponse(user=_to_user_response(user_doc, batch_info), csrf_token=csrf_token)
 
 
 @router.post("/api/auth/refresh", response_model=AuthResponse)
-async def refresh_session(request: Request, response: Response):
+async def refresh_session(
+    request: Request,
+    response: Response,
+    repos: RepositoryBundle = Depends(get_repositories),
+):
     refresh_token = request.cookies.get("refresh_token")
     if not refresh_token:
         raise HTTPException(status_code=401, detail="Missing refresh token cookie.")
 
-    check_rate_limit(
+    await check_rate_limit(
         request,
         action="refresh",
         identifier=refresh_token[:16],
         max_requests=settings.RATE_LIMIT_REFRESH_MAX,
-        window_seconds=settings.RATE_LIMIT_REFRESH_WINDOW
+        window_seconds=settings.RATE_LIMIT_REFRESH_WINDOW,
     )
 
     old_hash = hash_token(refresh_token)
-    db = get_db_or_fail()
-    now_utc = datetime.now(timezone.utc)
+    session = repos.users.get_active_session(old_hash)
+    if not session:
+        clear_auth_cookies(response)
+        raise HTTPException(status_code=401, detail="Refresh session is expired or revoked.")
+
+    user_doc = repos.users.get_by_id(session["user_id"])
+    if not user_doc or user_doc.get("status") != "active":
+        clear_auth_cookies(response)
+        raise HTTPException(status_code=401, detail="Account is disabled or not found.")
+
+    email = user_doc["email"]
+    sub = user_doc["google_sub_id"]
+    batch_info = _resolve_batch_info_or_forbid(
+        email, allow_dev_keywords=is_dev_mock_login_allowed(), clear_resp=response
+    )
+
     new_raw_refresh, new_refresh_hash = generate_refresh_token()
-    new_expires = now_utc + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
-
-    if db is not None:
-        session = db.sessions.find_one({"refresh_token_hash": old_hash, "revoked_at": None})
-        if not session:
-            clear_auth_cookies(response)
-            raise HTTPException(status_code=401, detail="Refresh session is expired or revoked.")
-
-        sess_exp = session.get("expires_at")
-        if sess_exp:
-            if sess_exp.tzinfo is None:
-                sess_exp = sess_exp.replace(tzinfo=timezone.utc)
-            if sess_exp < now_utc:
-                clear_auth_cookies(response)
-                raise HTTPException(status_code=401, detail="Refresh session is expired.")
-
-        from bson import ObjectId
-        try:
-            u_query = {"_id": ObjectId(session["user_id"])}
-        except Exception:
-            u_query = {"_id": session["user_id"]}
-        user_doc = db.users.find_one(u_query)
-        if not user_doc or user_doc.get("status") != "active":
-            clear_auth_cookies(response)
-            raise HTTPException(status_code=401, detail="Account is disabled or not found.")
-
-        db.sessions.update_one(
-            {"_id": session["_id"]},
-            {"$set": {"refresh_token_hash": new_refresh_hash, "last_used_at": now_utc, "expires_at": new_expires}}
-        )
-        user_id = str(user_doc["_id"])
-        email = user_doc["email"]
-        sub = user_doc["google_sub_id"]
-        name = user_doc.get("display_name", "Student")
-        username = user_doc.get("username", email.split('@')[0].replace('.', '_'))
-        active_term = user_doc.get("active_term", 1)
-        avatar_url = user_doc.get("avatar_url")
-        bio = user_doc.get("bio")
-    else:
-        session = in_memory_store.get_active_session(old_hash)
-        if not session:
-            clear_auth_cookies(response)
-            raise HTTPException(status_code=401, detail="Refresh session is expired or revoked.")
-
-        user_doc = in_memory_store.get_user_by_id(session["user_id"])
-        if not user_doc or user_doc.get("status") != "active":
-            clear_auth_cookies(response)
-            raise HTTPException(status_code=401, detail="Account is disabled.")
-
-        in_memory_store.rotate_session(old_hash, new_refresh_hash, new_expires)
-        user_id = user_doc["_id"]
-        email = user_doc["email"]
-        sub = user_doc["google_sub_id"]
-        name = user_doc["display_name"]
-        username = user_doc.get("username", email.split('@')[0].replace('.', '_'))
-        active_term = user_doc.get("active_term", 1)
-        avatar_url = user_doc.get("avatar_url")
-        bio = user_doc.get("bio")
-
-    batch_info = extract_batch_info(email)
-    if not batch_info:
-        in_dev_mode = is_dev_mock_login_allowed()
-        if in_dev_mode and any(k in email for k in ["student", "testuser", "bm_test", "csrf_test", "verified", "alice", "bob", "sec_", "spammer", "mod_", "user"]):
-            batch_info = {
-                "batch_year": 2024,
-                "year_of_study": 2,
-                "max_allowed_term": 8,
-                "allowed_terms": [f"Term {i}" for i in range(1, 9)]
-            }
-        else:
-            clear_auth_cookies(response)
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Access restricted: Only SST students can login."
-            )
+    new_expires = datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    repos.users.rotate_session(old_hash, new_refresh_hash, new_expires)
 
     user_role = user_doc.get("role") or ("admin" if is_special_email(email) else "student")
     new_access_jwt = create_access_jwt(sub=sub, email=email, role=user_role)
     csrf_token = generate_csrf_token(sub=sub)
     set_auth_cookies(response, new_access_jwt, new_raw_refresh)
 
-    return AuthResponse(
-        user=UserResponse(
-            user_id=user_id,
-            email=email,
-            display_name=name,
-            username=username,
-            active_term=active_term,
-            avatar_url=avatar_url,
-            bio=bio,
-            status="active",
-            role=user_role,
-            batch_year=batch_info["batch_year"],
-            year_of_study=batch_info["year_of_study"],
-            max_allowed_term=batch_info["max_allowed_term"],
-            is_special=user_doc.get("is_special", is_special_email(email)),
-            needs_profile_setup=user_doc.get("needs_profile_setup", False)
-        ),
-        csrf_token=csrf_token
-    )
+    return AuthResponse(user=_to_user_response(user_doc, batch_info), csrf_token=csrf_token)
 
 
 @router.post("/api/auth/logout", status_code=204)
-async def logout(request: Request, response: Response):
+async def logout(
+    request: Request,
+    response: Response,
+    repos: RepositoryBundle = Depends(get_repositories),
+):
     validate_csrf(request)
     refresh_token = request.cookies.get("refresh_token")
     csrf_header = request.headers.get("x-csrf-token", "").strip()
 
     if refresh_token:
-        r_hash = hash_token(refresh_token)
-        db = get_db_or_fail()
-        if db is not None:
-            db.sessions.update_one(
-                {"refresh_token_hash": r_hash},
-                {"$set": {"revoked_at": datetime.now(timezone.utc)}}
-            )
-        else:
-            in_memory_store.revoke_session(r_hash)
-
+        repos.users.revoke_session(hash_token(refresh_token))
     if csrf_header:
         invalidate_csrf_token(csrf_header)
 
@@ -375,10 +245,6 @@ async def logout(request: Request, response: Response):
     response.status_code = status.HTTP_204_NO_CONTENT
     return None
 
-
-# ==============================================================================
-# User Profile Endpoints
-# ==============================================================================
 
 @router.get("/api/users/me", response_model=UserResponse)
 async def get_me(user: dict = Depends(get_current_student)):
@@ -388,100 +254,28 @@ async def get_me(user: dict = Depends(get_current_student)):
         "year_of_study": 1,
         "max_allowed_term": 4,
     }
-    return UserResponse(
-        user_id=user["user_id"],
-        email=email,
-        display_name=user.get("display_name", "SST Student"),
-        username=user.get("username", email.split('@')[0].replace('.', '_')),
-        active_term=user.get("active_term", 1),
-        avatar_url=user.get("avatar_url"),
-        bio=user.get("bio"),
-        status=user.get("status", "active"),
-        role=user.get("role", "student"),
-        batch_year=batch_info["batch_year"],
-        year_of_study=batch_info["year_of_study"],
-        max_allowed_term=batch_info["max_allowed_term"],
-        is_special=user.get("is_special", is_special_email(email)),
-        needs_profile_setup=user.get("needs_profile_setup", False)
-    )
+    return _to_user_response(user, batch_info)
 
 
 @router.get("/api/users/{username}/profile", response_model=PublicUserProfileResponse)
 async def get_public_user_profile(
     username: str,
     user: dict = Depends(get_current_student),
+    repos: RepositoryBundle = Depends(get_repositories),
 ):
     clean_username = username.strip().lower()
-    db = get_db_or_fail()
-
-    if db is not None:
-        target_user = db.users.find_one({"username": clean_username})
-        if not target_user:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Student '@{clean_username}' not found.",
-            )
-
-        target_user_id = str(target_user["_id"])
-        comments_cursor = (
-            db.comments.find({"user_id": target_user_id, "status": "published"})
-            .sort("created_at", -1)
+    target_user = repos.users.get_by_username(clean_username)
+    if not target_user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Student '@{clean_username}' not found.",
         )
-        comments = list(comments_cursor)
-        total_comments = len(comments)
-        total_upvotes = sum(c.get("score", 0) for c in comments)
-        recent_comments = [
-            {
-                "id": str(c["_id"]),
-                "note_id": c.get("note_id", "general"),
-                "content": c.get("content", "")[:120],
-                "score": c.get("score", 0),
-                "created_at": c.get("created_at", ""),
-            }
-            for c in comments[:5]
-        ]
-        user_role = target_user.get("role", "student")
-        display_name = target_user.get("display_name", "Student")
-        avatar_url = target_user.get("avatar_url")
-        bio = target_user.get("bio")
-        active_term = target_user.get("active_term", 1)
-        email = target_user.get("email", "")
-    else:
-        target_user = next(
-            (u for u in in_memory_store.users.values() if u.get("username", "").lower() == clean_username),
-            None,
-        )
-        if not target_user:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Student '@{clean_username}' not found.",
-            )
 
-        target_user_id = target_user["_id"]
-        comments = [
-            c for c in in_memory_store.comments.values()
-            if c["user_id"] == target_user_id and c.get("status") == "published"
-        ]
-        comments.sort(key=lambda x: x["created_at"], reverse=True)
-        total_comments = len(comments)
-        total_upvotes = sum(c.get("score", 0) for c in comments)
-        recent_comments = [
-            {
-                "id": str(c.get("_id") or c.get("id")),
-                "note_id": c.get("note_id", "general"),
-                "content": c.get("content", "")[:120],
-                "score": c.get("score", 0),
-                "created_at": c.get("created_at", ""),
-            }
-            for c in comments[:5]
-        ]
-        user_role = target_user.get("role", "student")
-        display_name = target_user.get("display_name", "Student")
-        avatar_url = target_user.get("avatar_url")
-        bio = target_user.get("bio")
-        active_term = target_user.get("active_term", 1)
-        email = target_user.get("email", "")
+    target_user_id = target_user["user_id"]
+    total_comments, total_upvotes, recent_comments = repos.comments.get_user_comment_stats(target_user_id)
+    quiz_stats = repos.quizzes.get_user_stats(target_user_id)
 
+    user_role = target_user.get("role", "student")
     badges = ["🎓 Academic Peer"]
     if total_upvotes >= 10:
         badges.append("⭐ Helpful Contributor")
@@ -492,34 +286,16 @@ async def get_public_user_profile(
     if user_role in ("moderator", "admin"):
         badges.append("🛡️ Community Guardian")
 
-    batch_info = extract_batch_info(email) or {}
-    
-    # Quiz stats helper
-    if db is not None:
-        user_attempts = list(db.quiz_attempts.find({"user_id": target_user_id}))
-        total_attempted = len(user_attempts)
-        total_completed = sum(1 for a in user_attempts if a.get("is_completed"))
-        total_questions = sum(a.get("total_questions", 0) for a in user_attempts)
-        total_correct = sum(a.get("score", 0) for a in user_attempts)
-        accuracy = round((total_correct / total_questions) * 100) if total_questions > 0 else 0
-        quiz_stats = {
-            "quizzes_attempted": total_attempted,
-            "quizzes_completed": total_completed,
-            "total_questions_answered": total_questions,
-            "total_correct": total_correct,
-            "accuracy": accuracy,
-        }
-    else:
-        quiz_stats = in_memory_store.get_user_quiz_stats(target_user_id)
+    batch_info = extract_batch_info(target_user.get("email", "")) or {}
 
     return PublicUserProfileResponse(
         user_id=target_user_id,
         username=clean_username,
-        display_name=display_name,
-        avatar_url=avatar_url,
-        bio=bio,
+        display_name=target_user.get("display_name", "Student"),
+        avatar_url=target_user.get("avatar_url"),
+        bio=target_user.get("bio"),
         role=user_role,
-        active_term=active_term,
+        active_term=target_user.get("active_term", 1),
         batch_year=batch_info.get("batch_year"),
         total_comments=total_comments,
         total_upvotes=total_upvotes,
@@ -533,10 +309,11 @@ async def get_public_user_profile(
 async def update_my_profile(
     body: UpdateProfileRequest,
     request: Request,
-    user: dict = Depends(get_current_student)
+    user: dict = Depends(get_current_student),
+    repos: RepositoryBundle = Depends(get_repositories),
 ):
+    import re
     validate_csrf(request)
-    db = get_db_or_fail()
     user_id = user["user_id"]
     updates = {}
 
@@ -548,23 +325,16 @@ async def update_my_profile(
 
     if body.username is not None:
         clean_uname = body.username.strip().lower()
-        if len(clean_uname) < 3 or len(clean_uname) > 30 or not re.match(r'^[a-zA-Z0-9_]+$', clean_uname):
+        if len(clean_uname) < 3 or len(clean_uname) > 30 or not re.match(r"^[a-zA-Z0-9_]+$", clean_uname):
             raise HTTPException(
                 status_code=400,
-                detail="Username must be 3-30 characters containing only letters, numbers, and underscores."
+                detail="Username must be 3-30 characters containing only letters, numbers, and underscores.",
             )
-        if db is not None:
-            existing = db.users.find_one({"username": clean_uname})
-            if existing and str(existing["_id"]) != str(user["_id"]):
-                raise HTTPException(status_code=409, detail="Username is already taken. Please choose another.")
-        else:
-            if clean_uname in in_memory_store.username_to_id and in_memory_store.username_to_id[clean_uname] != user_id:
-                raise HTTPException(status_code=409, detail="Username is already taken. Please choose another.")
         updates["username"] = clean_uname
 
     if body.active_term is not None:
-        if body.active_term < 1 or body.active_term > 16:
-            raise HTTPException(status_code=400, detail="Active term must be between 1 and 16.")
+        if body.active_term < 1 or body.active_term > settings.TOTAL_TERMS:
+            raise HTTPException(status_code=400, detail=f"Active term must be between 1 and {settings.TOTAL_TERMS}.")
         updates["active_term"] = body.active_term
 
     if body.avatar_url is not None:
@@ -579,52 +349,28 @@ async def update_my_profile(
     if not updates:
         raise HTTPException(status_code=400, detail="No profile updates provided.")
 
-    now_utc = datetime.now(timezone.utc)
-    updates["updated_at"] = now_utc.isoformat()
-
-    if db is not None:
-        db.users.update_one({"_id": user["_id"]}, {"$set": updates})
-        updated_user = db.users.find_one({"_id": user["_id"]})
-    else:
-        try:
-            updated_user = in_memory_store.update_user_profile(user_id, updates)
-        except ValueError as e:
-            raise HTTPException(status_code=409, detail=str(e))
+    try:
+        updated_user = repos.users.update_profile(user_id, updates)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
     batch_info = extract_batch_info(updated_user["email"]) or {
         "batch_year": user.get("batch_year"),
         "year_of_study": user.get("year_of_study", 1),
         "max_allowed_term": user.get("max_allowed_term", 4),
     }
-    return UserResponse(
-        user_id=str(updated_user.get("_id", user_id)),
-        email=updated_user["email"],
-        display_name=updated_user.get("display_name", user.get("display_name", "")),
-        username=updated_user.get("username", "student"),
-        active_term=updated_user.get("active_term", 1),
-        avatar_url=updated_user.get("avatar_url"),
-        bio=updated_user.get("bio"),
-        status=updated_user.get("status", "active"),
-        role=updated_user.get("role", user.get("role", "student")),
-        batch_year=batch_info["batch_year"],
-        year_of_study=batch_info["year_of_study"],
-        max_allowed_term=batch_info["max_allowed_term"],
-        is_special=updated_user.get("is_special", is_special_email(updated_user["email"])),
-        needs_profile_setup=updated_user.get("needs_profile_setup", False)
-    )
+    return _to_user_response(updated_user, batch_info)
 
 
 @router.delete("/api/users/me", status_code=204)
-async def delete_me(request: Request, response: Response, user: dict = Depends(get_current_student)):
+async def delete_me(
+    request: Request,
+    response: Response,
+    user: dict = Depends(get_current_student),
+    repos: RepositoryBundle = Depends(get_repositories),
+):
     validate_csrf(request)
-    user_id = user["user_id"]
-    db = get_db_or_fail()
-    if db is not None:
-        db.bookmarks.delete_many({"user_id": user_id})
-        db.sessions.delete_many({"user_id": user_id})
-        db.users.delete_one({"_id": user["_id"]})
-    else:
-        in_memory_store.delete_user(user_id)
+    repos.users.delete_cascade(user["user_id"], raw_id=user.get("_id"))
 
     csrf_header = request.headers.get("x-csrf-token", "").strip()
     if csrf_header:
@@ -635,89 +381,46 @@ async def delete_me(request: Request, response: Response, user: dict = Depends(g
     return None
 
 
-# ==============================================================================
-# Bookmark Endpoints
-# ==============================================================================
-
 @router.get("/api/bookmarks", response_model=BookmarkListResponse)
-async def list_bookmarks(user: dict = Depends(get_current_student)):
-    user_id = user["user_id"]
-    db = get_db_or_fail()
-    items = []
-    if db is not None:
-        cursor = db.bookmarks.find({"user_id": user_id}).sort("created_at", -1)
-        for doc in cursor:
-            items.append(BookmarkItem(
-                note_id=doc["note_id"],
-                created_at=doc.get("created_at", "")
-            ))
-    else:
-        for doc in in_memory_store.get_bookmarks(user_id):
-            items.append(BookmarkItem(
-                note_id=doc["note_id"],
-                created_at=doc["created_at"]
-            ))
+async def list_bookmarks(
+    user: dict = Depends(get_current_student),
+    repos: RepositoryBundle = Depends(get_repositories),
+):
+    items = [BookmarkItem(**doc) for doc in repos.bookmarks.list_for_user(user["user_id"])]
     return BookmarkListResponse(bookmarks=items)
 
 
 @router.put("/api/bookmarks/{note_id}", response_model=BookmarkActionResponse)
-async def add_bookmark(note_id: str, request: Request, response: Response, user: dict = Depends(get_current_student)):
+async def add_bookmark(
+    note_id: str,
+    request: Request,
+    response: Response,
+    user: dict = Depends(get_current_student),
+    repos: RepositoryBundle = Depends(get_repositories),
+):
     validate_csrf(request)
-    note_id = note_id.lower().strip()
+    clean_note_id = note_id.lower().strip()
 
-    user_id = user["user_id"]
-    db = get_db_or_fail()
-
-    # Validate note_id against database or InMemoryStore
-    note_exists = False
-    if db is not None:
-        note_exists = db.notes.count_documents({"note_id": note_id}) > 0
-    else:
-        note_exists = in_memory_store.get_note(note_id) is not None
-
-    if not note_exists:
+    if not repos.notes.exists(clean_note_id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Note '{note_id}' does not exist in the course catalogue."
+            detail=f"Note '{clean_note_id}' does not exist in the course catalogue.",
         )
 
-    now_str = datetime.now(timezone.utc).isoformat()
-
-    if db is not None:
-        res = db.bookmarks.update_one(
-            {"user_id": user_id, "note_id": note_id},
-            {"$setOnInsert": {"user_id": user_id, "note_id": note_id, "created_at": now_str}},
-            upsert=True
-        )
-        if res.upserted_id:
-            response.status_code = status.HTTP_201_CREATED
-            return BookmarkActionResponse(note_id=note_id, status="created")
-        return BookmarkActionResponse(note_id=note_id, status="already_bookmarked")
-    else:
-        created = in_memory_store.add_bookmark(user_id, note_id)
-        if created:
-            response.status_code = status.HTTP_201_CREATED
-            return BookmarkActionResponse(note_id=note_id, status="created")
-        return BookmarkActionResponse(note_id=note_id, status="already_bookmarked")
+    created = repos.bookmarks.add(user["user_id"], clean_note_id)
+    if created:
+        response.status_code = status.HTTP_201_CREATED
+        return BookmarkActionResponse(note_id=clean_note_id, status="created")
+    return BookmarkActionResponse(note_id=clean_note_id, status="already_bookmarked")
 
 
 @router.delete("/api/bookmarks/{note_id}", status_code=204)
-async def delete_bookmark(note_id: str, request: Request, user: dict = Depends(get_current_student)):
+async def delete_bookmark(
+    note_id: str,
+    request: Request,
+    user: dict = Depends(get_current_student),
+    repos: RepositoryBundle = Depends(get_repositories),
+):
     validate_csrf(request)
-    note_id = note_id.lower().strip()
-    user_id = user["user_id"]
-    db = get_db_or_fail()
-    if db is not None:
-        db.bookmarks.delete_one({"user_id": user_id, "note_id": note_id})
-    else:
-        in_memory_store.remove_bookmark(user_id, note_id)
+    repos.bookmarks.remove(user["user_id"], note_id.lower().strip())
     return Response(status_code=204)
-
-
-@router.get("/api/health")
-async def health_check():
-    return {
-        "status": "ok",
-        "service": "sst-study-platform-api",
-        "version": "1.1"
-    }

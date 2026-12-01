@@ -1,9 +1,9 @@
 import uuid
 import pytest
 from fastapi.testclient import TestClient
-from api.config import settings
+from api.core.config import settings
 from api.index import app
-from api.database import in_memory_store, get_mongo_db
+from api.core.database import in_memory_store, get_mongo_db
 
 
 @pytest.fixture(autouse=True)

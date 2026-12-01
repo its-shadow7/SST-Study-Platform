@@ -5,35 +5,16 @@ import re
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 import jwt
-import requests
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
 from fastapi import HTTPException, Request, Response
+from api.core.collections import Collections
 from api.core.config import settings
+from api.core.upstash import is_upstash_configured, upstash_exec
 
 logger = logging.getLogger("api.core.security")
-_auth_http_session = requests.Session()
-
-
-def _upstash_exec(cmd: list) -> any:
-    """Execute a single Redis command via Upstash REST API."""
-    if not (settings.UPSTASH_REDIS_REST_URL and settings.UPSTASH_REDIS_REST_TOKEN):
-        return None
-    try:
-        url = f"{settings.UPSTASH_REDIS_REST_URL.rstrip('/')}/"
-        resp = _auth_http_session.post(
-            url,
-            json=cmd,
-            headers={"Authorization": f"Bearer {settings.UPSTASH_REDIS_REST_TOKEN}"},
-            timeout=3.0
-        )
-        if resp.status_code == 200:
-            return resp.json().get("result")
-    except Exception as e:
-        logger.warning("Upstash command error: %s", e)
-    return None
 
 
 def get_special_emails() -> set:
@@ -48,53 +29,54 @@ def is_special_email(email: str) -> bool:
     return clean in get_special_emails()
 
 
+def get_allowed_domain() -> str:
+    return (settings.GOOGLE_ALLOWED_HD or "sst.scaler.com").strip().lower()
+
+
 def extract_batch_info(email: str, ref_date: Optional[datetime] = None) -> Optional[Dict]:
     """
-    Extracts student batch from SST email via regex:
-    e.g. surya.25bcs10632@sst.scaler.com -> batch '25 (admitted 2025).
-    There are 4 terms per academic year across a 4-year degree.
-    Students can ONLY see terms in their current year of study and previous years:
-      - Year 1: Terms 1 - 4
-      - Year 2: Terms 1 - 8
-      - Year 3: Terms 1 - 12
-      - Year 4: Terms 1 - 16
-    Special accounts listed in SPECIAL_EMAILS bypass student regex and receive
-    full curriculum access (Terms 1 - 16).
+    Extracts student batch from institutional email via regex, e.g.:
+    surya.25bcs10632@sst.scaler.com -> batch '25 (admitted 2025).
+    Curriculum bounds are driven by settings (TOTAL_TERMS, TERMS_PER_YEAR, ACADEMIC_START_MONTH).
+    Special accounts listed in SPECIAL_EMAILS bypass student regex and receive full access.
     """
     if ref_date is None:
         ref_date = datetime.now(timezone.utc)
 
-    # Special emails bypass the student roll number regex
+    total_terms = settings.TOTAL_TERMS
+    terms_per_year = settings.TERMS_PER_YEAR
+    max_years = settings.max_academic_years
+
     if is_special_email(email):
         return {
             "batch_year": None,
-            "year_of_study": 4,
-            "max_allowed_term": 16,
-            "allowed_terms": [f"Term {i}" for i in range(1, 17)],
-            "is_special": True
+            "year_of_study": max_years,
+            "max_allowed_term": total_terms,
+            "allowed_terms": [f"Term {i}" for i in range(1, total_terms + 1)],
+            "is_special": True,
         }
 
-    # Match e.g. surya.25bcs10632@sst.scaler.com or 25bcs10632@sst.scaler.com
-    match = re.search(r'(?:^|[._])([0-9]{2})[a-zA-Z]+[0-9]*@sst\.scaler\.com$', email, re.IGNORECASE)
+    allowed_domain = re.escape(get_allowed_domain())
+    pattern = rf"(?:^|[._])([0-9]{{2}})[a-zA-Z]+[0-9]*@{allowed_domain}$"
+    match = re.search(pattern, email, re.IGNORECASE)
     if not match:
         return None
 
     batch_2digits = int(match.group(1))
     batch_year = 2000 + batch_2digits
 
-    # Academic year sessions start in July (month >= 7)
-    academic_cal_year = ref_date.year if ref_date.month >= 7 else (ref_date.year - 1)
+    academic_cal_year = ref_date.year if ref_date.month >= settings.ACADEMIC_START_MONTH else (ref_date.year - 1)
     year_of_study = academic_cal_year - batch_year + 1
-    year_of_study = max(1, min(year_of_study, 4))
+    year_of_study = max(1, min(year_of_study, max_years))
 
-    max_allowed_term = year_of_study * 4
+    max_allowed_term = min(total_terms, year_of_study * terms_per_year)
     allowed_terms = [f"Term {i}" for i in range(1, max_allowed_term + 1)]
 
     return {
         "batch_year": batch_year,
         "year_of_study": year_of_study,
         "max_allowed_term": max_allowed_term,
-        "allowed_terms": allowed_terms
+        "allowed_terms": allowed_terms,
     }
 
 
@@ -117,13 +99,13 @@ def generate_login_nonce() -> str:
     nonce = secrets.token_hex(24)
     _nonce_store[nonce] = time.time()
 
-    _upstash_exec(["SET", f"nonce:{nonce}", "1", "EX", str(_NONCE_TTL_SECONDS)])
+    upstash_exec(["SET", f"nonce:{nonce}", "1", "EX", str(_NONCE_TTL_SECONDS)])
 
     try:
         from api.core.database import get_mongo_db
         db = get_mongo_db()
         if db is not None:
-            db.nonces.update_one(
+            db[Collections.NONCES].update_one(
                 {"nonce": nonce},
                 {"$set": {"nonce": nonce, "created_at": datetime.now(timezone.utc)}},
                 upsert=True
@@ -138,12 +120,12 @@ def consume_login_nonce(nonce: str) -> bool:
     if not nonce:
         return False
 
-    upstash_res = _upstash_exec(["DEL", f"nonce:{nonce}"])
+    upstash_res = upstash_exec(["DEL", f"nonce:{nonce}"])
     if upstash_res is not None:
         if upstash_res == 1:
             _nonce_store.pop(nonce, None)
             return True
-        if settings.UPSTASH_REDIS_REST_URL and settings.UPSTASH_REDIS_REST_TOKEN:
+        if is_upstash_configured():
             _nonce_store.pop(nonce, None)
             return False
 
@@ -151,7 +133,7 @@ def consume_login_nonce(nonce: str) -> bool:
         from api.core.database import get_mongo_db
         db = get_mongo_db()
         if db is not None:
-            doc = db.nonces.find_one_and_delete({"nonce": nonce})
+            doc = db[Collections.NONCES].find_one_and_delete({"nonce": nonce})
             if doc is not None:
                 _nonce_store.pop(nonce, None)
                 created_at = doc.get("created_at")
@@ -209,17 +191,18 @@ def verify_google_id_token(token_str: str, expected_nonce: Optional[str] = None)
             raise HTTPException(status_code=401, detail="Invalid mock token format.")
         email = token_str.split(":", 1)[1].lower().strip()
         email_parts = email.split("@")
+        allowed_domain = get_allowed_domain()
         if not is_special_email(email):
-            if len(email_parts) != 2 or email_parts[1] != "sst.scaler.com":
+            if len(email_parts) != 2 or email_parts[1] != allowed_domain:
                 raise HTTPException(
                     status_code=403,
-                    detail="Access restricted: You must sign in with your @sst.scaler.com Google Workspace account."
+                    detail=f"Access restricted: You must sign in with your @{allowed_domain} Google Workspace account."
                 )
         return {
             "sub": f"mock_sub_{hashlib.sha256(email.encode()).hexdigest()[:12]}",
             "email": email,
             "name": email.split("@")[0].replace(".", " ").title(),
-            "hd": email_parts[1] if len(email_parts) == 2 else "sst.scaler.com",
+            "hd": email_parts[1] if len(email_parts) == 2 else allowed_domain,
             "email_verified": True
         }
 
@@ -252,11 +235,12 @@ def verify_google_id_token(token_str: str, expected_nonce: Optional[str] = None)
 
     email = id_info.get("email", "").lower().strip()
     email_parts = email.split("@")
+    allowed_domain = get_allowed_domain()
     if not is_special_email(email):
-        if len(email_parts) != 2 or email_parts[1] != "sst.scaler.com":
+        if len(email_parts) != 2 or email_parts[1] != allowed_domain:
             raise HTTPException(
                 status_code=403,
-                detail="Access restricted: You must sign in with your @sst.scaler.com Google Workspace account."
+                detail=f"Access restricted: You must sign in with your @{allowed_domain} Google Workspace account."
             )
 
         if settings.GOOGLE_ALLOWED_HD:
@@ -294,10 +278,10 @@ def create_access_jwt(sub: str, email: str, role: Optional[str] = None) -> str:
     batch_info = extract_batch_info(email) or {
         "batch_year": None,
         "year_of_study": 1,
-        "max_allowed_term": 4,
+        "max_allowed_term": settings.TERMS_PER_YEAR,
     }
 
-    is_admin = role == "admin" or (is_special_email(email) and "admin" in email.lower())
+    is_admin = role == "admin" or is_special_email(email)
     jwt_role = "admin" if is_admin else "sst_student"
 
     payload = {
@@ -377,14 +361,14 @@ def generate_csrf_token(sub: str = "") -> str:
     expiry = time.time() + _CSRF_TTL_SECONDS
     _csrf_store[token] = (sub, expiry)
 
-    _upstash_exec(["SET", f"csrf:{token}", sub or "anonymous", "EX", str(_CSRF_TTL_SECONDS)])
+    upstash_exec(["SET", f"csrf:{token}", sub or "anonymous", "EX", str(_CSRF_TTL_SECONDS)])
 
     try:
         from api.core.database import get_mongo_db
         db = get_mongo_db()
         if db is not None:
             exp_dt = datetime.now(timezone.utc) + timedelta(seconds=_CSRF_TTL_SECONDS)
-            db.csrf_tokens.update_one(
+            db[Collections.CSRF_TOKENS].update_one(
                 {"token": token},
                 {"$set": {"token": token, "sub": sub, "expires_at": exp_dt}},
                 upsert=True
@@ -429,7 +413,7 @@ def validate_csrf(request: Request, require_token: bool = True, expected_sub: Op
     token_sub: Optional[str] = None
     token_found = False
 
-    upstash_val = _upstash_exec(["GET", f"csrf:{csrf_header}"])
+    upstash_val = upstash_exec(["GET", f"csrf:{csrf_header}"])
     if upstash_val is not None:
         token_found = True
         token_sub = upstash_val if upstash_val != "anonymous" else ""
@@ -439,14 +423,14 @@ def validate_csrf(request: Request, require_token: bool = True, expected_sub: Op
             from api.core.database import get_mongo_db
             db = get_mongo_db()
             if db is not None:
-                doc = db.csrf_tokens.find_one({"token": csrf_header})
+                doc = db[Collections.CSRF_TOKENS].find_one({"token": csrf_header})
                 if doc:
                     exp_dt = doc.get("expires_at")
                     if exp_dt:
                         if exp_dt.tzinfo is None:
                             exp_dt = exp_dt.replace(tzinfo=timezone.utc)
                         if exp_dt < datetime.now(timezone.utc):
-                            db.csrf_tokens.delete_one({"token": csrf_header})
+                            db[Collections.CSRF_TOKENS].delete_one({"token": csrf_header})
                             raise HTTPException(status_code=403, detail="Forbidden: CSRF token has expired.")
                     token_found = True
                     token_sub = doc.get("sub", "")
@@ -497,12 +481,12 @@ def validate_csrf(request: Request, require_token: bool = True, expected_sub: Op
 
 def invalidate_csrf_token(token: str) -> None:
     _csrf_store.pop(token, None)
-    _upstash_exec(["DEL", f"csrf:{token}"])
+    upstash_exec(["DEL", f"csrf:{token}"])
     try:
         from api.core.database import get_mongo_db
         db = get_mongo_db()
         if db is not None:
-            db.csrf_tokens.delete_one({"token": token})
+            db[Collections.CSRF_TOKENS].delete_one({"token": token})
     except Exception as e:
         logger.warning("Could not delete CSRF token from MongoDB: %s", e)
 
