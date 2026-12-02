@@ -30,7 +30,8 @@ venv/
 .DS_Store
 Thumbs.db
 
-# Local raw content, archives & PDFs
+# Local raw content, archives, docs & PDFs
+docs/
 content/raw/
 archive/
 *.pdf
