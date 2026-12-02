@@ -20,18 +20,28 @@ def _auth_headers() -> dict:
     return {"Authorization": f"Bearer {settings.UPSTASH_REDIS_REST_TOKEN}"}
 
 
-def upstash_exec(cmd: list, timeout: float = 3.0) -> Any:
-    """Executes a single Redis command synchronously via Upstash REST API."""
+def upstash_exec(cmd: list, timeout: float = 3.0, raise_on_error: bool = False) -> Any:
+    """
+    Executes a single Redis command synchronously via Upstash REST API.
+    Logs quota exhaustion/HTTP errors via _raise_on_upstash_http_error.
+    """
     if not is_upstash_configured():
         return None
     url = f"{settings.UPSTASH_REDIS_REST_URL.rstrip('/')}/"
     try:
         with httpx.Client(timeout=timeout) as client:
             resp = client.post(url, json=cmd, headers=_auth_headers())
-        if resp.status_code == 200:
-            return resp.json().get("result")
+        return _parse_command_response(resp)
+    except HTTPException:
+        if raise_on_error:
+            raise
     except Exception as exc:
         logger.warning("Upstash command error: %s", exc)
+        if raise_on_error:
+            raise HTTPException(
+                status_code=503,
+                detail="Rate limit service temporarily unavailable. Please try again shortly.",
+            )
     return None
 
 

@@ -1,4 +1,7 @@
+import json
 import logging
+import re
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -16,6 +19,7 @@ from api.core.dependencies import (
     require_note_access,
 )
 from api.core.rate_limiter import check_rate_limit
+from api.core.upstash import is_upstash_configured, post_upstash_command_async
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.note import StudentNoteResponse
 from api.routes import (
@@ -83,10 +87,46 @@ if settings.APP_ORIGIN:
     )
 
 
+# --- Request-ID & Structured Access Logging Middleware ---
+_SAFE_REQ_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+
+def _get_or_create_request_id(request: Request) -> str:
+    existing = getattr(request.state, "request_id", None)
+    if existing:
+        return existing
+    incoming = (request.headers.get("x-request-id") or "").strip()
+    req_id = incoming if _SAFE_REQ_ID_RE.match(incoming) else str(uuid.uuid4())
+    request.state.request_id = req_id
+    return req_id
+
+
+@app.middleware("http")
+async def request_context_logging_middleware(request: Request, call_next):
+    req_id = _get_or_create_request_id(request)
+    start = time.perf_counter()
+    response = await call_next(request)
+    duration_ms = round((time.perf_counter() - start) * 1000, 2)
+    response.headers["X-Request-ID"] = req_id
+    logger.info(
+        json.dumps(
+            {
+                "event": "http_request",
+                "request_id": req_id,
+                "method": request.method,
+                "path": request.url.path,
+                "status_code": response.status_code,
+                "duration_ms": duration_ms,
+            }
+        )
+    )
+    return response
+
+
 # --- Common JSON Error Response Handlers ---
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
-    request_id = str(uuid.uuid4())
+    request_id = _get_or_create_request_id(request)
     error_code = (
         "UNAUTHORIZED"
         if exc.status_code == 401
@@ -124,7 +164,7 @@ async def http_exception_handler(request: Request, exc: HTTPException):
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    request_id = str(uuid.uuid4())
+    request_id = _get_or_create_request_id(request)
     logger.warning("Validation error [req_id=%s]: %s", request_id, exc.errors())
     err_msgs = [
         f"{'.'.join(str(loc) for loc in err.get('loc', []))}: {err.get('msg')}"
@@ -144,7 +184,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
-    request_id = str(uuid.uuid4())
+    request_id = _get_or_create_request_id(request)
     logger.error("Unhandled server exception [req_id=%s]: %s", request_id, exc, exc_info=True)
     return JSONResponse(
         status_code=500,
@@ -157,7 +197,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 
 # ==============================================================================
-# Health Check Endpoint
+# Health & Readiness Check Endpoints
 # ==============================================================================
 
 @app.get("/api/health")
@@ -167,6 +207,57 @@ async def health_check():
         "service": "sst-study-platform",
         "time": datetime.now(timezone.utc).isoformat(),
     }
+
+
+@app.get("/api/health/ready")
+async def readiness_check():
+    """Deep readiness probe checking MongoDB and Redis connectivity when configured/in production."""
+    has_mongo = bool((settings.MONGODB_URI or "").strip())
+    mongo_status = "in_memory"
+    mongo_ok = True
+    if settings.is_production or has_mongo:
+        db = get_mongo_db()
+        if db is None:
+            mongo_ok = False
+            mongo_status = "unavailable"
+        else:
+            try:
+                db.command("ping")
+                mongo_status = "ok"
+            except Exception:
+                mongo_ok = False
+                mongo_status = "error"
+
+    redis_status = "in_memory"
+    redis_ok = True
+    if settings.is_production or is_upstash_configured():
+        if not is_upstash_configured():
+            redis_ok = False
+            redis_status = "unconfigured"
+        else:
+            try:
+                pong = await post_upstash_command_async(["PING"], timeout=3.0)
+                if str(pong).upper() == "PONG":
+                    redis_status = "ok"
+                else:
+                    redis_ok = False
+                    redis_status = "unexpected_response"
+            except Exception:
+                redis_ok = False
+                redis_status = "unavailable"
+
+    payload = {
+        "status": "ready" if (mongo_ok and redis_ok) else "degraded",
+        "service": "sst-study-platform",
+        "checks": {
+            "mongodb": mongo_status,
+            "redis": redis_status,
+        },
+        "time": datetime.now(timezone.utc).isoformat(),
+    }
+    if not (mongo_ok and redis_ok):
+        return JSONResponse(status_code=503, content=payload)
+    return payload
 
 
 @app.get("/api/curriculum/config")

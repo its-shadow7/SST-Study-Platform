@@ -299,3 +299,60 @@ def test_single_authoritative_nonce_store_prevents_split_brain_and_replay(monkey
     assert mongo_nonce in mongo_docs
     assert security.consume_login_nonce(mongo_nonce) is True
     assert security.consume_login_nonce(mongo_nonce) is False
+
+
+def test_readiness_probe_and_request_id_propagation(monkeypatch):
+    """
+    /api/health/ready verifies configured/production dependencies (returning 503 when
+    degraded and 200 when healthy), and X-Request-ID propagates cleanly across responses
+    and error payloads.
+    """
+    from unittest.mock import MagicMock
+    import httpx
+
+    client = TestClient(app)
+
+    # 1. Request ID propagation on normal & error responses
+    ok = client.get("/api/health", headers={"X-Request-ID": "trace-abc-123"})
+    assert ok.status_code == 200
+    assert ok.headers.get("X-Request-ID") == "trace-abc-123"
+
+    unauth = client.get("/api/notes", headers={"X-Request-ID": "trace-err-456"})
+    assert unauth.status_code == 401
+    assert unauth.headers.get("X-Request-ID") == "trace-err-456"
+    assert unauth.json()["request_id"] == "trace-err-456"
+
+    # 2. Local dev in-memory readiness returns 200
+    ready_dev = client.get("/api/health/ready")
+    assert ready_dev.status_code == 200
+    assert ready_dev.json()["status"] == "ready"
+    assert ready_dev.json()["checks"] == {"mongodb": "in_memory", "redis": "in_memory"}
+
+    # 3. Production with missing DB/Redis returns 503 degraded
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "MONGODB_URI", "")
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "")
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "")
+    degraded = client.get("/api/health/ready")
+    assert degraded.status_code == 503
+    assert degraded.json()["status"] == "degraded"
+    assert degraded.json()["checks"] == {"mongodb": "unavailable", "redis": "unconfigured"}
+
+    # 4. Production with healthy MongoDB ping and Upstash PING returns 200 ready
+    fake_db = MagicMock()
+    fake_db.command.return_value = {"ok": 1}
+    monkeypatch.setattr("api.index.get_mongo_db", lambda: fake_db)
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "https://mock-redis.upstash.io")
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "mock-token")
+
+    async def fake_post(self, url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"result": "PONG"}
+        return resp
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    ready_prod = client.get("/api/health/ready")
+    assert ready_prod.status_code == 200
+    assert ready_prod.json()["status"] == "ready"
+    assert ready_prod.json()["checks"] == {"mongodb": "ok", "redis": "ok"}
