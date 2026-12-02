@@ -85,9 +85,24 @@ def test_pluggable_moderation_pipeline_deduplicates_reasons():
 
 
 def test_settings_production_invariant_validation():
+    import base64
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
     from scripts.generate_keys import generate_keys
 
-    dev_cfg = Settings(ENVIRONMENT="development")
+    def _encode_pair(priv_obj):
+        priv_pem = priv_obj.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        pub_pem = priv_obj.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        return base64.b64encode(priv_pem).decode("ascii"), base64.b64encode(pub_pem).decode("ascii")
+
+    dev_cfg = Settings(ENVIRONMENT="development", APP_ORIGIN="http://localhost:5173")
     assert dev_cfg.validate_production_invariants() == []
 
     prod_cfg = Settings(
@@ -110,22 +125,7 @@ def test_settings_production_invariant_validation():
     priv_1, pub_1 = generate_keys()
     _priv_2, pub_2 = generate_keys()
 
-    mismatched_cfg = Settings(
-        ENVIRONMENT="production",
-        JWT_PRIVATE_KEY_B64=priv_1,
-        JWT_PUBLIC_KEY_B64=pub_2,
-        MONGODB_URI="mongodb+srv://user:pass@cluster.mongodb.net/db",
-        UPSTASH_REDIS_REST_URL="https://redis.upstash.io",
-        UPSTASH_REDIS_REST_TOKEN="token",
-        GOOGLE_CLIENT_ID="client-id.apps.googleusercontent.com",
-        COOKIE_SECURE=True,
-        ALLOW_DEV_MOCK_LOGIN=False,
-        APP_ORIGIN="https://study.sst.dev",
-    )
-    mismatch_errors = mismatched_cfg.validate_production_invariants()
-    assert any("do not match" in err for err in mismatch_errors)
-
-    valid_prod = Settings(
+    base_valid = dict(
         ENVIRONMENT="production",
         JWT_PRIVATE_KEY_B64=priv_1,
         JWT_PUBLIC_KEY_B64=pub_1,
@@ -137,7 +137,37 @@ def test_settings_production_invariant_validation():
         ALLOW_DEV_MOCK_LOGIN=False,
         APP_ORIGIN="https://study.sst.dev",
     )
-    assert valid_prod.validate_production_invariants() == []
+
+    # Valid 2048-bit key + HTTPS origin passes
+    assert Settings(**base_valid).validate_production_invariants() == []
+
+    # Valid larger (3072-bit) RSA key passes
+    priv_3072, pub_3072 = _encode_pair(rsa.generate_private_key(public_exponent=65537, key_size=3072))
+    assert Settings(**{**base_valid, "JWT_PRIVATE_KEY_B64": priv_3072, "JWT_PUBLIC_KEY_B64": pub_3072}).validate_production_invariants() == []
+
+    # 1024-bit RSA key is rejected
+    priv_1024, pub_1024 = _encode_pair(rsa.generate_private_key(public_exponent=65537, key_size=1024))
+    err_1024 = Settings(**{**base_valid, "JWT_PRIVATE_KEY_B64": priv_1024, "JWT_PUBLIC_KEY_B64": pub_1024}).validate_production_invariants()
+    assert any("at least 2048 bits" in e for e in err_1024)
+
+    # Mismatched public/private keys are rejected
+    err_mismatch = Settings(**{**base_valid, "JWT_PUBLIC_KEY_B64": pub_2}).validate_production_invariants()
+    assert any("do not match" in e for e in err_mismatch)
+
+    # Invalid PEM is rejected
+    bad_pem = base64.b64encode(b"not-a-pem").decode("ascii")
+    err_pem = Settings(**{**base_valid, "JWT_PRIVATE_KEY_B64": bad_pem, "JWT_PUBLIC_KEY_B64": bad_pem}).validate_production_invariants()
+    assert any("invalid PEM" in e for e in err_pem)
+
+    # Non-RSA (EC) keys are rejected
+    priv_ec, pub_ec = _encode_pair(ec.generate_private_key(ec.SECP256R1()))
+    err_ec = Settings(**{**base_valid, "JWT_PRIVATE_KEY_B64": priv_ec, "JWT_PUBLIC_KEY_B64": pub_ec}).validate_production_invariants()
+    assert any("keys must be RSA" in e for e in err_ec)
+
+    # Production APP_ORIGIN must be HTTPS and non-malformed
+    for bad_origin in ("http://study.sst.dev", "http://localhost:5173", "https://localhost", "https://", "not-a-url", ""):
+        origin_errs = Settings(**{**base_valid, "APP_ORIGIN": bad_origin}).validate_production_invariants()
+        assert any("APP_ORIGIN" in e for e in origin_errs), f"Expected APP_ORIGIN failure for {bad_origin!r}"
 
 
 def test_production_lifespan_fails_closed_on_invalid_config(monkeypatch):

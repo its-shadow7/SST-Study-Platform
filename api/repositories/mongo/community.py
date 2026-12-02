@@ -277,16 +277,25 @@ class _MongoCommentsRepo:
         self,
         user_id: str,
         accessible_note_ids: Optional[Set[str]] = None,
+        published_note_ids: Optional[Set[str]] = None,
     ) -> Tuple[int, int, List[dict]]:
         comments = list(
             self._col.find({"user_id": user_id, "status": "published"}).sort("created_at", -1)
         )
-        total_comments = len(comments)
-        total_upvotes = sum(c.get("score", 0) for c in comments)
+        published_comments = (
+            [
+                c for c in comments
+                if (c.get("note_id") or "").strip().lower() in published_note_ids
+            ]
+            if published_note_ids is not None
+            else comments
+        )
+        total_comments = len(published_comments)
+        total_upvotes = sum(c.get("score", 0) for c in published_comments)
         visible_comments = (
             [c for c in comments if (c.get("note_id") or "").strip().lower() in accessible_note_ids]
             if accessible_note_ids is not None
-            else comments
+            else published_comments
         )
         recent = [
             {

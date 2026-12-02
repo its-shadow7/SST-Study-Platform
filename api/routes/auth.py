@@ -284,6 +284,12 @@ async def get_public_user_profile(
     target_user_id = target_user["user_id"]
     is_elevated = user.get("role") in ("moderator", "admin")
     max_term = None if is_elevated else get_user_max_allowed_term(user)
+    published_notes = repos.notes.list_notes(max_allowed_term=None, include_drafts=False)
+    published_note_ids = {
+        (n.get("note_id") or "").strip().lower()
+        for n in published_notes
+        if n.get("note_id")
+    }
     accessible_notes = repos.notes.list_notes(
         max_allowed_term=max_term,
         include_drafts=is_elevated,
@@ -296,6 +302,7 @@ async def get_public_user_profile(
     total_comments, total_upvotes, recent_comments = repos.comments.get_user_comment_stats(
         target_user_id,
         accessible_note_ids=accessible_note_ids,
+        published_note_ids=published_note_ids,
     )
     quiz_stats = repos.quizzes.get_user_stats(target_user_id)
 

@@ -91,6 +91,7 @@ class CommentsRepository(Protocol):
         self,
         user_id: str,
         accessible_note_ids: Optional[Set[str]] = None,
+        published_note_ids: Optional[Set[str]] = None,
     ) -> Tuple[int, int, List[dict]]: ...
 
 

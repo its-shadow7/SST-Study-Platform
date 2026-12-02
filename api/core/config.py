@@ -120,6 +120,8 @@ class Settings(BaseModel):
             pub_key = serialization.load_pem_public_key(pub_pem)
             if not isinstance(priv_key, RSAPrivateKey) or not isinstance(pub_key, RSAPublicKey):
                 return "keys must be RSA"
+            if priv_key.key_size < 2048:
+                return "RSA key size must be at least 2048 bits"
             if priv_key.public_key().public_numbers() != pub_key.public_numbers():
                 return "private/public keys do not match"
         except Exception:
@@ -153,11 +155,11 @@ class Settings(BaseModel):
         origin_host = (parsed_origin.hostname or "").lower()
         if (
             not origin
-            or parsed_origin.scheme not in ("http", "https")
+            or parsed_origin.scheme != "https"
             or not origin_host
             or origin_host in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
         ):
-            missing.append("APP_ORIGIN (must be a non-localhost origin in production)")
+            missing.append("APP_ORIGIN (must be a non-localhost https:// origin in production)")
         return missing
 
     @classmethod

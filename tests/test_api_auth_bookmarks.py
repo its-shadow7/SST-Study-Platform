@@ -883,38 +883,63 @@ def test_public_profile_filters_recent_comments_by_viewer_permissions(dev_mode):
             in_memory_store.comments[r.json()["id"]]["created_at"] = f"2026-10-02T00:00:0{idx}+00:00"
             created_cids.append(r.json()["id"])
 
-        # Simulate published comments on an unpublished draft note & nonexistent note
+        # Simulate published comments on an unpublished draft note & nonexistent note,
+        # plus a quarantined comment on a published note (none should count in global totals).
         c_draft = in_memory_store.add_comment(t1_draft, owner_id, "Draft secret discussion")
         c_draft["created_at"] = "2026-10-03T00:00:01+00:00"
+        c_draft["score"] = 25
         c_missing = in_memory_store.add_comment("deleted-note-999", owner_id, "Orphan note discussion")
         c_missing["created_at"] = "2026-10-03T00:00:02+00:00"
-        created_cids.extend([c_draft["id"], c_missing["id"]])
+        c_missing["score"] = 25
+        c_quarantined = in_memory_store.add_comment(t1_pub, owner_id, "Quarantined comment", status="quarantined")
+        c_quarantined["created_at"] = "2026-10-03T00:00:03+00:00"
+        c_quarantined["score"] = 50
+        created_cids.extend([c_draft["id"], c_missing["id"], c_quarantined["id"]])
 
-        # 1. Year 1 viewer sees ONLY Term 1 published comments (never Term 5, draft, or orphan)
+        # Boost upvotes on published Term 5 comment to reach Helpful Contributor (>= 10) globally
+        in_memory_store.comments[created_cids[2]]["score"] = 12
+
+        # 1. Year 1 viewer sees ONLY Term 1 published comments (never Term 5, draft, quarantined, or orphan),
+        #    while global total_comments (2 + 5 = 7), total_upvotes (12), and badges stay invariant.
         y1_prof = y1_client.get(f"/api/users/{owner_uname}/profile")
         assert y1_prof.status_code == 200
-        y1_recent = y1_prof.json()["recent_comments"]
+        y1_body = y1_prof.json()
+        assert y1_body["total_comments"] == 7
+        assert y1_body["total_upvotes"] == 12
+        assert "⭐ Helpful Contributor" in y1_body["badges"]
+        y1_recent = y1_body["recent_comments"]
         assert len(y1_recent) == 2
         assert all(rc["note_id"] == t1_pub for rc in y1_recent)
         assert "Term 5 restricted" not in y1_prof.text
         assert "Draft secret" not in y1_prof.text
         assert "Orphan note" not in y1_prof.text
+        assert "Quarantined comment" not in y1_prof.text
 
-        # 2. Year 2 viewer sees Term 5 comments (the 5 newest) and never draft or orphan
+        # 2. Year 2 viewer sees identical global stats/badges and Term 5 recent comments (never draft/quarantined/orphan)
         y2_prof = y2_client.get(f"/api/users/{owner_uname}/profile")
         assert y2_prof.status_code == 200
-        y2_recent = y2_prof.json()["recent_comments"]
+        y2_body = y2_prof.json()
+        assert y2_body["total_comments"] == 7
+        assert y2_body["total_upvotes"] == 12
+        assert y2_body["badges"] == y1_body["badges"]
+        y2_recent = y2_body["recent_comments"]
         assert len(y2_recent) == 5
         assert {rc["note_id"] for rc in y2_recent}.issubset({t1_pub, t5_pub})
         assert "Draft secret" not in y2_prof.text
         assert "Orphan note" not in y2_prof.text
+        assert "Quarantined comment" not in y2_prof.text
 
-        # 3. Moderator/admin can see existing draft comments too, while orphan nonexistent note is excluded
+        # 3. Moderator/admin sees identical global totals (excluding drafts/quarantined/deleted)
         admin_prof = admin_client.get(f"/api/users/{owner_uname}/profile")
         assert admin_prof.status_code == 200
-        admin_note_ids = {rc["note_id"] for rc in admin_prof.json()["recent_comments"]}
+        admin_body = admin_prof.json()
+        assert admin_body["total_comments"] == 7
+        assert admin_body["total_upvotes"] == 12
+        assert admin_body["badges"] == y1_body["badges"]
+        admin_note_ids = {rc["note_id"] for rc in admin_body["recent_comments"]}
         assert t1_draft in admin_note_ids
         assert "deleted-note-999" not in admin_note_ids
+        assert "Quarantined comment" not in admin_prof.text
     finally:
         for nid in (t1_pub, t5_pub, t1_draft):
             in_memory_store.delete_note(nid)
