@@ -1,4 +1,25 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { defineConfig, devices } from '@playwright/test';
+
+function createEphemeralJwtKeys() {
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  return {
+    JWT_PRIVATE_KEY_B64: Buffer.from(privateKey).toString('base64'),
+    JWT_PUBLIC_KEY_B64: Buffer.from(publicKey).toString('base64'),
+  };
+}
+
+const e2eJwtKeys =
+  process.env.JWT_PRIVATE_KEY_B64 && process.env.JWT_PUBLIC_KEY_B64
+    ? {
+        JWT_PRIVATE_KEY_B64: process.env.JWT_PRIVATE_KEY_B64,
+        JWT_PUBLIC_KEY_B64: process.env.JWT_PUBLIC_KEY_B64,
+      }
+    : createEphemeralJwtKeys();
 
 export default defineConfig({
   testDir: './e2e',
@@ -32,6 +53,7 @@ export default defineConfig({
         UPSTASH_REDIS_REST_URL: ' ',
         UPSTASH_REDIS_REST_TOKEN: ' ',
         GOOGLE_CLIENT_ID: ' ',
+        ...e2eJwtKeys,
       },
     },
     {
