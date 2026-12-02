@@ -33,6 +33,8 @@ class InMemoryStore:
         self.notifications: Dict[str, dict] = {}
         self.quiz_attempts: Dict[str, dict] = {}   # key: f"{user_id}:{note_id}"
         self.notes: Dict[str, dict] = {}           # key: note_id
+        self._fixtures_seeded: bool = False
+        self._user_lock = threading.Lock()
         self._session_lock = threading.Lock()
         self._comment_lock = threading.Lock()
 
@@ -102,86 +104,88 @@ class InMemoryStore:
         is_special: bool = False
     ) -> dict:
         now_str = datetime.now(timezone.utc).isoformat()
-        if google_sub in self.sub_to_id:
-            user_id = self.sub_to_id[google_sub]
-            user = self.users[user_id]
-            user["email"] = email
-            user["display_name"] = display_name
-            user["status"] = "active"
-            user.setdefault("active_term", 1)
-            user.setdefault("bio", None)
-            user.setdefault("is_special", is_special)
-            user.setdefault("needs_profile_setup", False)
-            if avatar_url and not user.get("avatar_url"):
-                user["avatar_url"] = avatar_url
-            if not user.get("username"):
-                base_username = re.sub(r"[^a-zA-Z0-9_]", "_", email.split("@")[0]).lower()[:24]
-                candidate = base_username
-                count = 1
-                while candidate in self.username_to_id and self.username_to_id[candidate] != user_id:
-                    candidate = f"{base_username}_{count}"
-                    count += 1
-                user["username"] = candidate
-                self.username_to_id[candidate] = user_id
-            user["updated_at"] = now_str
+        with self._user_lock:
+            if google_sub in self.sub_to_id:
+                user_id = self.sub_to_id[google_sub]
+                user = self.users[user_id]
+                user["email"] = email
+                user["display_name"] = display_name
+                user["status"] = "active"
+                user.setdefault("active_term", 1)
+                user.setdefault("bio", None)
+                user.setdefault("is_special", is_special)
+                user.setdefault("needs_profile_setup", False)
+                if avatar_url and not user.get("avatar_url"):
+                    user["avatar_url"] = avatar_url
+                if not user.get("username"):
+                    base_username = re.sub(r"[^a-zA-Z0-9_]", "_", email.split("@")[0]).lower()[:24]
+                    candidate = base_username
+                    count = 1
+                    while candidate in self.username_to_id and self.username_to_id[candidate] != user_id:
+                        candidate = f"{base_username}_{count}"
+                        count += 1
+                    user["username"] = candidate
+                    self.username_to_id[candidate] = user_id
+                user["updated_at"] = now_str
+                return user
+
+            user_id = f"user_{uuid.uuid4().hex[:12]}"
+            base_username = re.sub(r"[^a-zA-Z0-9_]", "_", email.split("@")[0]).lower()[:24]
+            candidate = base_username
+            count = 1
+            while candidate in self.username_to_id:
+                candidate = f"{base_username}_{count}"
+                count += 1
+
+            user = {
+                "_id": user_id,
+                "google_sub_id": google_sub,
+                "email": email,
+                "display_name": display_name,
+                "username": candidate,
+                "role": "admin" if (is_special or is_special_email(email)) else "student",
+                "active_term": 1,
+                "avatar_url": avatar_url,
+                "bio": None,
+                "status": "active",
+                "is_special": is_special,
+                "needs_profile_setup": is_special,
+                "created_at": now_str,
+                "updated_at": now_str
+            }
+            self.users[user_id] = user
+            self.sub_to_id[google_sub] = user_id
+            self.username_to_id[candidate] = user_id
             return user
 
-        user_id = f"user_{uuid.uuid4().hex[:12]}"
-        base_username = re.sub(r"[^a-zA-Z0-9_]", "_", email.split("@")[0]).lower()[:24]
-        candidate = base_username
-        count = 1
-        while candidate in self.username_to_id:
-            candidate = f"{base_username}_{count}"
-            count += 1
-
-        user = {
-            "_id": user_id,
-            "google_sub_id": google_sub,
-            "email": email,
-            "display_name": display_name,
-            "username": candidate,
-            "role": "admin" if (is_special or is_special_email(email)) else "student",
-            "active_term": 1,
-            "avatar_url": avatar_url,
-            "bio": None,
-            "status": "active",
-            "is_special": is_special,
-            "needs_profile_setup": is_special,
-            "created_at": now_str,
-            "updated_at": now_str
-        }
-        self.users[user_id] = user
-        self.sub_to_id[google_sub] = user_id
-        self.username_to_id[candidate] = user_id
-        return user
-
     def update_user_profile(self, user_id: str, updates: dict) -> dict:
-        user = self.users.get(user_id)
-        if not user:
-            raise KeyError("User not found")
-        if "display_name" in updates and updates["display_name"] is not None:
-            user["display_name"] = updates["display_name"]
-        if "username" in updates and updates["username"]:
-            new_uname = updates["username"].lower()
-            if new_uname in self.username_to_id and self.username_to_id[new_uname] != user_id:
-                raise ValueError("Username already taken")
-            old_uname = user.get("username")
-            if old_uname and old_uname in self.username_to_id:
-                del self.username_to_id[old_uname]
-            self.username_to_id[new_uname] = user_id
-            user["username"] = new_uname
+        with self._user_lock:
+            user = self.users.get(user_id)
+            if not user:
+                raise KeyError("User not found")
+            if "display_name" in updates and updates["display_name"] is not None:
+                user["display_name"] = updates["display_name"]
+            if "username" in updates and updates["username"]:
+                new_uname = updates["username"].lower()
+                if new_uname in self.username_to_id and self.username_to_id[new_uname] != user_id:
+                    raise ValueError("Username already taken")
+                old_uname = user.get("username")
+                if old_uname and old_uname in self.username_to_id:
+                    del self.username_to_id[old_uname]
+                self.username_to_id[new_uname] = user_id
+                user["username"] = new_uname
 
-        if "active_term" in updates and updates["active_term"] is not None:
-            user["active_term"] = int(updates["active_term"])
-        if "avatar_url" in updates:
-            user["avatar_url"] = updates["avatar_url"]
-        if "bio" in updates:
-            user["bio"] = updates["bio"]
-        if "needs_profile_setup" in updates:
-            user["needs_profile_setup"] = updates["needs_profile_setup"]
+            if "active_term" in updates and updates["active_term"] is not None:
+                user["active_term"] = int(updates["active_term"])
+            if "avatar_url" in updates:
+                user["avatar_url"] = updates["avatar_url"]
+            if "bio" in updates:
+                user["bio"] = updates["bio"]
+            if "needs_profile_setup" in updates:
+                user["needs_profile_setup"] = updates["needs_profile_setup"]
 
-        user["updated_at"] = datetime.now(timezone.utc).isoformat()
-        return user
+            user["updated_at"] = datetime.now(timezone.utc).isoformat()
+            return user
 
     def get_user_by_id(self, user_id: str) -> Optional[dict]:
         return self.users.get(user_id)
@@ -191,15 +195,16 @@ class InMemoryStore:
         return self.users.get(user_id) if user_id else None
 
     def delete_user(self, user_id: str):
-        if user_id in self.users:
-            user = self.users[user_id]
-            google_sub_id = user.get("google_sub_id")
-            if google_sub_id and google_sub_id in self.sub_to_id:
-                del self.sub_to_id[google_sub_id]
-            uname = user.get("username")
-            if uname and uname in self.username_to_id:
-                del self.username_to_id[uname]
-            del self.users[user_id]
+        with self._user_lock:
+            if user_id in self.users:
+                user = self.users[user_id]
+                google_sub_id = user.get("google_sub_id")
+                if google_sub_id and google_sub_id in self.sub_to_id:
+                    del self.sub_to_id[google_sub_id]
+                uname = user.get("username")
+                if uname and uname in self.username_to_id:
+                    del self.username_to_id[uname]
+                del self.users[user_id]
 
         with self._session_lock:
             self.sessions = {k: v for k, v in self.sessions.items() if v.get("user_id") != user_id}
@@ -208,49 +213,55 @@ class InMemoryStore:
         self.quiz_attempts = {k: v for k, v in self.quiz_attempts.items() if not k.startswith(f"{user_id}:")}
         self.notifications = {k: v for k, v in self.notifications.items() if v.get("user_id") != user_id}
 
-        # Scrub voter/reporter tracking references from all surviving comments
-        authored_ids = set()
-        for cid, c in self.comments.items():
-            if c.get("user_id") == user_id:
-                authored_ids.add(cid)
-            if "upvoted_by" in c:
-                c["upvoted_by"] = [uid for uid in c["upvoted_by"] if uid != user_id]
-            if "downvoted_by" in c:
-                c["downvoted_by"] = [uid for uid in c["downvoted_by"] if uid != user_id]
-            if "reported_by" in c:
-                c["reported_by"] = [uid for uid in c["reported_by"] if uid != user_id]
-            if "report_history" in c:
-                c["report_history"] = [
-                    r for r in c["report_history"] if r.get("user_id") != user_id
+        # Scrub voter/reporter tracking references from all surviving comments and recompute scores
+        with self._comment_lock:
+            authored_ids = set()
+            for cid, c in self.comments.items():
+                if c.get("user_id") == user_id:
+                    authored_ids.add(cid)
+                vote_changed = False
+                if "upvoted_by" in c and user_id in c["upvoted_by"]:
+                    c["upvoted_by"] = [uid for uid in c["upvoted_by"] if uid != user_id]
+                    vote_changed = True
+                if "downvoted_by" in c and user_id in c["downvoted_by"]:
+                    c["downvoted_by"] = [uid for uid in c["downvoted_by"] if uid != user_id]
+                    vote_changed = True
+                if vote_changed:
+                    c["score"] = len(c.get("upvoted_by", [])) - len(c.get("downvoted_by", []))
+                if "reported_by" in c:
+                    c["reported_by"] = [uid for uid in c["reported_by"] if uid != user_id]
+                if "report_history" in c:
+                    c["report_history"] = [
+                        r for r in c["report_history"] if r.get("user_id") != user_id
+                    ]
+
+            # Delete leaf comments authored by deleted user (iteratively for self-reply chains)
+            while True:
+                parent_ids = {
+                    c.get("parent_id")
+                    for c in self.comments.values()
+                    if c.get("parent_id") and c.get("status") != "deleted"
+                }
+                deletable = [
+                    cid
+                    for cid in list(self.comments.keys())
+                    if cid in authored_ids and cid not in parent_ids
                 ]
+                if not deletable:
+                    break
+                for cid in deletable:
+                    del self.comments[cid]
 
-        # Delete leaf comments authored by deleted user (iteratively for self-reply chains)
-        while True:
-            parent_ids = {
-                c.get("parent_id")
-                for c in self.comments.values()
-                if c.get("parent_id") and c.get("status") != "deleted"
-            }
-            deletable = [
-                cid
-                for cid in list(self.comments.keys())
-                if cid in authored_ids and cid not in parent_ids
-            ]
-            if not deletable:
-                break
-            for cid in deletable:
-                del self.comments[cid]
-
-        # Anonymize & redact any remaining parent comments that still anchor others' replies
-        now_str = datetime.now(timezone.utc).isoformat()
-        for cid, c in self.comments.items():
-            if cid in authored_ids:
-                c["user_id"] = "[deleted]"
-                c["content"] = "[Deleted]"
-                c["username"] = None
-                c["avatar_url"] = None
-                c["author_role"] = "student"
-                c["updated_at"] = now_str
+            # Anonymize & redact any remaining parent comments that still anchor others' replies
+            now_str = datetime.now(timezone.utc).isoformat()
+            for cid, c in self.comments.items():
+                if cid in authored_ids:
+                    c["user_id"] = "[deleted]"
+                    c["content"] = "[Deleted]"
+                    c["username"] = None
+                    c["avatar_url"] = None
+                    c["author_role"] = "student"
+                    c["updated_at"] = now_str
 
         # Anonymize moderator identity & authored comment snippets in audit logs
         for entry in self.audit_logs:
@@ -415,33 +426,34 @@ class InMemoryStore:
         return self.comments.get(comment_id)
 
     def vote_comment(self, comment_id: str, user_id: str, action: str):
-        c = self.comments.get(comment_id)
-        if not c:
-            return None
+        with self._comment_lock:
+            c = self.comments.get(comment_id)
+            if not c:
+                return None
 
-        upvoted = set(c.get("upvoted_by", []))
-        downvoted = set(c.get("downvoted_by", []))
+            upvoted = set(c.get("upvoted_by", []))
+            downvoted = set(c.get("downvoted_by", []))
 
-        if action == "upvote":
-            if user_id in upvoted:
-                upvoted.remove(user_id)
-            else:
-                upvoted.add(user_id)
-                downvoted.discard(user_id)
-        elif action == "downvote":
-            if user_id in downvoted:
-                downvoted.remove(user_id)
-            else:
-                downvoted.add(user_id)
-                upvoted.discard(user_id)
+            if action == "upvote":
+                if user_id in upvoted:
+                    upvoted.remove(user_id)
+                else:
+                    upvoted.add(user_id)
+                    downvoted.discard(user_id)
+            elif action == "downvote":
+                if user_id in downvoted:
+                    downvoted.remove(user_id)
+                else:
+                    downvoted.add(user_id)
+                    upvoted.discard(user_id)
 
-        c["upvoted_by"] = list(upvoted)
-        c["downvoted_by"] = list(downvoted)
-        c["score"] = len(upvoted) - len(downvoted)
-        c["updated_at"] = datetime.now(timezone.utc).isoformat()
+            c["upvoted_by"] = list(upvoted)
+            c["downvoted_by"] = list(downvoted)
+            c["score"] = len(upvoted) - len(downvoted)
+            c["updated_at"] = datetime.now(timezone.utc).isoformat()
 
-        user_vote = "upvote" if user_id in upvoted else ("downvote" if user_id in downvoted else None)
-        return (user_vote, c["score"])
+            user_vote = "upvote" if user_id in upvoted else ("downvote" if user_id in downvoted else None)
+            return (user_vote, c["score"])
 
     def delete_comment(self, comment_id: str, user_id: str, is_admin: bool = False) -> Optional[str]:
         c = self.comments.get(comment_id)

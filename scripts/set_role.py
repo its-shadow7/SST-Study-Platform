@@ -17,7 +17,7 @@ Usage:
   python scripts/set_role.py --list
 
 Examples:
-  python scripts/set_role.py surya.25bcs10632@sst.scaler.com admin
+  python scripts/set_role.py student.25bcs00001@sst.scaler.com admin
   python scripts/set_role.py mod_user moderator
   python scripts/set_role.py --list
 """)

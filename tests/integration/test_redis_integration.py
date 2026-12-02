@@ -53,6 +53,8 @@ def upstash_redis_bridge():
                     key, val = cmd[1], cmd[2]
                     ex = int(cmd[4]) if len(cmd) >= 5 and str(cmd[3]).upper() == "EX" else None
                     res = "OK" if client.set(key, val, ex=ex) else None
+                elif op == "GET":
+                    res = client.get(cmd[1])
                 elif op == "DEL":
                     res = int(client.delete(cmd[1]))
                 elif op == "EVAL":
@@ -142,3 +144,35 @@ def test_redis_single_use_nonce_concurrent_consumption(upstash_redis_bridge):
         assert client.get(redis_key) is None
     finally:
         client.delete(redis_key)
+
+
+def test_redis_csrf_token_binding_and_invalidation(upstash_redis_bridge):
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    client, _prefix = upstash_redis_bridge
+    csrf_tok = security.generate_csrf_token(sub="redis_user_sub")
+    redis_key = f"csrf:{csrf_tok}"
+    try:
+        assert client.get(redis_key) == "redis_user_sub"
+        assert client.ttl(redis_key) > 0
+
+        req = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/bookmarks/test",
+                "headers": [(b"x-csrf-token", csrf_tok.encode("ascii"))],
+            }
+        )
+        security.validate_csrf(req, expected_sub="redis_user_sub")
+
+        with pytest.raises(HTTPException) as mismatch_exc:
+            security.validate_csrf(req, expected_sub="other_user_sub")
+        assert mismatch_exc.value.status_code == 403
+
+        security.invalidate_csrf_token(csrf_tok)
+        assert client.get(redis_key) is None
+    finally:
+        client.delete(redis_key)
+

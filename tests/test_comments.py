@@ -106,19 +106,31 @@ def test_comments_xss_sanitization():
     csrf, _ = _login(client, f"sec_{uuid.uuid4().hex[:6]}@sst.scaler.com")
     note_id = _new_test_note()
 
-    payload = {
-        "content": "Check this: <script>alert('xss')</script><img src=x onerror=alert(1)> and javascript:void(0)"
-    }
+    # Code syntax with angle brackets, generics, comparisons, Markdown, math, and raw HTML payload
+    raw_content = (
+        "Use `std::map<string, vector<int>>` when a < b && b > c.\n"
+        "<script>alert('xss')</script><img src=x onerror=alert(1)> $O(n)$"
+    )
     post_res = client.post(
         f"/api/notes/{note_id}/comments",
-        json=payload,
-        headers={"x-csrf-token": csrf}
+        json={"content": f"{raw_content}\x00"},
+        headers={"x-csrf-token": csrf},
     )
     assert post_res.status_code == 201
     data = post_res.json()
-    assert "<script>" not in data["content"]
-    assert "onerror=" not in data["content"]
-    assert "javascript:" not in data["content"]
+    assert data["content"] == raw_content
+    assert "\x00" not in data["content"]
+    assert "std::map<string, vector<int>>" in data["content"]
+    assert "a < b && b > c" in data["content"]
+
+    # Spam/moderation pipeline remains active after backend regex removal
+    spam_res = client.post(
+        f"/api/notes/{note_id}/comments",
+        json={"content": "Free crypto airdrop now at https://claim-bonus.example/gift"},
+        headers={"x-csrf-token": csrf},
+    )
+    assert spam_res.status_code == 201
+    assert spam_res.json()["status"] == "quarantined"
 
 def test_comments_rate_limit_10_per_minute():
     client = TestClient(app)
@@ -590,44 +602,113 @@ def test_comment_rate_limiting_upstash_failure_dev_fallback(monkeypatch):
 
 def test_comment_sanitization_adversarial_xss():
     """
-    Security check: Adversarial HTML, script tags, event listeners, and dangerous URL protocols
-    are stripped from comment bodies.
+    Code/Markdown preservation check: backend sanitizer strips null bytes and enforces
+    the 1000-char limit without regex-mangling angle brackets in C++ generics or
+    comparisons (HTML/script safety is enforced in ReactMarkdown + rehype-sanitize).
     """
     from api.routes.comments import sanitize_comment_content
 
-    # 1. Script tag with body
-    s1 = sanitize_comment_content("<script>alert('xss')</script>Hello World")
-    assert "<script>" not in s1
-    assert "alert" not in s1
-    assert "Hello World" in s1
+    cpp = "vector<int> v; std::map<string, vector<int>> m; if (a < b && b > c) return 1;"
+    assert sanitize_comment_content(cpp) == cpp
 
-    # 2. Img tag with onerror
-    s2 = sanitize_comment_content('<img src="x" onerror="alert(document.cookie)">Good explanation!')
-    assert "<img" not in s2
-    assert "onerror" not in s2
-    assert "alert" not in s2
-    assert "Good explanation!" in s2
+    md = "**Bold Title** and `code_snippet()` and ```cpp\nvector<pair<int, int>> adj;\n```"
+    assert sanitize_comment_content(md) == md
 
-    # 3. SVG with onload
-    s3 = sanitize_comment_content("<svg onload=alert(1)>Nice note")
-    assert "<svg" not in s3
-    assert "onload" not in s3
-    assert "Nice note" in s3
+    # Null bytes are stripped and length is bounded to 1000 chars
+    assert sanitize_comment_content("  hello\x00world  ") == "helloworld"
+    long_text = "x<y>" * 400
+    assert len(sanitize_comment_content(long_text)) == 1000
 
-    # 4. Iframe injection
-    s4 = sanitize_comment_content("<iframe src='https://malicious.site'></iframe>Great study material")
-    assert "<iframe" not in s4
-    assert "malicious" not in s4
-    assert "Great study material" in s4
 
-    # 5. Markdown with javascript: protocol
-    s5 = sanitize_comment_content("[Click here](javascript:alert(1))")
-    assert "javascript:" not in s5
+def test_delete_account_recalculates_comment_scores():
+    """Deleting a voter account scrubs votes and recalculates score = upvotes - downvotes."""
+    author_client = TestClient(app)
+    author_csrf, _ = _login(author_client, f"author.{uuid.uuid4().hex[:6]}.25bcs101@sst.scaler.com")
 
-    # 6. Preserves legitimate markdown formatting
-    s6 = sanitize_comment_content("**Bold Title** and `code_snippet()`")
-    assert "**Bold Title**" in s6
-    assert "`code_snippet()`" in s6
+    bob_client = TestClient(app)
+    bob_csrf, _ = _login(bob_client, f"bobdel.{uuid.uuid4().hex[:6]}.25bcs102@sst.scaler.com")
+
+    carol_client = TestClient(app)
+    carol_csrf, _ = _login(carol_client, f"carol.{uuid.uuid4().hex[:6]}.25bcs103@sst.scaler.com")
+
+    dave_client = TestClient(app)
+    dave_csrf, _ = _login(dave_client, f"dave.{uuid.uuid4().hex[:6]}.25bcs104@sst.scaler.com")
+
+    note_id = _new_test_note()
+    c_up = author_client.post(
+        f"/api/notes/{note_id}/comments",
+        json={"content": "Single upvote target"},
+        headers={"x-csrf-token": author_csrf},
+    ).json()["id"]
+    c_down = author_client.post(
+        f"/api/notes/{note_id}/comments",
+        json={"content": "Single downvote target"},
+        headers={"x-csrf-token": author_csrf},
+    ).json()["id"]
+    c_multi = author_client.post(
+        f"/api/notes/{note_id}/comments",
+        json={"content": "Multi voter target"},
+        headers={"x-csrf-token": author_csrf},
+    ).json()["id"]
+
+    # Bob upvotes c_up (+1), downvotes c_down (-1), upvotes c_multi (+1)
+    assert bob_client.post(f"/api/comments/{c_up}/vote", json={"action": "upvote"}, headers={"x-csrf-token": bob_csrf}).json()["score"] == 1
+    assert bob_client.post(f"/api/comments/{c_down}/vote", json={"action": "downvote"}, headers={"x-csrf-token": bob_csrf}).json()["score"] == -1
+    assert bob_client.post(f"/api/comments/{c_multi}/vote", json={"action": "upvote"}, headers={"x-csrf-token": bob_csrf}).json()["score"] == 1
+    # Carol upvotes c_multi (+2), Dave downvotes c_multi (+1)
+    assert carol_client.post(f"/api/comments/{c_multi}/vote", json={"action": "upvote"}, headers={"x-csrf-token": carol_csrf}).json()["score"] == 2
+    assert dave_client.post(f"/api/comments/{c_multi}/vote", json={"action": "downvote"}, headers={"x-csrf-token": dave_csrf}).json()["score"] == 1
+
+    # Bob deletes account
+    del_res = bob_client.delete("/api/users/me", headers={"x-csrf-token": bob_csrf})
+    assert del_res.status_code == 204
+
+    comments = author_client.get(f"/api/notes/{note_id}/comments").json()["comments"]
+    by_id = {c["id"]: c for c in comments}
+
+    assert by_id[c_up]["score"] == 0
+    assert by_id[c_up]["upvoted_by"] == []
+    assert by_id[c_down]["score"] == 0
+    assert by_id[c_down]["downvoted_by"] == []
+    assert by_id[c_multi]["score"] == 0
+    assert len(by_id[c_multi]["upvoted_by"]) == 1
+    assert len(by_id[c_multi]["downvoted_by"]) == 1
+
+
+def test_comment_vote_and_report_rate_limits(monkeypatch):
+    """POST vote and report endpoints enforce configurable rate limits and fail closed in prod."""
+    from api.core.rate_limiter import _local_rate_limit_store
+
+    _local_rate_limit_store.clear()
+    author_client = TestClient(app)
+    author_csrf, _ = _login(author_client, f"rlauthor.{uuid.uuid4().hex[:6]}.25bcs105@sst.scaler.com")
+    voter_client = TestClient(app)
+    voter_csrf, _ = _login(voter_client, f"rlvoter.{uuid.uuid4().hex[:6]}.25bcs106@sst.scaler.com")
+    note_id = _new_test_note()
+
+    c1 = author_client.post(f"/api/notes/{note_id}/comments", json={"content": "C1"}, headers={"x-csrf-token": author_csrf}).json()["id"]
+    c2 = author_client.post(f"/api/notes/{note_id}/comments", json={"content": "C2"}, headers={"x-csrf-token": author_csrf}).json()["id"]
+    c3 = author_client.post(f"/api/notes/{note_id}/comments", json={"content": "C3"}, headers={"x-csrf-token": author_csrf}).json()["id"]
+
+    monkeypatch.setattr(settings, "RATE_LIMIT_COMMENT_VOTE_MAX", 2)
+    monkeypatch.setattr(settings, "RATE_LIMIT_COMMENT_REPORT_MAX", 2)
+
+    assert voter_client.post(f"/api/comments/{c1}/vote", json={"action": "upvote"}, headers={"x-csrf-token": voter_csrf}).status_code == 200
+    assert voter_client.post(f"/api/comments/{c2}/vote", json={"action": "upvote"}, headers={"x-csrf-token": voter_csrf}).status_code == 200
+    vote_blocked = voter_client.post(f"/api/comments/{c3}/vote", json={"action": "upvote"}, headers={"x-csrf-token": voter_csrf})
+    assert vote_blocked.status_code == 429
+
+    assert voter_client.post(f"/api/comments/{c1}/report", json={"reason": "Spam"}, headers={"x-csrf-token": voter_csrf}).status_code == 200
+    assert voter_client.post(f"/api/comments/{c2}/report", json={"reason": "Spam"}, headers={"x-csrf-token": voter_csrf}).status_code == 200
+    report_blocked = voter_client.post(f"/api/comments/{c3}/report", json={"reason": "Spam"}, headers={"x-csrf-token": voter_csrf})
+    assert report_blocked.status_code == 429
+
+    # Production without Upstash fails closed with 503
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "")
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "")
+    prod_vote = voter_client.post(f"/api/comments/{c1}/vote", json={"action": "upvote"}, headers={"x-csrf-token": voter_csrf})
+    assert prod_vote.status_code == 503
 
 
 def test_comments_reject_nonexistent_term_locked_and_draft_notes():

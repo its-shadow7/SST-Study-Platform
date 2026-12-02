@@ -75,28 +75,75 @@ class _MongoCommentsRepo:
 
     def vote(self, comment_id: str, user_id: str, action: str) -> Optional[Tuple[Optional[str], int]]:
         id_filter = _id_query(comment_id)
-        if action == "upvote":
-            transitions = [
-                ({**id_filter, "upvoted_by": user_id}, {"$pull": {"upvoted_by": user_id}, "$inc": {"score": -1}}, None),
-                ({**id_filter, "downvoted_by": user_id}, {"$pull": {"downvoted_by": user_id}, "$addToSet": {"upvoted_by": user_id}, "$inc": {"score": 2}}, "upvote"),
-                ({**id_filter, "upvoted_by": {"$ne": user_id}, "downvoted_by": {"$ne": user_id}}, {"$addToSet": {"upvoted_by": user_id}, "$inc": {"score": 1}}, "upvote"),
-            ]
-        else:
-            transitions = [
-                ({**id_filter, "downvoted_by": user_id}, {"$pull": {"downvoted_by": user_id}, "$inc": {"score": 1}}, None),
-                ({**id_filter, "upvoted_by": user_id}, {"$pull": {"upvoted_by": user_id}, "$addToSet": {"downvoted_by": user_id}, "$inc": {"score": -2}}, "downvote"),
-                ({**id_filter, "upvoted_by": {"$ne": user_id}, "downvoted_by": {"$ne": user_id}}, {"$addToSet": {"downvoted_by": user_id}, "$inc": {"score": -1}}, "downvote"),
-            ]
+        now_iso = datetime.now(timezone.utc).isoformat()
+        upvotes_arr = {"$ifNull": ["$upvoted_by", []]}
+        downvotes_arr = {"$ifNull": ["$downvoted_by", []]}
+        remove_from_up = {
+            "$filter": {
+                "input": upvotes_arr,
+                "as": "uid",
+                "cond": {"$ne": ["$$uid", user_id]},
+            }
+        }
+        remove_from_down = {
+            "$filter": {
+                "input": downvotes_arr,
+                "as": "uid",
+                "cond": {"$ne": ["$$uid", user_id]},
+            }
+        }
 
-        for query_filter, update_ops, resulting_vote in transitions:
-            doc = self._col.find_one_and_update(
-                query_filter,
-                update_ops,
-                return_document=ReturnDocument.AFTER,
-            )
-            if doc:
-                return (resulting_vote, doc.get("score", 0))
-        return None
+        if action == "upvote":
+            next_up = {
+                "$cond": [
+                    {"$in": [user_id, upvotes_arr]},
+                    remove_from_up,
+                    {"$setUnion": [upvotes_arr, [user_id]]},
+                ]
+            }
+            next_down = remove_from_down
+        else:
+            next_down = {
+                "$cond": [
+                    {"$in": [user_id, downvotes_arr]},
+                    remove_from_down,
+                    {"$setUnion": [downvotes_arr, [user_id]]},
+                ]
+            }
+            next_up = remove_from_up
+
+        doc = self._col.find_one_and_update(
+            id_filter,
+            [
+                {
+                    "$set": {
+                        "upvoted_by": next_up,
+                        "downvoted_by": next_down,
+                        "updated_at": now_iso,
+                    }
+                },
+                {
+                    "$set": {
+                        "score": {
+                            "$subtract": [
+                                {"$size": "$upvoted_by"},
+                                {"$size": "$downvoted_by"},
+                            ]
+                        }
+                    }
+                },
+            ],
+            return_document=ReturnDocument.AFTER,
+        )
+        if not doc:
+            return None
+        if user_id in doc.get("upvoted_by", []):
+            resulting_vote: Optional[str] = "upvote"
+        elif user_id in doc.get("downvoted_by", []):
+            resulting_vote = "downvote"
+        else:
+            resulting_vote = None
+        return (resulting_vote, doc.get("score", 0))
 
     def delete(self, comment_id: str, user_id: str, is_privileged: bool = False) -> Optional[str]:
         query = _id_query(comment_id)
@@ -278,36 +325,138 @@ class _MongoCommentsRepo:
         user_id: str,
         accessible_note_ids: Optional[Set[str]] = None,
         published_note_ids: Optional[Set[str]] = None,
+        viewer_max_term: Optional[int] = None,
+        viewer_is_elevated: bool = False,
     ) -> Tuple[int, int, List[dict]]:
-        comments = list(
-            self._col.find({"user_id": user_id, "status": "published"}).sort("created_at", -1)
-        )
-        published_comments = (
-            [
-                c for c in comments
-                if (c.get("note_id") or "").strip().lower() in published_note_ids
-            ]
-            if published_note_ids is not None
-            else comments
-        )
-        total_comments = len(published_comments)
-        total_upvotes = sum(c.get("score", 0) for c in published_comments)
-        visible_comments = (
-            [c for c in comments if (c.get("note_id") or "").strip().lower() in accessible_note_ids]
-            if accessible_note_ids is not None
-            else published_comments
-        )
-        recent = [
+        """
+        Aggregates published comment totals, upvotes, and top-5 viewer-accessible
+        recent comments inside MongoDB via a single pipeline ($lookup + $facet).
+        """
+        pipeline: List[dict] = [
+            {"$match": {"user_id": user_id, "status": "published"}},
+            {"$sort": {"created_at": -1}},
             {
-                "id": str(c["_id"]),
-                "note_id": c.get("note_id", "general"),
-                "content": c.get("content", "")[:120],
-                "score": c.get("score", 0),
-                "created_at": c.get("created_at", ""),
-            }
-            for c in visible_comments[:5]
+                "$addFields": {
+                    "_clean_note_id": {
+                        "$toLower": {"$trim": {"input": {"$ifNull": ["$note_id", ""]}}}
+                    }
+                }
+            },
         ]
-        return total_comments, total_upvotes, recent
+
+        if published_note_ids is None or accessible_note_ids is None:
+            pipeline.extend(
+                [
+                    {
+                        "$lookup": {
+                            "from": Collections.NOTES,
+                            "let": {"nid": "$_clean_note_id"},
+                            "pipeline": [
+                                {
+                                    "$match": {
+                                        "$expr": {
+                                            "$eq": [
+                                                {
+                                                    "$toLower": {
+                                                        "$trim": {
+                                                            "input": {"$ifNull": ["$note_id", ""]}
+                                                        }
+                                                    }
+                                                },
+                                                "$$nid",
+                                            ]
+                                        }
+                                    }
+                                },
+                                {
+                                    "$project": {
+                                        "_id": 0,
+                                        "note_id": 1,
+                                        "approval_status": 1,
+                                        "term_number": 1,
+                                    }
+                                },
+                            ],
+                            "as": "_note_docs",
+                        }
+                    },
+                    {"$set": {"_note": {"$arrayElemAt": ["$_note_docs", 0]}}},
+                ]
+            )
+
+        if published_note_ids is not None:
+            pub_match: dict = {
+                "$match": {
+                    "_clean_note_id": {"$in": [nid.strip().lower() for nid in published_note_ids]}
+                }
+            }
+        else:
+            pub_match = {"$match": {"_note.approval_status": "approved"}}
+
+        if accessible_note_ids is not None:
+            recent_match_stages: List[dict] = [
+                {
+                    "$match": {
+                        "_clean_note_id": {
+                            "$in": [nid.strip().lower() for nid in accessible_note_ids]
+                        }
+                    }
+                }
+            ]
+        else:
+            recent_filter: dict = {"_note": {"$ne": None}}
+            if not viewer_is_elevated:
+                recent_filter["_note.approval_status"] = "approved"
+            if viewer_max_term is not None and not viewer_is_elevated:
+                recent_filter["$expr"] = {
+                    "$lte": [{"$ifNull": ["$_note.term_number", 1]}, viewer_max_term]
+                }
+            recent_match_stages = [{"$match": recent_filter}]
+
+        pipeline.append(
+            {
+                "$facet": {
+                    "totals": [
+                        pub_match,
+                        {
+                            "$group": {
+                                "_id": None,
+                                "total_comments": {"$sum": 1},
+                                "total_upvotes": {"$sum": {"$ifNull": ["$score", 0]}},
+                            }
+                        },
+                    ],
+                    "recent": [
+                        *recent_match_stages,
+                        {"$limit": 5},
+                        {
+                            "$project": {
+                                "_id": 0,
+                                "id": {"$toString": "$_id"},
+                                "note_id": {"$ifNull": ["$note_id", "general"]},
+                                "content": {
+                                    "$substrCP": [{"$ifNull": ["$content", ""]}, 0, 120]
+                                },
+                                "score": {"$ifNull": ["$score", 0]},
+                                "created_at": {"$ifNull": ["$created_at", ""]},
+                            }
+                        },
+                    ],
+                }
+            }
+        )
+
+        facet_results = list(self._col.aggregate(pipeline))
+        if not facet_results:
+            return 0, 0, []
+        facet = facet_results[0]
+        totals_list = facet.get("totals") or []
+        totals = totals_list[0] if totals_list else {}
+        return (
+            int(totals.get("total_comments", 0)),
+            int(totals.get("total_upvotes", 0)),
+            list(facet.get("recent") or []),
+        )
 
 
 class _MongoNotificationsRepo:

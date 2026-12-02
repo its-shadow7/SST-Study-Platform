@@ -1,7 +1,12 @@
 """
-CLI utility to sync or reseed all JSON note fixtures from content/fixtures/
-into MongoDB Atlas.
+Database bootstrap CLI utility for SST Study Platform.
+
+Ensures MongoDB indexes and validates/seeds all JSON lecture note fixtures
+from content/fixtures/ into MongoDB Atlas (without mutating InMemoryStore when
+MongoDB is configured). In offline dev/CI mode (empty MONGODB_URI), validates all
+fixtures against NoteDocument and loads them into InMemoryStore.
 """
+import argparse
 import json
 import logging
 import sys
@@ -12,7 +17,8 @@ project_root = Path(__file__).resolve().parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
-from api.core.database import get_mongo_db, in_memory_store, seed_initial_notes
+from api.core.config import settings
+from api.core.database import ensure_mongo_indexes, get_mongo_db, in_memory_store
 from api.repositories.collections import Collections
 from api.schemas.note import NoteDocument, extract_term_number
 
@@ -20,10 +26,8 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger("seed_db")
 
 
-def seed_database(force_overwrite: bool = False):
-    db = get_mongo_db()
+def load_validated_fixtures() -> list[dict]:
     fixtures_dir = project_root / "content" / "fixtures"
-
     if not fixtures_dir.exists():
         logger.error("Fixtures directory not found: %s", fixtures_dir)
         sys.exit(1)
@@ -31,13 +35,12 @@ def seed_database(force_overwrite: bool = False):
     json_files = sorted(list(fixtures_dir.rglob("*.json")))
     if not json_files:
         logger.warning("No JSON fixtures found in %s", fixtures_dir)
-        return
+        return []
 
     logger.info("Found %d fixture files in %s", len(json_files), fixtures_dir)
 
-    synced_count = 0
+    validated_notes: list[dict] = []
     errors = 0
-
     for file_path in json_files:
         try:
             with open(file_path, "r", encoding="utf-8") as f:
@@ -46,46 +49,99 @@ def seed_database(force_overwrite: bool = False):
             if not isinstance(data, dict) or "note_id" not in data:
                 continue
 
-            # Ensure term_number
             if not data.get("term_number"):
                 data["term_number"] = extract_term_number(data.get("term", "Term 1"))
 
-            # Validate against schema
             note_obj = NoteDocument(**data)
             note_dict = note_obj.model_dump(by_alias=True)
-            clean_id = note_dict["note_id"].lower().strip()
-
-            # Seed in-memory
-            in_memory_store.save_note(note_dict)
-
-            # Seed MongoDB Atlas if connected
-            if db is not None:
-                notes_col = db[Collections.NOTES]
-                if force_overwrite:
-                    notes_col.update_one(
-                        {"note_id": clean_id},
-                        {"$set": note_dict},
-                        upsert=True
-                    )
-                else:
-                    notes_col.update_one(
-                        {"note_id": clean_id},
-                        {"$setOnInsert": note_dict},
-                        upsert=True
-                    )
-
-            synced_count += 1
-            logger.info("Synced note: %s (%s - %s)", clean_id, note_dict.get("subject_code"), note_dict.get("topic_title"))
-        except Exception as e:
-            logger.error("Failed to seed %s: %s", file_path.name, e)
+            note_dict["note_id"] = note_dict["note_id"].lower().strip()
+            validated_notes.append(note_dict)
+        except Exception as exc:
+            logger.error("Failed to validate fixture %s: %s", file_path.name, exc)
             errors += 1
 
-    target = f"MongoDB Atlas ('{db.name}') & InMemoryStore" if db is not None else "InMemoryStore (offline dev mode)"
-    logger.info("Seeding completed! Successfully processed %d notes into %s with %d errors.", synced_count, target, errors)
     if errors > 0:
+        logger.error("Aborting due to %d fixture validation error(s).", errors)
         sys.exit(1)
+
+    return validated_notes
+
+
+def bootstrap_cli(
+    force_overwrite: bool = False,
+    indexes_only: bool = False,
+    seed_only: bool = False,
+) -> None:
+    db = get_mongo_db()
+    if db is None and settings.is_production:
+        logger.error("Production bootstrap aborted: MongoDB connection is unavailable.")
+        sys.exit(1)
+
+    if db is not None and not seed_only:
+        ensure_mongo_indexes(db)
+        logger.info("Ensured MongoDB indexes on '%s'.", db.name)
+
+    if indexes_only:
+        if db is None:
+            logger.warning("No MongoDB connection configured; skipped index creation.")
+        return
+
+    validated_notes = load_validated_fixtures()
+
+    if db is not None:
+        from pymongo import UpdateOne
+
+        operations = [
+            UpdateOne(
+                {"note_id": note_dict["note_id"]},
+                {"$set": note_dict} if force_overwrite else {"$setOnInsert": note_dict},
+                upsert=True,
+            )
+            for note_dict in validated_notes
+        ]
+        if operations:
+            res = db[Collections.NOTES].bulk_write(operations, ordered=False)
+            logger.info(
+                "MongoDB bootstrap complete for '%s': %d notes processed (%d inserted, %d modified).",
+                db.name,
+                len(operations),
+                res.upserted_count,
+                res.modified_count,
+            )
+    else:
+        for note_dict in validated_notes:
+            in_memory_store.save_note(note_dict)
+        in_memory_store._fixtures_seeded = True
+        logger.info(
+            "Validation/bootstrap complete in offline dev mode: %d notes loaded into InMemoryStore.",
+            len(validated_notes),
+        )
 
 
 if __name__ == "__main__":
-    force = "--force" in sys.argv or "-f" in sys.argv
-    seed_database(force_overwrite=force)
+    parser = argparse.ArgumentParser(
+        description="Ensure MongoDB indexes and seed validated lecture note fixtures."
+    )
+    parser.add_argument(
+        "--force",
+        "-f",
+        action="store_true",
+        help="Overwrite existing note documents in MongoDB instead of $setOnInsert.",
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--indexes-only",
+        action="store_true",
+        help="Only create/verify MongoDB indexes without seeding notes.",
+    )
+    mode_group.add_argument(
+        "--seed-only",
+        action="store_true",
+        help="Only validate and seed note fixtures without creating MongoDB indexes.",
+    )
+    args = parser.parse_args()
+    bootstrap_cli(
+        force_overwrite=args.force,
+        indexes_only=args.indexes_only,
+        seed_only=args.seed_only,
+    )

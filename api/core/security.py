@@ -6,14 +6,14 @@ import secrets
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 import jwt
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
 from fastapi import HTTPException, Request, Response
 from api.core.collections import Collections
 from api.core.config import settings
-from api.core.upstash import is_upstash_configured, upstash_exec
+from api.core.upstash import is_upstash_configured, post_upstash_command_sync, upstash_exec
 
 logger = logging.getLogger("api.core.security")
 
@@ -37,7 +37,7 @@ def get_allowed_domain() -> str:
 def extract_batch_info(email: str, ref_date: Optional[datetime] = None) -> Optional[Dict]:
     """
     Extracts student batch from institutional email via regex, e.g.:
-    surya.25bcs10632@sst.scaler.com -> batch '25 (admitted 2025).
+    student.25bcs00001@sst.scaler.com -> batch '25 (admitted 2025).
     Curriculum bounds are driven by settings (TOTAL_TERMS, TERMS_PER_YEAR, ACADEMIC_START_MONTH).
     Special accounts listed in SPECIAL_EMAILS bypass student regex and receive full access.
     """
@@ -115,6 +115,11 @@ def _resolve_nonce_backend() -> str:
             return "mongo"
     except Exception:
         pass
+    if settings.is_production:
+        raise HTTPException(
+            status_code=503,
+            detail="Distributed login nonce store is unavailable in production.",
+        )
     return "memory"
 
 
@@ -211,9 +216,16 @@ def consume_login_nonce(nonce: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# JWT kid registry
+# JWT key identifier (single-keypair fingerprint)
 # ---------------------------------------------------------------------------
 def _derive_kid() -> str:
+    """
+    Returns a deterministic 16-hex SHA-256 fingerprint of the active RS256 public key
+    for the JWT `kid` header. Verifiers validate against the single active
+    JWT_PUBLIC_KEY_B64 (no multi-key JWKS registry); rotating keys invalidates active
+    15-minute access tokens so clients re-mint tokens via /api/auth/refresh, while
+    MongoDB `users` remains authoritative for roles and account status.
+    """
     pem = settings.get_public_key_pem()
     if not pem:
         return "default"
@@ -325,7 +337,8 @@ def verify_google_id_token(token_str: str, expected_nonce: Optional[str] = None)
 def create_access_jwt(sub: str, email: str, role: Optional[str] = None) -> str:
     """
     Creates a 15-minute RS256 signed access JWT.
-    Claims: sub, email, role, iss, aud, iat, exp, jti, kid (header).
+    Claims: sub, email, role, iss, aud, iat, exp, jti, plus informational `kid` header
+    (SHA-256 fingerprint of the active public key).
     Admins receive role 'admin'; students receive role 'sst_student'.
     """
     pem_bytes = settings.get_private_key_pem()
@@ -395,6 +408,26 @@ def decode_access_jwt(token_str: str) -> Dict:
     return claims
 
 
+def extract_sub_from_expired_or_valid_jwt(token_str: str) -> Optional[str]:
+    """Verifies RS256 signature, issuer, and audience (ignoring exp) to identify logout callers."""
+    pem_bytes = settings.get_public_key_pem()
+    if not pem_bytes or not token_str:
+        return None
+    try:
+        claims = jwt.decode(
+            token_str,
+            pem_bytes,
+            algorithms=["RS256"],
+            issuer=settings.JWT_ISSUER,
+            audience=settings.JWT_AUDIENCE,
+            options={"verify_exp": False, "require": ["sub", "iss", "aud"]},
+        )
+        sub = (claims.get("sub") or "").strip()
+        return sub or None
+    except Exception:
+        return None
+
+
 def generate_refresh_token() -> Tuple[str, str]:
     raw_token = secrets.token_hex(32)
     token_hash = hash_token(raw_token)
@@ -405,8 +438,16 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+# ---------------------------------------------------------------------------
+# Session-bound synchronizer CSRF store (single authoritative backend)
+# ---------------------------------------------------------------------------
 _csrf_store: Dict[str, Tuple[str, float]] = {}
-_CSRF_TTL_SECONDS = settings.REFRESH_TOKEN_EXPIRE_DAYS * 86400
+_csrf_lock = threading.Lock()
+_SUB_UNSET: Any = object()
+
+
+def _get_csrf_ttl_seconds() -> int:
+    return max(60, int(settings.REFRESH_TOKEN_EXPIRE_DAYS) * 86400)
 
 
 def _purge_expired_csrf() -> None:
@@ -416,39 +457,129 @@ def _purge_expired_csrf() -> None:
         del _csrf_store[k]
 
 
-def generate_csrf_token(sub: str = "") -> str:
-    _purge_expired_csrf()
-    token = secrets.token_hex(24)
-    expiry = time.time() + _CSRF_TTL_SECONDS
-    _csrf_store[token] = (sub, expiry)
+def _get_csrf_mongo_db():
+    from api.core.database import get_mongo_db
+    return get_mongo_db()
 
-    upstash_exec(["SET", f"csrf:{token}", sub or "anonymous", "EX", str(_CSRF_TTL_SECONDS)])
 
+def _resolve_csrf_backend() -> str:
+    """
+    Selects a single authoritative backend for session-bound synchronizer CSRF tokens:
+    Upstash -> MongoDB -> In-Memory (local development only; production fails closed).
+    """
+    if is_upstash_configured():
+        return "upstash"
+    if (settings.MONGODB_URI or "").strip():
+        return "mongo"
     try:
-        from api.core.database import get_mongo_db
-        db = get_mongo_db()
-        if db is not None:
-            exp_dt = datetime.now(timezone.utc) + timedelta(seconds=_CSRF_TTL_SECONDS)
+        if _get_csrf_mongo_db() is not None:
+            return "mongo"
+    except Exception:
+        pass
+    if settings.is_production:
+        raise HTTPException(
+            status_code=503,
+            detail="CSRF token store is unavailable in production.",
+        )
+    return "memory"
+
+
+def _csrf_upstash_cmd(cmd: list) -> Any:
+    try:
+        return post_upstash_command_sync(cmd, timeout=3.0)
+    except HTTPException:
+        raise HTTPException(
+            status_code=503,
+            detail="Distributed CSRF token store is temporarily unavailable.",
+        )
+    except Exception as exc:
+        logger.warning("Upstash CSRF command error: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Distributed CSRF token store is temporarily unavailable.",
+        )
+
+
+def generate_csrf_token(sub: str) -> str:
+    """Issues a session-bound synchronizer CSRF token persisted in a single backend."""
+    clean_sub = (sub or "").strip()
+    if not clean_sub:
+        raise ValueError("Authenticated subject (sub) is required to issue a CSRF token.")
+
+    token = secrets.token_hex(24)
+    ttl = _get_csrf_ttl_seconds()
+    backend = _resolve_csrf_backend()
+
+    if backend == "upstash":
+        res = _csrf_upstash_cmd(["SET", f"csrf:{token}", clean_sub, "EX", str(ttl)])
+        if res is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Distributed CSRF token store is temporarily unavailable.",
+            )
+        return token
+
+    if backend == "mongo":
+        try:
+            db = _get_csrf_mongo_db()
+            if db is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Database CSRF token store is temporarily unavailable.",
+                )
+            exp_dt = datetime.now(timezone.utc) + timedelta(seconds=ttl)
             db[Collections.CSRF_TOKENS].update_one(
                 {"token": token},
-                {"$set": {"token": token, "sub": sub, "expires_at": exp_dt}},
-                upsert=True
+                {"$set": {"token": token, "sub": clean_sub, "expires_at": exp_dt}},
+                upsert=True,
             )
-    except Exception as e:
-        logger.warning("Could not persist CSRF token to MongoDB: %s", e)
+            return token
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("Could not persist CSRF token to MongoDB: %s", exc)
+            raise HTTPException(
+                status_code=503,
+                detail="Database CSRF token store is temporarily unavailable.",
+            )
 
+    with _csrf_lock:
+        _purge_expired_csrf()
+        _csrf_store[token] = (clean_sub, time.time() + ttl)
     return token
 
 
-def validate_csrf(request: Request, require_token: bool = True, expected_sub: Optional[str] = None) -> None:
+def _extract_caller_sub_from_request(request: Request) -> str:
+    raw_jwt = request.cookies.get("access_token")
+    if not raw_jwt:
+        auth_hdr = request.headers.get("authorization", "")
+        if auth_hdr.startswith("Bearer "):
+            raw_jwt = auth_hdr.split(" ", 1)[1]
+    if not raw_jwt:
+        return ""
+    try:
+        claims = decode_access_jwt(raw_jwt)
+        return (claims.get("sub") or "").strip()
+    except Exception:
+        return ""
+
+
+def validate_csrf(
+    request: Request,
+    require_token: bool = True,
+    expected_sub: Any = _SUB_UNSET,
+) -> None:
+    """
+    Validates Origin (when present) and the session-bound synchronizer CSRF token
+    against the single authoritative backend, enforcing mandatory subject binding.
+    """
     origin = request.headers.get("origin", "")
 
     if origin and settings.APP_ORIGIN:
         clean_origin = origin.rstrip("/")
         clean_app = settings.APP_ORIGIN.rstrip("/")
-        in_dev_mode = is_dev_mock_login_allowed()
         allowed = {clean_app}
-        if in_dev_mode:
+        if not settings.is_production:
             allowed |= {
                 "http://localhost:5173",
                 "http://127.0.0.1:5173",
@@ -467,89 +598,111 @@ def validate_csrf(request: Request, require_token: bool = True, expected_sub: Op
     if not csrf_header:
         raise HTTPException(status_code=403, detail="Forbidden: Missing CSRF token.")
 
-    in_dev_mode = is_dev_mock_login_allowed()
-    if in_dev_mode and csrf_header == "mock_csrf_dev":
+    if is_dev_mock_login_allowed() and csrf_header == "mock_csrf_dev":
         return
 
-    token_sub: Optional[str] = None
-    token_found = False
+    if expected_sub is _SUB_UNSET:
+        caller_sub = _extract_caller_sub_from_request(request)
+    else:
+        caller_sub = expected_sub.strip() if isinstance(expected_sub, str) else ""
 
-    upstash_val = upstash_exec(["GET", f"csrf:{csrf_header}"])
-    if upstash_val is not None:
-        token_found = True
-        token_sub = upstash_val if upstash_val != "anonymous" else ""
+    if not caller_sub:
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Authenticated subject required for CSRF validation.",
+        )
 
-    if not token_found:
+    backend = _resolve_csrf_backend()
+    token_sub = ""
+
+    if backend == "upstash":
+        upstash_val = _csrf_upstash_cmd(["GET", f"csrf:{csrf_header}"])
+        if upstash_val is None:
+            raise HTTPException(status_code=403, detail="Forbidden: Unrecognised CSRF token.")
+        token_sub = str(upstash_val).strip()
+    elif backend == "mongo":
         try:
-            from api.core.database import get_mongo_db
-            db = get_mongo_db()
-            if db is not None:
-                doc = db[Collections.CSRF_TOKENS].find_one({"token": csrf_header})
-                if doc:
-                    exp_dt = doc.get("expires_at")
-                    if exp_dt:
-                        if exp_dt.tzinfo is None:
-                            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-                        if exp_dt < datetime.now(timezone.utc):
-                            db[Collections.CSRF_TOKENS].delete_one({"token": csrf_header})
-                            raise HTTPException(status_code=403, detail="Forbidden: CSRF token has expired.")
-                    token_found = True
-                    token_sub = doc.get("sub", "")
+            db = _get_csrf_mongo_db()
+            if db is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Database CSRF token store is temporarily unavailable.",
+                )
+            doc = db[Collections.CSRF_TOKENS].find_one({"token": csrf_header})
+            if not doc:
+                raise HTTPException(status_code=403, detail="Forbidden: Unrecognised CSRF token.")
+            exp_dt = doc.get("expires_at")
+            if exp_dt:
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                if exp_dt < datetime.now(timezone.utc):
+                    db[Collections.CSRF_TOKENS].delete_one({"token": csrf_header})
+                    raise HTTPException(status_code=403, detail="Forbidden: CSRF token has expired.")
+            token_sub = (doc.get("sub") or "").strip()
         except HTTPException:
             raise
-        except Exception as e:
-            logger.warning("Could not lookup CSRF token in MongoDB: %s", e)
-
-    if not token_found:
-        _purge_expired_csrf()
-        entry = _csrf_store.get(csrf_header)
-        if entry is not None:
+        except Exception as exc:
+            logger.warning("Could not lookup CSRF token in MongoDB: %s", exc)
+            raise HTTPException(
+                status_code=503,
+                detail="Database CSRF token store is temporarily unavailable.",
+            )
+    else:
+        with _csrf_lock:
+            _purge_expired_csrf()
+            entry = _csrf_store.get(csrf_header)
+            if entry is None:
+                raise HTTPException(status_code=403, detail="Forbidden: Unrecognised CSRF token.")
             t_sub, exp_ts = entry
             if time.time() > exp_ts:
                 del _csrf_store[csrf_header]
                 raise HTTPException(status_code=403, detail="Forbidden: CSRF token has expired.")
-            token_found = True
-            token_sub = t_sub
+            token_sub = (t_sub or "").strip()
 
-    if not token_found:
-        raise HTTPException(status_code=403, detail="Forbidden: Unrecognised CSRF token.")
-
-    caller_sub = expected_sub
-    if not caller_sub:
-        raw_jwt = request.cookies.get("access_token")
-        if not raw_jwt:
-            auth_hdr = request.headers.get("authorization", "")
-            if auth_hdr.startswith("Bearer "):
-                raw_jwt = auth_hdr.split(" ")[1]
-        if raw_jwt:
-            try:
-                claims = decode_access_jwt(raw_jwt)
-                caller_sub = claims.get("sub")
-            except Exception:
-                pass
-
-    if token_sub and caller_sub and token_sub != caller_sub:
+    if not token_sub or token_sub != caller_sub:
         logger.warning(
             "CSRF subject mismatch: token bound to '%s', request made by '%s'",
             token_sub,
-            caller_sub
+            caller_sub,
         )
         raise HTTPException(
             status_code=403,
-            detail="Forbidden: CSRF token does not match authenticated user."
+            detail="Forbidden: CSRF token does not match authenticated user.",
         )
 
 
 def invalidate_csrf_token(token: str) -> None:
-    _csrf_store.pop(token, None)
-    upstash_exec(["DEL", f"csrf:{token}"])
-    try:
-        from api.core.database import get_mongo_db
-        db = get_mongo_db()
-        if db is not None:
-            db[Collections.CSRF_TOKENS].delete_one({"token": token})
-    except Exception as e:
-        logger.warning("Could not delete CSRF token from MongoDB: %s", e)
+    """Revokes a synchronizer CSRF token from the single authoritative backend."""
+    clean = (token or "").strip()
+    if not clean:
+        return
+
+    backend = _resolve_csrf_backend()
+    if backend == "upstash":
+        _csrf_upstash_cmd(["DEL", f"csrf:{clean}"])
+        return
+
+    if backend == "mongo":
+        try:
+            db = _get_csrf_mongo_db()
+            if db is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Database CSRF token store is temporarily unavailable.",
+                )
+            db[Collections.CSRF_TOKENS].delete_one({"token": clean})
+            return
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("Could not delete CSRF token from MongoDB: %s", exc)
+            raise HTTPException(
+                status_code=503,
+                detail="Database CSRF token store is temporarily unavailable.",
+            )
+
+    with _csrf_lock:
+        _csrf_store.pop(clean, None)
 
 
 def set_auth_cookies(response: Response, access_token: str, refresh_token: str) -> None:

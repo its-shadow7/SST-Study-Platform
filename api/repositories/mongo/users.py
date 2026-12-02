@@ -2,6 +2,7 @@
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
+from pymongo.errors import DuplicateKeyError
 
 from api.repositories.collections import Collections
 from api.repositories.mongo.common import _id_query
@@ -28,10 +29,10 @@ class _MongoUsersRepo:
     def get_by_username(self, username: str) -> Optional[dict]:
         return self._normalize(self._col.find_one({"username": username.strip().lower()}))
 
-    def _unique_username(self, email: str, exclude_id: Any = None) -> str:
-        base = re.sub(r"[^a-zA-Z0-9_]", "_", email.split("@")[0]).lower()[:24]
-        candidate = base
-        count = 1
+    def _unique_username(self, email: str, exclude_id: Any = None, start_count: int = 0) -> str:
+        base = re.sub(r"[^a-zA-Z0-9_]", "_", email.split("@")[0]).lower()[:24] or "student"
+        candidate = base if start_count == 0 else f"{base}_{start_count}"
+        count = max(1, start_count + 1)
         while True:
             query: Dict[str, Any] = {"username": candidate}
             if exclude_id is not None:
@@ -51,64 +52,93 @@ class _MongoUsersRepo:
         is_special: bool,
     ) -> dict:
         now_iso = datetime.now(timezone.utc).isoformat()
-        existing = self._col.find_one({"google_sub_id": sub})
-        is_first_login = existing is None
-        needs_setup = is_special and is_first_login
+        max_attempts = 10
+        start_count = 0
 
-        if not existing:
-            username = self._unique_username(email)
-            active_term = 1
-            resolved_avatar = avatar_url
-            bio = None
-        else:
-            username = existing.get("username") or self._unique_username(email, existing["_id"])
-            active_term = existing.get("active_term", 1)
+        for _ in range(max_attempts):
+            existing = self._col.find_one({"google_sub_id": sub})
+            if not existing:
+                username = self._unique_username(email, start_count=start_count)
+                needs_setup = bool(is_special)
+                try:
+                    self._col.update_one(
+                        {"google_sub_id": sub},
+                        {
+                            "$set": {
+                                "email": email,
+                                "display_name": display_name,
+                                "status": "active",
+                                "batch_year": batch_info.get("batch_year"),
+                                "year_of_study": batch_info.get("year_of_study"),
+                                "max_allowed_term": batch_info.get("max_allowed_term"),
+                                "is_special": is_special,
+                                "updated_at": now_iso,
+                            },
+                            "$setOnInsert": {
+                                "google_sub_id": sub,
+                                "username": username,
+                                "active_term": 1,
+                                "avatar_url": avatar_url,
+                                "bio": None,
+                                "created_at": now_iso,
+                                "needs_profile_setup": needs_setup,
+                            },
+                        },
+                        upsert=True,
+                    )
+                    doc = self._col.find_one({"google_sub_id": sub})
+                    return self._normalize(doc)  # type: ignore[return-value]
+                except DuplicateKeyError:
+                    start_count += 1
+                    continue
+
             resolved_avatar = existing.get("avatar_url") or avatar_url
-            bio = existing.get("bio")
-            needs_setup = existing.get("needs_profile_setup", False)
+            set_fields: Dict[str, Any] = {
+                "email": email,
+                "display_name": display_name,
+                "active_term": existing.get("active_term", 1),
+                "avatar_url": resolved_avatar,
+                "bio": existing.get("bio"),
+                "status": "active",
+                "batch_year": batch_info.get("batch_year"),
+                "year_of_study": batch_info.get("year_of_study"),
+                "max_allowed_term": batch_info.get("max_allowed_term"),
+                "is_special": is_special,
+                "updated_at": now_iso,
+            }
+            if not existing.get("username"):
+                set_fields["username"] = self._unique_username(
+                    email, existing["_id"], start_count=start_count
+                )
 
-        self._col.update_one(
-            {"google_sub_id": sub},
-            {
-                "$set": {
-                    "email": email,
-                    "display_name": display_name,
-                    "username": username,
-                    "active_term": active_term,
-                    "avatar_url": resolved_avatar,
-                    "bio": bio,
-                    "status": "active",
-                    "batch_year": batch_info.get("batch_year"),
-                    "year_of_study": batch_info.get("year_of_study"),
-                    "max_allowed_term": batch_info.get("max_allowed_term"),
-                    "is_special": is_special,
-                    "updated_at": now_iso,
-                },
-                "$setOnInsert": {
-                    "google_sub_id": sub,
-                    "created_at": now_iso,
-                    "needs_profile_setup": needs_setup,
-                },
-            },
-            upsert=True,
-        )
-        doc = self._col.find_one({"google_sub_id": sub})
-        return self._normalize(doc)  # type: ignore[return-value]
+            try:
+                self._col.update_one({"_id": existing["_id"]}, {"$set": set_fields})
+                doc = self._col.find_one({"_id": existing["_id"]})
+                return self._normalize(doc)  # type: ignore[return-value]
+            except DuplicateKeyError:
+                start_count += 1
+                continue
+
+        raise ValueError("Username conflict during account registration. Please try again.")
 
     def update_profile(self, user_id: str, updates: Dict[str, Any]) -> dict:
         target = self._col.find_one(_id_query(user_id))
         if not target:
             raise KeyError(user_id)
 
-        if "username" in updates and updates["username"]:
-            clean_uname = updates["username"].strip().lower()
+        payload = dict(updates)
+        if "username" in payload and payload["username"]:
+            clean_uname = payload["username"].strip().lower()
             existing = self._col.find_one({"username": clean_uname})
             if existing and str(existing["_id"]) != str(target["_id"]):
                 raise ValueError("Username is already taken. Please choose another.")
-            updates["username"] = clean_uname
+            payload["username"] = clean_uname
 
-        updates["updated_at"] = datetime.now(timezone.utc).isoformat()
-        self._col.update_one({"_id": target["_id"]}, {"$set": updates})
+        payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            self._col.update_one({"_id": target["_id"]}, {"$set": payload})
+        except DuplicateKeyError as exc:
+            raise ValueError("Username is already taken. Please choose another.") from exc
         return self._normalize(self._col.find_one({"_id": target["_id"]}))  # type: ignore[return-value]
 
     def delete_cascade(self, user_id: str, raw_id: Any = None) -> None:
@@ -130,15 +160,58 @@ class _MongoUsersRepo:
         authored_ids = [str(d["_id"]) for d in authored_docs]
 
         comments_col.update_many(
-            {"$or": [{"upvoted_by": user_id}, {"downvoted_by": user_id}, {"reported_by": user_id}]},
             {
-                "$pull": {
-                    "upvoted_by": user_id,
-                    "downvoted_by": user_id,
-                    "reported_by": user_id,
-                    "report_history": {"user_id": user_id},
-                }
+                "$or": [
+                    {"upvoted_by": user_id},
+                    {"downvoted_by": user_id},
+                    {"reported_by": user_id},
+                    {"report_history.user_id": user_id},
+                ]
             },
+            [
+                {
+                    "$set": {
+                        "upvoted_by": {
+                            "$filter": {
+                                "input": {"$ifNull": ["$upvoted_by", []]},
+                                "as": "uid",
+                                "cond": {"$ne": ["$$uid", user_id]},
+                            }
+                        },
+                        "downvoted_by": {
+                            "$filter": {
+                                "input": {"$ifNull": ["$downvoted_by", []]},
+                                "as": "uid",
+                                "cond": {"$ne": ["$$uid", user_id]},
+                            }
+                        },
+                        "reported_by": {
+                            "$filter": {
+                                "input": {"$ifNull": ["$reported_by", []]},
+                                "as": "uid",
+                                "cond": {"$ne": ["$$uid", user_id]},
+                            }
+                        },
+                        "report_history": {
+                            "$filter": {
+                                "input": {"$ifNull": ["$report_history", []]},
+                                "as": "entry",
+                                "cond": {"$ne": ["$$entry.user_id", user_id]},
+                            }
+                        },
+                    }
+                },
+                {
+                    "$set": {
+                        "score": {
+                            "$subtract": [
+                                {"$size": "$upvoted_by"},
+                                {"$size": "$downvoted_by"},
+                            ]
+                        }
+                    }
+                },
+            ],
         )
 
         while True:

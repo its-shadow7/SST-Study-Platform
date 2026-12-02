@@ -4,6 +4,7 @@ import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
 import { NotificationsDropdown } from './NotificationsDropdown';
 import { RoleBadge } from './RoleBadge';
+import { isSafeHttpsUrl } from '@/components/comments/CommentMedia';
 import {
   Search,
   Bookmark,
@@ -214,7 +215,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               title="Account & Profile Settings"
             >
               <div className="w-7 h-7 rounded-full overflow-hidden bg-gradient-to-br from-blue-600 to-indigo-700 flex items-center justify-center text-[11px] font-bold text-white shadow-sm border border-zinc-200 dark:border-white/10 shrink-0">
-                {user.avatar_url ? (
+                {isSafeHttpsUrl(user.avatar_url) ? (
                   <img
                     src={user.avatar_url}
                     alt={user.display_name}

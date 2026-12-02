@@ -2,7 +2,10 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
 import rehypeSanitize from 'rehype-sanitize';
+import { commentSanitizeSchema, isSafeCommentHref } from '@/components/comments/commentSanitize';
 import { formatDistanceToNow } from 'date-fns';
 import { toast } from 'sonner';
 import {
@@ -317,8 +320,27 @@ export const ModerationPage: React.FC = () => {
                     {/* Comment Content */}
                     <div className="p-4 rounded-xl border border-zinc-200/80 dark:border-white/5 bg-zinc-50 dark:bg-black/40 text-sm text-zinc-800 dark:text-zinc-200 leading-relaxed font-sans break-words">
                       <ReactMarkdown
-                        remarkPlugins={[remarkGfm]}
-                        rehypePlugins={[rehypeSanitize]}
+                        remarkPlugins={[remarkGfm, remarkMath]}
+                        rehypePlugins={[
+                          [rehypeSanitize, commentSanitizeSchema],
+                          [rehypeKatex, { trust: false }],
+                        ]}
+                        components={{
+                          a: ({ href, children, ...props }) =>
+                            isSafeCommentHref(href) ? (
+                              <a
+                                {...props}
+                                href={href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-blue-600 dark:text-blue-400 hover:underline underline-offset-2"
+                              >
+                                {children}
+                              </a>
+                            ) : (
+                              <span className="text-zinc-500 dark:text-zinc-400">{children}</span>
+                            ),
+                        }}
                       >
                         {item.content}
                       </ReactMarkdown>

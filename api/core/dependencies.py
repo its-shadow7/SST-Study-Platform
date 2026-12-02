@@ -1,3 +1,14 @@
+"""
+FastAPI authentication, RBAC, and note-access dependencies.
+
+Concurrency model:
+- `get_current_student`, `require_roles`'s `role_checker`, and `require_moderator`
+  are synchronous (`def`) because they perform synchronous PyMongo lookups via
+  `get_repositories()`. FastAPI automatically executes synchronous dependencies
+  in its AnyIO worker threadpool rather than blocking the asyncio event loop.
+- `require_note_access` is synchronous (`def`) and executes directly inside `def`
+  route handlers (threadpool) or via `run_in_threadpool` from `async def` handlers.
+"""
 import logging
 from fastapi import HTTPException, Request, status
 
@@ -10,9 +21,11 @@ from api.schemas.note import extract_term_number
 logger = logging.getLogger("api.core.dependencies")
 
 
-async def get_current_student(request: Request) -> dict:
+def get_current_student(request: Request) -> dict:
     """
-    Authenticates student from access_token cookie or Bearer authorization header.
+    Synchronous dependency (executed by FastAPI in the worker threadpool).
+    Authenticates student from access_token cookie or Bearer authorization header
+    and looks up the live user record via synchronous repository I/O.
     Returns active user document with user_id mapped to stringified _id.
     """
     access_token = request.cookies.get("access_token")
@@ -44,12 +57,13 @@ async def get_current_student(request: Request) -> dict:
 
 def require_roles(allowed_roles: list[str]):
     """
-    RBAC dependency factory that validates the authenticated user possesses
-    one of the allowed roles. Users with 'admin' role always bypass role restrictions.
+    RBAC dependency factory returning a synchronous (`def`) dependency executed
+    in FastAPI's threadpool. Validates that the authenticated user possesses one
+    of the allowed roles; 'admin' always bypasses role restrictions.
     Raises 403 Forbidden if unauthorized.
     """
-    async def role_checker(request: Request) -> dict:
-        user = await get_current_student(request)
+    def role_checker(request: Request) -> dict:
+        user = get_current_student(request)
         user_role = user.get("role", "student")
         if user_role == "admin" or user_role in allowed_roles:
             return user
@@ -60,10 +74,10 @@ def require_roles(allowed_roles: list[str]):
     return role_checker
 
 
-async def require_moderator(request: Request) -> dict:
-    """Dependency shorthand requiring moderator or admin privileges."""
+def require_moderator(request: Request) -> dict:
+    """Synchronous dependency (threadpool) requiring moderator or admin privileges."""
     checker = require_roles(["moderator", "admin"])
-    return await checker(request)
+    return checker(request)
 
 
 def get_user_max_allowed_term(user: dict) -> int:

@@ -1,18 +1,27 @@
 """MongoDB connection lifecycle, index initialization, and database facade."""
 import logging
+import threading
 
 from api.core.collections import Collections
 from api.core.config import settings
 from api.core.in_memory_store import InMemoryStore, in_memory_store, is_special_email
-from api.core.seeder import FIXTURES_DIR, PROJECT_ROOT, seed_initial_notes
+from api.core.seeder import (
+    FIXTURES_DIR,
+    PROJECT_ROOT,
+    ensure_in_memory_seeded,
+    seed_in_memory_notes,
+    seed_initial_notes,
+    seed_mongo_notes,
+)
 
 logger = logging.getLogger("api.core.database")
 
 _mongo_client = None
 _mongo_db = None
+_mongo_init_lock = threading.Lock()
 
 
-def _ensure_mongo_indexes(db) -> None:
+def ensure_mongo_indexes(db) -> None:
     """Ensures unique, compound, and TTL indexes across application collections."""
     db[Collections.USERS].create_index("google_sub_id", unique=True)
     db[Collections.USERS].create_index("username", unique=True, sparse=True)
@@ -29,7 +38,7 @@ def _ensure_mongo_indexes(db) -> None:
     db[Collections.BOOKMARKS].create_index([("user_id", 1), ("note_id", 1)], unique=True)
     db[Collections.BOOKMARKS].create_index([("user_id", 1), ("created_at", -1)])
     db[Collections.COMMENTS].create_index([("note_id", 1), ("created_at", -1)])
-    db[Collections.COMMENTS].create_index("user_id")
+    db[Collections.COMMENTS].create_index([("user_id", 1), ("status", 1), ("created_at", -1)])
     db[Collections.SCRATCHPADS].create_index([("user_id", 1), ("note_id", 1)], unique=True)
     db[Collections.QUIZ_ATTEMPTS].create_index([("user_id", 1), ("note_id", 1)], unique=True)
 
@@ -49,6 +58,8 @@ def get_mongo_db():
     """
     Returns the MongoDB Atlas database instance if MONGODB_URI is configured.
     Maintains a reusable connection pool across warm function invocations.
+    Does not run DDL (index creation) on connection/request paths; use
+    bootstrap_database() or `python scripts/seed_db.py` instead.
     Returns None if MONGODB_URI is empty (dev mode).
     """
     global _mongo_client, _mongo_db
@@ -58,26 +69,70 @@ def get_mongo_db():
     if _mongo_db is not None:
         return _mongo_db
 
-    try:
-        from pymongo import MongoClient
-        mongo_kwargs = {
-            "maxPoolSize": 10,
-            "serverSelectionTimeoutMS": 10000,
-        }
+    with _mongo_init_lock:
+        if _mongo_db is not None:
+            return _mongo_db
         try:
-            import certifi
-            mongo_kwargs["tlsCAFile"] = certifi.where()
-        except ImportError:
-            pass
+            from pymongo import MongoClient
+            mongo_kwargs = {
+                "maxPoolSize": 10,
+                "serverSelectionTimeoutMS": 10000,
+            }
+            try:
+                import certifi
+                mongo_kwargs["tlsCAFile"] = certifi.where()
+            except ImportError:
+                pass
 
-        _mongo_client = MongoClient(settings.MONGODB_URI, **mongo_kwargs)
-        _mongo_db = _mongo_client[settings.MONGODB_DB_NAME]
-        _ensure_mongo_indexes(_mongo_db)
-        logger.info("MongoDB Atlas connected and indexes verified.")
-        return _mongo_db
-    except Exception as exc:
-        logger.error("Failed to connect to MongoDB Atlas: %s", exc)
-        return None
+            _mongo_client = MongoClient(settings.MONGODB_URI, **mongo_kwargs)
+            _mongo_db = _mongo_client[settings.MONGODB_DB_NAME]
+            logger.info("MongoDB Atlas client initialized.")
+            return _mongo_db
+        except Exception as exc:
+            logger.error("Failed to connect to MongoDB Atlas: %s", exc)
+            return None
+
+
+_ensure_mongo_indexes = ensure_mongo_indexes
+
+
+def bootstrap_database(
+    db=None,
+    *,
+    force_overwrite: bool = False,
+    create_indexes: bool = True,
+    seed_notes: bool = True,
+) -> dict:
+    """
+    Explicit database bootstrapper: ensures MongoDB indexes and seeds note
+    fixtures without mutating process-local memory when MongoDB is active.
+    Uses $setOnInsert by default so existing MongoDB note edits are preserved
+    unless force_overwrite=True.
+    """
+    target_db = db if db is not None else get_mongo_db()
+    if target_db is None:
+        if settings.is_production:
+            raise RuntimeError(
+                "Cannot bootstrap production database: MongoDB connection is unavailable."
+            )
+        notes_count = seed_in_memory_notes(in_memory_store) if seed_notes else 0
+        return {
+            "backend": "memory",
+            "indexes_created": False,
+            "notes_seeded": notes_count,
+        }
+
+    if create_indexes:
+        ensure_mongo_indexes(target_db)
+    notes_count = (
+        seed_mongo_notes(target_db, force_overwrite=force_overwrite) if seed_notes else 0
+    )
+    return {
+        "backend": "mongodb",
+        "db_name": target_db.name,
+        "indexes_created": create_indexes,
+        "notes_seeded": notes_count,
+    }
 
 
 def get_db_or_fail():
@@ -106,13 +161,6 @@ def get_db_or_fail():
     return db
 
 
-# Auto-seed in_memory_store with fixtures upon module import
-try:
-    seed_initial_notes(None)
-except Exception as _e_init:
-    logger.warning("Could not auto-seed in_memory_store on import: %s", _e_init)
-
-
 __all__ = [
     "PROJECT_ROOT",
     "FIXTURES_DIR",
@@ -121,5 +169,10 @@ __all__ = [
     "is_special_email",
     "get_mongo_db",
     "get_db_or_fail",
+    "ensure_mongo_indexes",
+    "bootstrap_database",
+    "ensure_in_memory_seeded",
+    "seed_in_memory_notes",
+    "seed_mongo_notes",
     "seed_initial_notes",
 ]

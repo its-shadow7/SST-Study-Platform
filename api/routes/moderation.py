@@ -19,25 +19,26 @@ router = APIRouter(prefix="/api/moderation", tags=["moderation"])
 
 
 @router.get("/queue", response_model=ModerationQueueResponse)
-async def get_moderation_queue(
+def get_moderation_queue(
     user: dict = Depends(require_roles(["moderator", "admin"])),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Retrieves all comments awaiting moderation (quarantined or reported)."""
+    """Synchronous handler (threadpool): retrieves comments awaiting moderation."""
     raw_items = repos.comments.list_moderation_queue()
     comments = [CommentDocument(**item) for item in raw_items]
     return ModerationQueueResponse(queue=comments, total=len(comments))
 
 
 @router.post("/queue/{comment_id}/resolve", response_model=ResolveModerationResponse)
-async def resolve_moderation_item(
+def resolve_moderation_item(
     comment_id: str,
     payload: ResolveModerationRequest,
     request: Request,
     user: dict = Depends(require_roles(["moderator", "admin"])),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    validate_csrf(request)
+    """Synchronous handler (threadpool): resolves a flagged or quarantined comment."""
+    validate_csrf(request, expected_sub=user.get("google_sub_id"))
     clean_id = comment_id.strip()
     action = payload.action
 
@@ -111,10 +112,11 @@ async def resolve_moderation_item(
 
 
 @router.get("/audit-log", response_model=ModerationAuditLogResponse)
-async def get_moderation_audit_log(
+def get_moderation_audit_log(
     user: dict = Depends(require_roles(["moderator", "admin"])),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
+    """Synchronous handler (threadpool): returns moderation audit trail."""
     raw_logs = repos.comments.list_audit_logs(limit=50)
     logs = [ModerationAuditLogItem(**entry) for entry in raw_logs]
     return ModerationAuditLogResponse(logs=logs, total=len(logs))

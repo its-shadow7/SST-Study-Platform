@@ -284,27 +284,39 @@ class _InMemoryCommentsRepo:
         user_id: str,
         accessible_note_ids: Optional[Set[str]] = None,
         published_note_ids: Optional[Set[str]] = None,
+        viewer_max_term: Optional[int] = None,
+        viewer_is_elevated: bool = False,
     ) -> Tuple[int, int, List[dict]]:
+        if published_note_ids is None:
+            published_note_ids = {
+                (n.get("note_id") or "").strip().lower()
+                for n in self._store.list_notes(max_allowed_term=None, include_drafts=False)
+                if n.get("note_id")
+            }
+        if accessible_note_ids is None:
+            accessible_note_ids = {
+                (n.get("note_id") or "").strip().lower()
+                for n in self._store.list_notes(
+                    max_allowed_term=None if viewer_is_elevated else viewer_max_term,
+                    include_drafts=viewer_is_elevated,
+                )
+                if n.get("note_id")
+            }
         comments = [
             c for c in self._store.comments.values()
             if c.get("user_id") == user_id and c.get("status") == "published"
         ]
         comments.sort(key=lambda x: x.get("created_at", ""), reverse=True)
-        published_comments = (
-            [
-                c for c in comments
-                if (c.get("note_id") or "").strip().lower() in published_note_ids
-            ]
-            if published_note_ids is not None
-            else comments
-        )
+        published_comments = [
+            c for c in comments
+            if (c.get("note_id") or "").strip().lower() in published_note_ids
+        ]
         total_comments = len(published_comments)
         total_upvotes = sum(c.get("score", 0) for c in published_comments)
-        visible_comments = (
-            [c for c in comments if (c.get("note_id") or "").strip().lower() in accessible_note_ids]
-            if accessible_note_ids is not None
-            else published_comments
-        )
+        visible_comments = [
+            c for c in comments
+            if (c.get("note_id") or "").strip().lower() in accessible_note_ids
+        ]
         recent = [
             {
                 "id": str(c.get("_id") or c.get("id")),

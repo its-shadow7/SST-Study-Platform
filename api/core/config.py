@@ -73,6 +73,16 @@ class Settings(BaseModel):
     RATE_LIMIT_REFRESH_WINDOW: int = Field(default=60, ge=1)
     RATE_LIMIT_COMMENT_MAX: int = Field(default=10, ge=1)
     RATE_LIMIT_COMMENT_WINDOW: int = Field(default=60, ge=1)
+    RATE_LIMIT_COMMENT_VOTE_MAX: int = Field(default=60, ge=1)
+    RATE_LIMIT_COMMENT_VOTE_WINDOW: int = Field(default=60, ge=1)
+    RATE_LIMIT_COMMENT_REPORT_MAX: int = Field(default=10, ge=1)
+    RATE_LIMIT_COMMENT_REPORT_WINDOW: int = Field(default=60, ge=1)
+    RATE_LIMIT_QUIZ_SAVE_MAX: int = Field(default=60, ge=1)
+    RATE_LIMIT_QUIZ_SAVE_WINDOW: int = Field(default=60, ge=1)
+    RATE_LIMIT_QUIZ_RESET_MAX: int = Field(default=15, ge=1)
+    RATE_LIMIT_QUIZ_RESET_WINDOW: int = Field(default=60, ge=1)
+    RATE_LIMIT_PROFILE_UPDATE_MAX: int = Field(default=15, ge=1)
+    RATE_LIMIT_PROFILE_UPDATE_WINDOW: int = Field(default=60, ge=1)
 
     # Auto-quarantine thresholds
     AUTO_QUARANTINE_REPORT_THRESHOLD: int = Field(default=5, ge=1)
@@ -192,6 +202,16 @@ class Settings(BaseModel):
             RATE_LIMIT_REFRESH_WINDOW=_env_int("RATE_LIMIT_REFRESH_WINDOW", 60),
             RATE_LIMIT_COMMENT_MAX=_env_int("RATE_LIMIT_COMMENT_MAX", 10),
             RATE_LIMIT_COMMENT_WINDOW=_env_int("RATE_LIMIT_COMMENT_WINDOW", 60),
+            RATE_LIMIT_COMMENT_VOTE_MAX=_env_int("RATE_LIMIT_COMMENT_VOTE_MAX", 60),
+            RATE_LIMIT_COMMENT_VOTE_WINDOW=_env_int("RATE_LIMIT_COMMENT_VOTE_WINDOW", 60),
+            RATE_LIMIT_COMMENT_REPORT_MAX=_env_int("RATE_LIMIT_COMMENT_REPORT_MAX", 10),
+            RATE_LIMIT_COMMENT_REPORT_WINDOW=_env_int("RATE_LIMIT_COMMENT_REPORT_WINDOW", 60),
+            RATE_LIMIT_QUIZ_SAVE_MAX=_env_int("RATE_LIMIT_QUIZ_SAVE_MAX", 60),
+            RATE_LIMIT_QUIZ_SAVE_WINDOW=_env_int("RATE_LIMIT_QUIZ_SAVE_WINDOW", 60),
+            RATE_LIMIT_QUIZ_RESET_MAX=_env_int("RATE_LIMIT_QUIZ_RESET_MAX", 15),
+            RATE_LIMIT_QUIZ_RESET_WINDOW=_env_int("RATE_LIMIT_QUIZ_RESET_WINDOW", 60),
+            RATE_LIMIT_PROFILE_UPDATE_MAX=_env_int("RATE_LIMIT_PROFILE_UPDATE_MAX", 15),
+            RATE_LIMIT_PROFILE_UPDATE_WINDOW=_env_int("RATE_LIMIT_PROFILE_UPDATE_WINDOW", 60),
             AUTO_QUARANTINE_REPORT_THRESHOLD=_env_int("AUTO_QUARANTINE_REPORT_THRESHOLD", 5),
             AUTO_QUARANTINE_WINDOW_HOURS=_env_int("AUTO_QUARANTINE_WINDOW_HOURS", 2),
             APP_ORIGIN=_env_str("APP_ORIGIN", "http://localhost:5173"),

@@ -1,5 +1,5 @@
 """Repository factory and FastAPI dependency provider."""
-from api.core.database import get_db_or_fail, in_memory_store
+from api.core.database import ensure_in_memory_seeded, get_db_or_fail, in_memory_store
 from api.repositories.base import RepositoryBundle
 from api.repositories.collections import Collections
 from api.repositories.memory import build_in_memory_repositories
@@ -15,6 +15,7 @@ def get_repositories() -> RepositoryBundle:
     db = get_db_or_fail()
     if db is not None:
         return build_mongo_repositories(db)
+    ensure_in_memory_seeded(in_memory_store)
     return build_in_memory_repositories(in_memory_store)
 
 

@@ -236,3 +236,343 @@ def test_mongo_concurrent_session_rotation_and_report_quarantine(mongo_db):
     assert anonymized_parent["content"] == "[Deleted]"
     assert anonymized_parent["user_id"] == "[deleted]"
     assert repos.comments.get_by_id(reply["id"]) is not None
+
+
+def test_mongo_notes_no_in_memory_fallback_or_mutation(mongo_db):
+    """
+    Phase 1 real MongoDB test: Mongo notes repository never falls back to
+    in_memory_store for deleted/draft notes and never mutates in_memory_store.
+    """
+    from api.core.database import in_memory_store
+
+    repos = build_mongo_repositories(mongo_db)
+    draft_id = f"int-draft-iso-{uuid.uuid4().hex[:6]}"
+    deleted_id = f"int-deleted-iso-{uuid.uuid4().hex[:6]}"
+    created_id = f"int-created-iso-{uuid.uuid4().hex[:6]}"
+
+    base_doc = {
+        "schema_version": 1,
+        "term": "Term 1",
+        "term_number": 1,
+        "subject_code": "CS",
+        "topic_title": "Mongo Isolation Note",
+        "summary": "Integration isolation test",
+        "sections": [],
+        "approval_status": "approved",
+        "last_updated": datetime.now(timezone.utc).isoformat(),
+    }
+
+    try:
+        # 1. Stale approved note in memory vs draft in MongoDB
+        in_memory_store.save_note({**base_doc, "note_id": draft_id, "approval_status": "approved"})
+        repos.notes.create({**base_doc, "note_id": draft_id, "approval_status": "draft"})
+        student_catalogue_ids = {n["note_id"] for n in repos.notes.list_notes(max_allowed_term=4, include_drafts=False)}
+        assert draft_id not in student_catalogue_ids
+
+        # 2. Deleted MongoDB note with stale in-memory copy never resurrects
+        in_memory_store.save_note({**base_doc, "note_id": deleted_id, "approval_status": "approved"})
+        repos.notes.create({**base_doc, "note_id": deleted_id, "approval_status": "approved"})
+        assert repos.notes.delete(deleted_id) is True
+        assert repos.notes.get_by_id(deleted_id) is None
+        assert repos.notes.exists(deleted_id) is False
+        assert deleted_id not in {n["note_id"] for n in repos.notes.list_notes(include_drafts=True)}
+        # Deleting in MongoDB did not mutate in_memory_store
+        assert in_memory_store.get_note(deleted_id) is not None
+
+        # 3. MongoDB create/upsert does not write into in_memory_store
+        repos.notes.create({**base_doc, "note_id": created_id})
+        assert in_memory_store.get_note(created_id) is None
+        repos.notes.upsert(created_id, {**base_doc, "note_id": created_id, "topic_title": "Updated in Mongo"})
+        assert in_memory_store.get_note(created_id) is None
+    finally:
+        in_memory_store.delete_note(draft_id)
+        in_memory_store.delete_note(deleted_id)
+        in_memory_store.delete_note(created_id)
+
+
+def test_mongo_account_deletion_recalculates_comment_scores_and_parity(mongo_db):
+    """
+    Phase 4.7 real MongoDB test: deleting an account removes its vote IDs and
+    recalculates score = upvotes - downvotes identically across MongoDB and memory.
+    """
+    from api.core.in_memory_store import InMemoryStore
+    from api.repositories.memory import build_in_memory_repositories
+
+    mongo_repos = build_mongo_repositories(mongo_db)
+    mem_repos = build_in_memory_repositories(InMemoryStore())
+
+    def _run_scenario(repos, prefix: str):
+        batch = {"batch_year": 2025, "year_of_study": 2, "max_allowed_term": 8}
+        author = repos.users.upsert_on_login(f"{prefix}_auth", f"{prefix}_a.25bcs10@sst.scaler.com", "Author", None, batch, False)
+        bob = repos.users.upsert_on_login(f"{prefix}_bob", f"{prefix}_b.25bcs11@sst.scaler.com", "Bob", None, batch, False)
+        carol = repos.users.upsert_on_login(f"{prefix}_carol", f"{prefix}_c.25bcs12@sst.scaler.com", "Carol", None, batch, False)
+        dave = repos.users.upsert_on_login(f"{prefix}_dave", f"{prefix}_d.25bcs13@sst.scaler.com", "Dave", None, batch, False)
+
+        note_id = f"{prefix}-score-note"
+        c_up = repos.comments.create(note_id, author["user_id"], "Deleted upvote", None, "published", [])
+        c_down = repos.comments.create(note_id, author["user_id"], "Deleted downvote", None, "published", [])
+        c_multi = repos.comments.create(note_id, author["user_id"], "Multi voters", None, "published", [])
+
+        repos.comments.vote(c_up["id"], bob["user_id"], "upvote")
+        repos.comments.vote(c_down["id"], bob["user_id"], "downvote")
+        repos.comments.vote(c_multi["id"], bob["user_id"], "upvote")
+        repos.comments.vote(c_multi["id"], carol["user_id"], "upvote")
+        repos.comments.vote(c_multi["id"], dave["user_id"], "downvote")
+
+        repos.users.delete_cascade(bob["user_id"], bob.get("_id"))
+
+        out = {}
+        for key, cid in (("up", c_up["id"]), ("down", c_down["id"]), ("multi", c_multi["id"])):
+            doc = repos.comments.get_by_id(cid)
+            assert doc is not None
+            out[key] = (
+                doc["score"],
+                len(doc.get("upvoted_by", [])),
+                len(doc.get("downvoted_by", [])),
+                bob["user_id"] in doc.get("upvoted_by", []),
+                bob["user_id"] in doc.get("downvoted_by", []),
+            )
+        return out
+
+    mongo_out = _run_scenario(mongo_repos, f"mg_{uuid.uuid4().hex[:6]}")
+    mem_out = _run_scenario(mem_repos, f"mem_{uuid.uuid4().hex[:6]}")
+    assert mongo_out == mem_out
+    assert mongo_out["up"] == (0, 0, 0, False, False)
+    assert mongo_out["down"] == (0, 0, 0, False, False)
+    assert mongo_out["multi"] == (0, 1, 1, False, False)
+
+
+def test_mongo_concurrent_voting_and_username_race(mongo_db):
+    """
+    Phase 4.7/4.8 real MongoDB test: concurrent votes keep score exact, and
+    concurrent registrations with the same email local-part never raise DuplicateKeyError.
+    """
+    repos = build_mongo_repositories(mongo_db)
+    batch = {"batch_year": 2025, "year_of_study": 2, "max_allowed_term": 8}
+
+    # 1. Concurrent username registration race on the same base prefix
+    shared_prefix = f"race_{uuid.uuid4().hex[:6]}"
+    reg_barrier = threading.Barrier(4)
+
+    def _register_worker(idx: int):
+        reg_barrier.wait()
+        return repos.users.upsert_on_login(
+            sub=f"race_sub_{shared_prefix}_{idx}",
+            email=f"{shared_prefix}@sst.scaler.com",
+            display_name=f"Race Student {idx}",
+            avatar_url=None,
+            batch_info=batch,
+            is_special=False,
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        registered = list(pool.map(_register_worker, range(4)))
+
+    usernames = [u["username"] for u in registered]
+    assert len(set(usernames)) == 4
+
+    # Duplicate username update raises ValueError -> mapped to HTTP 409
+    with pytest.raises(ValueError, match="already taken"):
+        repos.users.update_profile(registered[1]["user_id"], {"username": usernames[0]})
+
+    # 2. Concurrent comment votes keep score == upvotes - downvotes
+    target = repos.comments.create("int-vote-note", registered[0]["user_id"], "Concurrent votes", None, "published", [])
+    vote_barrier = threading.Barrier(4)
+    actions = ["upvote", "upvote", "downvote", "upvote"]
+
+    def _vote_worker(item):
+        uid, act = item
+        vote_barrier.wait()
+        return repos.comments.vote(target["id"], uid, act)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_vote_worker, [(u["user_id"], act) for u, act in zip(registered, actions)]))
+
+    final_doc = repos.comments.get_by_id(target["id"])
+    assert final_doc is not None
+    up_set = set(final_doc.get("upvoted_by", []))
+    down_set = set(final_doc.get("downvoted_by", []))
+    assert up_set.isdisjoint(down_set)
+    assert final_doc["score"] == len(up_set) - len(down_set) == 2
+
+
+def test_mongo_profile_comment_and_quiz_aggregations_and_bootstrap(mongo_db):
+    """
+    Phase 5 real MongoDB test:
+    - Comment and quiz stats run as MongoDB aggregation pipelines matching InMemoryStore parity.
+    - Compound comment index (user_id, status, created_at) exists.
+    - bootstrap_database() preserves edits under $setOnInsert and overwrites when force_overwrite=True.
+    """
+    from api.core.database import bootstrap_database, in_memory_store
+    from api.core.in_memory_store import InMemoryStore
+    from api.repositories.memory import build_in_memory_repositories
+
+    # 1. Compound index present on comments
+    comment_indexes = mongo_db[Collections.COMMENTS].index_information()
+    assert any(
+        idx.get("key") == [("user_id", 1), ("status", 1), ("created_at", -1)]
+        for idx in comment_indexes.values()
+    )
+
+    mongo_repos = build_mongo_repositories(mongo_db)
+    mem_store = InMemoryStore()
+    mem_repos = build_in_memory_repositories(mem_store)
+
+    prefix = f"agg_{uuid.uuid4().hex[:6]}"
+    notes = [
+        {
+            "schema_version": 1,
+            "note_id": f"{prefix}-t1-pub",
+            "term": "Term 1",
+            "term_number": 1,
+            "subject_code": "CS",
+            "topic_title": "Agg T1",
+            "summary": "Public T1",
+            "sections": [],
+            "approval_status": "approved",
+            "last_updated": datetime.now(timezone.utc).isoformat(),
+        },
+        {
+            "schema_version": 1,
+            "note_id": f"{prefix}-t5-pub",
+            "term": "Term 5",
+            "term_number": 5,
+            "subject_code": "ML",
+            "topic_title": "Agg T5",
+            "summary": "Public T5",
+            "sections": [],
+            "approval_status": "approved",
+            "last_updated": datetime.now(timezone.utc).isoformat(),
+        },
+        {
+            "schema_version": 1,
+            "note_id": f"{prefix}-t1-draft",
+            "term": "Term 1",
+            "term_number": 1,
+            "subject_code": "CS",
+            "topic_title": "Agg Draft",
+            "summary": "Draft T1",
+            "sections": [],
+            "approval_status": "draft",
+            "last_updated": datetime.now(timezone.utc).isoformat(),
+        },
+    ]
+    for doc in notes:
+        mongo_repos.notes.create(dict(doc))
+        mem_repos.notes.create(dict(doc))
+
+    batch = {"batch_year": 2025, "year_of_study": 2, "max_allowed_term": 8}
+    mg_user = mongo_repos.users.upsert_on_login(f"{prefix}_sub", f"{prefix}.25bcs1@sst.scaler.com", "Agg Student", None, batch, False)
+    mem_user = mem_repos.users.upsert_on_login(f"{prefix}_sub", f"{prefix}.25bcs1@sst.scaler.com", "Agg Student", None, batch, False)
+    mg_uid = mg_user["user_id"]
+    mem_uid = mem_user["user_id"]
+
+    # Create 6 T1 comments, 2 T5 comments, 1 draft comment, 1 orphan comment, 1 quarantined comment
+    specs = [
+        (f"{prefix}-t1-pub", f"T1-{i}", "published", i, f"2026-10-01T00:00:0{i}+00:00")
+        for i in range(6)
+    ] + [
+        (f"{prefix}-t5-pub", "T5-0", "published", 10, "2026-10-02T00:00:00+00:00"),
+        (f"{prefix}-t5-pub", "T5-1", "published", 5, "2026-10-02T00:00:01+00:00"),
+        (f"{prefix}-t1-draft", "Draft-0", "published", 99, "2026-10-03T00:00:00+00:00"),
+        ("missing-orphan-note", "Orphan-0", "published", 99, "2026-10-03T00:00:01+00:00"),
+        (f"{prefix}-t1-pub", "Quarantined-0", "quarantined", 50, "2026-10-03T00:00:02+00:00"),
+    ]
+    for nid, text, st, sc, ts in specs:
+        mc = mongo_repos.comments.create(nid, mg_uid, text, None, st, [])
+        from bson import ObjectId
+        mongo_db[Collections.COMMENTS].update_one(
+            {"_id": ObjectId(mc["id"])},
+            {"$set": {"score": sc, "created_at": ts}},
+        )
+        ic = mem_repos.comments.create(nid, mem_uid, text, None, st, [])
+        mem_store.comments[ic["id"]]["score"] = sc
+        mem_store.comments[ic["id"]]["created_at"] = ts
+
+    for max_t, elevated in ((4, False), (8, False), (None, True)):
+        mg_tot, mg_up, mg_rec = mongo_repos.comments.get_user_comment_stats(
+            mg_uid, viewer_max_term=max_t, viewer_is_elevated=elevated
+        )
+        mem_tot, mem_up, mem_rec = mem_repos.comments.get_user_comment_stats(
+            mem_uid, viewer_max_term=max_t, viewer_is_elevated=elevated
+        )
+        assert (mg_tot, mg_up) == (mem_tot, mem_up) == (8, sum(range(6)) + 10 + 5)
+        assert len(mg_rec) == len(mem_rec) == 5
+        assert [(r["note_id"], r["content"], r["score"]) for r in mg_rec] == [
+            (r["note_id"], r["content"], r["score"]) for r in mem_rec
+        ]
+
+    # 2. Quiz stats aggregation vs in-memory parity (including legacy document without questions_available/questions_attempted)
+    attempts = [
+        (
+            f"{prefix}-t1-pub",
+            {
+                "user_id": mg_uid,
+                "note_id": f"{prefix}-t1-pub",
+                "is_completed": True,
+                "score": 3,
+                "total_questions": 4,
+                "questions_available": 4,
+                "questions_attempted": 4,
+                "checked_questions": {"q1": True, "q2": True, "q3": True, "q4": True},
+            },
+        ),
+        (
+            f"{prefix}-t5-pub",
+            {
+                "user_id": mg_uid,
+                "note_id": f"{prefix}-t5-pub",
+                "is_completed": False,
+                "score": 1,
+                "total_questions": 5,
+                "checked_questions": {"q1": True, "q2": True},
+            },
+        ),
+    ]
+    for nid, data in attempts:
+        mongo_repos.quizzes.save_attempt(mg_uid, nid, dict(data))
+        mem_store.quiz_attempts[f"{mem_uid}:{nid}"] = {**data, "user_id": mem_uid}
+
+    mg_qstats = mongo_repos.quizzes.get_user_stats(mg_uid)
+    mem_qstats = mem_repos.quizzes.get_user_stats(mem_uid)
+    assert mg_qstats == mem_qstats == {
+        "quizzes_attempted": 2,
+        "quizzes_completed": 1,
+        "total_questions_answered": 6,
+        "questions_available": 9,
+        "questions_attempted": 6,
+        "questions_correct": 4,
+        "total_correct": 4,
+        "accuracy": 67,
+    }
+
+    # 3. bootstrap_database() preserves edits via $setOnInsert and overwrites with force_overwrite=True
+    target_nid = "cn-lecture-01-introduction"
+    had_in_mem = in_memory_store.get_note(target_nid)
+    try:
+        in_memory_store.delete_note(target_nid)
+        summary_1 = bootstrap_database(db=mongo_db, force_overwrite=False)
+        assert summary_1["backend"] == "mongodb"
+        assert summary_1["indexes_created"] is True
+        assert summary_1["notes_seeded"] == 31
+        assert in_memory_store.get_note(target_nid) is None
+
+        orig_doc = mongo_repos.get_by_id(target_nid) if hasattr(mongo_repos, "get_by_id") else mongo_repos.notes.get_by_id(target_nid)
+        assert orig_doc is not None
+        orig_title = orig_doc["topic_title"]
+
+        mongo_db[Collections.NOTES].update_one(
+            {"note_id": target_nid},
+            {"$set": {"topic_title": "Custom Admin Edit"}},
+        )
+        bootstrap_database(db=mongo_db, force_overwrite=False)
+        assert mongo_repos.notes.get_by_id(target_nid)["topic_title"] == "Custom Admin Edit"
+
+        bootstrap_database(db=mongo_db, force_overwrite=True)
+        assert mongo_repos.notes.get_by_id(target_nid)["topic_title"] == orig_title
+    finally:
+        if had_in_mem is not None:
+            in_memory_store.save_note(had_in_mem)
+
+
+

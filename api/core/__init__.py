@@ -25,7 +25,7 @@ from api.core.dependencies import (
     require_note_access,
     require_roles,
 )
-from api.core.rate_limiter import check_rate_limit, get_client_ip
+from api.core.rate_limiter import check_rate_limit, check_rate_limit_async, get_client_ip
 
 __all__ = [
     "settings",
@@ -54,5 +54,6 @@ __all__ = [
     "require_note_access",
     "get_db_or_fail",
     "check_rate_limit",
+    "check_rate_limit_async",
     "get_client_ip"
 ]

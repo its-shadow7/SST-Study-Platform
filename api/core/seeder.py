@@ -1,43 +1,41 @@
-"""Startup note fixture seeder populating InMemoryStore and MongoDB Atlas."""
+"""Note fixture loader and separated InMemoryStore / MongoDB Atlas seeders."""
 import json
 import logging
 import re
+import threading
 from pathlib import Path
+from typing import List, Optional
 
 from api.core.collections import Collections
-from api.core.in_memory_store import in_memory_store
+from api.core.in_memory_store import InMemoryStore, in_memory_store
 
 logger = logging.getLogger("api.core.seeder")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 FIXTURES_DIR = PROJECT_ROOT / "content" / "fixtures"
 
+_seed_lock = threading.Lock()
 
-def seed_initial_notes(db=None) -> int:
-    """
-    Scans content/fixtures/**/*.json for all lecture notes.
-    Seeds notes into in_memory_store (always, so offline dev has all notes immediately).
-    If db is provided (MongoDB Atlas connected), performs UpdateOne upserts using
-    $setOnInsert so existing database edits are preserved.
-    Returns the total count of fixtures processed.
-    """
+
+def load_fixture_notes() -> List[dict]:
+    """Reads and normalizes all JSON lecture note fixtures under content/fixtures/."""
     if not FIXTURES_DIR.exists():
         logger.warning("Fixtures directory %s does not exist.", FIXTURES_DIR)
-        return 0
+        return []
 
-    fixture_files = list(FIXTURES_DIR.glob("**/*.json"))
+    fixture_files = sorted(FIXTURES_DIR.glob("**/*.json"))
     if not fixture_files:
         logger.warning("No JSON fixtures found to seed.")
-        return 0
+        return []
 
-    operations = []
-    loaded_count = 0
-
+    notes: List[dict] = []
     for fpath in fixture_files:
         try:
             with open(fpath, "r", encoding="utf-8") as f:
                 note_data = json.load(f)
 
+            if not isinstance(note_data, dict):
+                continue
             note_id = note_data.get("note_id")
             if not note_id:
                 continue
@@ -49,31 +47,73 @@ def seed_initial_notes(db=None) -> int:
 
             note_data.setdefault("schema_version", 1)
             note_data.setdefault("approval_status", "approved")
-
-            in_memory_store.save_note(note_data)
-            loaded_count += 1
-
-            if db is not None:
-                from pymongo import UpdateOne
-                operations.append(
-                    UpdateOne(
-                        {"note_id": note_id},
-                        {"$setOnInsert": note_data},
-                        upsert=True,
-                    )
-                )
+            notes.append(note_data)
         except Exception as exc:
             logger.error("Error parsing fixture %s: %s", fpath, exc)
 
-    if db is not None and operations:
-        try:
-            res = db[Collections.NOTES].bulk_write(operations, ordered=False)
-            logger.info(
-                "[Seeder] MongoDB Atlas notes seeded: %d new notes inserted.",
-                res.upserted_count,
-            )
-        except Exception as exc:
-            logger.error("[Seeder] MongoDB notes bulk_write failed: %s", exc)
+    return notes
 
-    logger.info("[Seeder] Seeded %d lecture notes into InMemoryStore.", loaded_count)
-    return loaded_count
+
+def seed_in_memory_notes(store: Optional[InMemoryStore] = None) -> int:
+    """Seeds normalized fixture notes exclusively into the given InMemoryStore."""
+    target_store = store or in_memory_store
+    notes = load_fixture_notes()
+    for note_data in notes:
+        target_store.save_note(dict(note_data))
+    target_store._fixtures_seeded = True
+    logger.info("[Seeder] Seeded %d lecture notes into InMemoryStore.", len(notes))
+    return len(notes)
+
+
+def ensure_in_memory_seeded(store: Optional[InMemoryStore] = None) -> int:
+    """Lazily seeds an InMemoryStore once for local development or in-memory tests."""
+    target_store = store or in_memory_store
+    if getattr(target_store, "_fixtures_seeded", False):
+        return len(target_store.notes)
+    with _seed_lock:
+        if getattr(target_store, "_fixtures_seeded", False):
+            return len(target_store.notes)
+        return seed_in_memory_notes(target_store)
+
+
+def seed_mongo_notes(db, force_overwrite: bool = False) -> int:
+    """
+    Seeds normalized fixture notes exclusively into MongoDB Atlas without mutating
+    the process-local InMemoryStore. Preserves existing MongoDB edits by default
+    via $setOnInsert unless force_overwrite=True.
+    """
+    notes = load_fixture_notes()
+    if not notes:
+        return 0
+
+    from pymongo import UpdateOne
+
+    operations = [
+        UpdateOne(
+            {"note_id": note_data["note_id"]},
+            {"$set": dict(note_data)} if force_overwrite else {"$setOnInsert": dict(note_data)},
+            upsert=True,
+        )
+        for note_data in notes
+    ]
+    try:
+        res = db[Collections.NOTES].bulk_write(operations, ordered=False)
+        logger.info(
+            "[Seeder] MongoDB notes seeded: %d processed (%d inserted, %d modified).",
+            len(operations),
+            res.upserted_count,
+            res.modified_count,
+        )
+    except Exception as exc:
+        logger.error("[Seeder] MongoDB notes bulk_write failed: %s", exc)
+    return len(notes)
+
+
+def seed_initial_notes(db=None, force_overwrite: bool = False) -> int:
+    """
+    Seeds fixture notes into MongoDB when `db` is provided, or into the local
+    InMemoryStore when `db` is None. Never writes MongoDB data into memory or vice versa.
+    """
+    if db is not None:
+        return seed_mongo_notes(db, force_overwrite=force_overwrite)
+    return seed_in_memory_notes(in_memory_store)

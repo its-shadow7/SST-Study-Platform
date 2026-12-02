@@ -1,7 +1,7 @@
 import logging
-import re
-from typing import List
+from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.concurrency import run_in_threadpool
 
 from api.core.config import settings
 from api.core.dependencies import get_current_student, require_note_access
@@ -27,21 +27,14 @@ router = APIRouter(tags=["comments"])
 
 def sanitize_comment_content(raw_text: str) -> str:
     """
-    Sanitizes comment text to prevent stored XSS and HTML injection.
-    Disallows raw HTML tags completely and strips dangerous link protocols.
+    Preserves submitted Markdown, math, and angle-bracket code expressions (e.g. C++
+    generics or comparison operators) while removing null bytes and enforcing the
+    maximum comment length. XSS protection is enforced by the frontend Markdown AST
+    sanitization pipeline (rehype-sanitize without rehype-raw).
     """
     if not raw_text:
         return ""
-    cleaned = raw_text.replace("\x00", "")
-    cleaned = re.sub(
-        r"<\s*(?:script|style|iframe|object|embed)[^>]*>.*?<\s*/\s*(?:script|style|iframe|object|embed)\s*>",
-        "",
-        cleaned,
-        flags=re.DOTALL | re.IGNORECASE,
-    )
-    cleaned = re.sub(r"<[^>]*>", "", cleaned)
-    cleaned = re.sub(r"(?i)\b(?:javascript|vbscript|data)\s*:", "", cleaned)
-    return cleaned.strip()[:1000]
+    return raw_text.replace("\x00", "").strip()[:1000]
 
 
 async def check_comment_rate_limit(user_id: str) -> None:
@@ -65,48 +58,39 @@ check_openai_moderation = check_content_safety
 
 
 @router.get("/api/notes/{note_id}/comments", response_model=CommentListResponse)
-async def get_comments_for_note(
+def get_comments_for_note(
     note_id: str,
     sort: str = Query("top", pattern="^(newest|top)$"),
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
+    """Synchronous handler (threadpool): lists comments for an accessible note."""
     note = require_note_access(note_id, user, repos)
     raw_comments = repos.comments.list_for_note(note["note_id"], sort=sort)
     comments = [CommentDocument(**c) for c in raw_comments]
     return CommentListResponse(comments=comments, total=len(comments))
 
 
-@router.post(
-    "/api/notes/{note_id}/comments",
-    response_model=CommentDocument,
-    status_code=status.HTTP_201_CREATED,
-)
-async def create_comment(
-    note_id: str,
-    payload: CreateCommentRequest,
+def _validate_comment_request(
     request: Request,
-    user: dict = Depends(get_current_student),
-    repos: RepositoryBundle = Depends(get_repositories),
-):
-    validate_csrf(request)
-    note = require_note_access(note_id, user, repos)
-    clean_note_id = note["note_id"]
+    note_id: str,
+    user: dict,
+    repos: RepositoryBundle,
+) -> dict:
+    validate_csrf(request, expected_sub=user.get("google_sub_id"))
+    return require_note_access(note_id, user, repos)
+
+
+def _persist_comment_and_notify(
+    repos: RepositoryBundle,
+    clean_note_id: str,
+    user: dict,
+    cleaned_content: str,
+    comment_status: str,
+    flagged_reasons: List[str],
+    clean_parent_id: Optional[str],
+) -> dict:
     user_id = user["user_id"]
-
-    await check_comment_rate_limit(user_id)
-
-    cleaned_content = sanitize_comment_content(payload.content)
-    if not cleaned_content:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Comment content cannot be empty after sanitization.",
-        )
-
-    flagged_reasons = await check_content_safety(cleaned_content)
-    comment_status = "quarantined" if flagged_reasons else "published"
-    clean_parent_id = payload.parent_id.strip() if payload.parent_id else None
-
     parent = None
     if clean_parent_id:
         parent = repos.comments.get_by_id(clean_parent_id)
@@ -139,6 +123,53 @@ async def create_comment(
             message=f"@{user.get('username', 'Student')} replied to your comment on '{clean_note_id}'.",
             link=f"/read/{clean_note_id}?commentId={comment_id}#comment-{comment_id}",
         )
+    return created
+
+
+@router.post(
+    "/api/notes/{note_id}/comments",
+    response_model=CommentDocument,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_comment(
+    note_id: str,
+    payload: CreateCommentRequest,
+    request: Request,
+    user: dict = Depends(get_current_student),
+    repos: RepositoryBundle = Depends(get_repositories),
+):
+    """
+    Async handler: validates CSRF/note access via run_in_threadpool, awaits async
+    rate limit and moderation providers, and persists the comment via run_in_threadpool.
+    """
+    note = await run_in_threadpool(_validate_comment_request, request, note_id, user, repos)
+    clean_note_id = note["note_id"]
+    user_id = user["user_id"]
+
+    await check_comment_rate_limit(user_id)
+
+    cleaned_content = sanitize_comment_content(payload.content)
+    if not cleaned_content:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Comment content cannot be empty after sanitization.",
+        )
+
+    flagged_reasons = await check_content_safety(cleaned_content)
+    comment_status = "quarantined" if flagged_reasons else "published"
+    clean_parent_id = payload.parent_id.strip() if payload.parent_id else None
+
+    created = await run_in_threadpool(
+        _persist_comment_and_notify,
+        repos,
+        clean_note_id,
+        user,
+        cleaned_content,
+        comment_status,
+        flagged_reasons,
+        clean_parent_id,
+    )
+    comment_id = created["id"]
 
     return CommentDocument(
         id=comment_id,
@@ -160,16 +191,13 @@ async def create_comment(
     )
 
 
-@router.post("/api/comments/{comment_id}/vote", response_model=VoteCommentResponse)
-async def vote_comment(
-    comment_id: str,
-    payload: VoteCommentRequest,
-    request: Request,
-    user: dict = Depends(get_current_student),
-    repos: RepositoryBundle = Depends(get_repositories),
-):
-    validate_csrf(request)
-    clean_id = comment_id.strip()
+def _vote_comment_sync(
+    clean_id: str,
+    action: str,
+    user: dict,
+    repos: RepositoryBundle,
+) -> VoteCommentResponse:
+    """Synchronous DB read/access check/vote mutation executed in threadpool."""
     target = repos.comments.get_by_id(clean_id)
     if not target:
         raise HTTPException(
@@ -179,7 +207,7 @@ async def vote_comment(
     if target.get("note_id"):
         require_note_access(target["note_id"], user, repos)
 
-    res = repos.comments.vote(clean_id, user["user_id"], payload.action)
+    res = repos.comments.vote(clean_id, user["user_id"], action)
     if res is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -189,14 +217,42 @@ async def vote_comment(
     return VoteCommentResponse(id=clean_id, score=final_score, user_vote=user_vote)
 
 
+@router.post("/api/comments/{comment_id}/vote", response_model=VoteCommentResponse)
+async def vote_comment(
+    comment_id: str,
+    payload: VoteCommentRequest,
+    request: Request,
+    user: dict = Depends(get_current_student),
+    repos: RepositoryBundle = Depends(get_repositories),
+):
+    """Async handler: validates CSRF & DB vote via threadpool and enforces vote rate limit."""
+    await run_in_threadpool(validate_csrf, request, expected_sub=user.get("google_sub_id"))
+    max_requests = getattr(settings, "RATE_LIMIT_COMMENT_VOTE_MAX", 60)
+    window_seconds = getattr(settings, "RATE_LIMIT_COMMENT_VOTE_WINDOW", 60)
+    await enforce_rate_limit(
+        limiter_key=f"rate_limit:comment_vote:{user['user_id']}",
+        max_requests=max_requests,
+        window_seconds=window_seconds,
+        detail=f"Too Many Requests: Maximum {max_requests} comment votes per minute allowed.",
+    )
+    return await run_in_threadpool(
+        _vote_comment_sync,
+        comment_id.strip(),
+        payload.action,
+        user,
+        repos,
+    )
+
+
 @router.delete("/api/comments/{comment_id}", response_model=DeleteCommentResponse)
-async def delete_comment(
+def delete_comment(
     comment_id: str,
     request: Request,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    validate_csrf(request)
+    """Synchronous handler (threadpool): deletes or redacts a comment."""
+    validate_csrf(request, expected_sub=user.get("google_sub_id"))
     clean_id = comment_id.strip()
     is_privileged = user.get("role") in ("admin", "moderator")
 
@@ -226,16 +282,13 @@ async def delete_comment(
     return DeleteCommentResponse(status=del_status, id=clean_id)
 
 
-@router.post("/api/comments/{comment_id}/report", response_model=ReportCommentResponse)
-async def report_comment(
-    comment_id: str,
-    payload: ReportCommentRequest,
-    request: Request,
-    user: dict = Depends(get_current_student),
-    repos: RepositoryBundle = Depends(get_repositories),
-):
-    validate_csrf(request)
-    clean_id = comment_id.strip()
+def _report_comment_sync(
+    clean_id: str,
+    raw_reason: str,
+    user: dict,
+    repos: RepositoryBundle,
+) -> ReportCommentResponse:
+    """Synchronous DB read/access check/report persistence executed in threadpool."""
     target = repos.comments.get_by_id(clean_id)
     if not target:
         raise HTTPException(
@@ -245,7 +298,7 @@ async def report_comment(
     if target.get("note_id"):
         require_note_access(target["note_id"], user, repos)
 
-    reason = payload.reason.strip()
+    reason = raw_reason.strip()
     if not reason:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -301,4 +354,31 @@ async def report_comment(
         ),
         status=final_status,
         id=clean_id,
+    )
+
+
+@router.post("/api/comments/{comment_id}/report", response_model=ReportCommentResponse)
+async def report_comment(
+    comment_id: str,
+    payload: ReportCommentRequest,
+    request: Request,
+    user: dict = Depends(get_current_student),
+    repos: RepositoryBundle = Depends(get_repositories),
+):
+    """Async handler: validates CSRF & DB report via threadpool and enforces report rate limit."""
+    await run_in_threadpool(validate_csrf, request, expected_sub=user.get("google_sub_id"))
+    max_requests = getattr(settings, "RATE_LIMIT_COMMENT_REPORT_MAX", 10)
+    window_seconds = getattr(settings, "RATE_LIMIT_COMMENT_REPORT_WINDOW", 60)
+    await enforce_rate_limit(
+        limiter_key=f"rate_limit:comment_report:{user['user_id']}",
+        max_requests=max_requests,
+        window_seconds=window_seconds,
+        detail=f"Too Many Requests: Maximum {max_requests} comment reports per minute allowed.",
+    )
+    return await run_in_threadpool(
+        _report_comment_sync,
+        comment_id.strip(),
+        payload.reason,
+        user,
+        repos,
     )

@@ -418,4 +418,68 @@ describe('Frontend Component Acceptance Suite', () => {
     delete (window as any).google;
     _resetGoogleSignInStateForTest();
   });
+
+  // 9. Comment Markdown/Code/Math Preservation & XSS Sanitization
+  it('preserves C++ generics, Markdown, and math while neutralizing scripts, event handlers, and unsafe URLs', async () => {
+    const { CommentSection } = await import('@/components/CommentSection');
+    vi.spyOn(api, 'get').mockResolvedValue({
+      comments: [
+        {
+          id: 'cmt-sec-1',
+          note_id: 'cn-lecture-01-introduction',
+          user_id: 'user_other',
+          content: [
+            '**Complexity tip**: Use `std::map<string, vector<int>>` when `a < b && b > c` (and check $x^2 + y^2 = z^2$).',
+            '',
+            '```cpp',
+            'vector<int> dp(10, 0);',
+            'if (a < b && b > c) dp[0] = 1;',
+            '```',
+            '',
+            '<script>window.__xss_ran = true;</script>',
+            '<img src=x onerror="window.__xss_ran=true" />',
+            '<svg onload="window.__xss_ran=true"></svg>',
+            '',
+            '[Bad JS](javascript:alert(1)) [Bad Data](data:text/html,<script>alert(1)</script>) [Safe Docs](https://scaler.com/docs)',
+          ].join('\n'),
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          username: 'student_cpp',
+          avatar_url: null,
+          score: 3,
+          upvoted_by: [],
+          downvoted_by: [],
+          parent_id: null,
+        },
+      ],
+      total: 1,
+    });
+
+    const { container } = render(<CommentSection noteId="cn-lecture-01-introduction" />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/@student_cpp/)).toBeDefined();
+    });
+
+    const text = container.textContent || '';
+    expect(text).toContain('Complexity tip');
+    expect(text).toContain('std::map<string, vector<int>>');
+    expect(text).toContain('a < b && b > c');
+    expect(text).toContain('vector<int> dp(10, 0);');
+    expect(container.querySelector('strong')?.textContent).toBe('Complexity tip');
+    expect(container.querySelector('.katex')).not.toBeNull();
+
+    // Script / HTML event handlers must remain inert
+    expect(container.querySelector('script')).toBeNull();
+    expect(container.querySelector('[onerror]')).toBeNull();
+    expect(container.querySelector('img')).toBeNull();
+    expect((window as any).__xss_ran).toBeUndefined();
+
+    // Only the safe HTTPS link renders an active anchor; javascript: and data: links are neutralized
+    const anchors = Array.from(container.querySelectorAll('a'));
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0].getAttribute('href')).toBe('https://scaler.com/docs');
+    expect(anchors.some((a) => (a.getAttribute('href') || '').startsWith('javascript:'))).toBe(false);
+    expect(anchors.some((a) => (a.getAttribute('href') || '').startsWith('data:'))).toBe(false);
+  });
 });

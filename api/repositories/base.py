@@ -92,6 +92,8 @@ class CommentsRepository(Protocol):
         user_id: str,
         accessible_note_ids: Optional[Set[str]] = None,
         published_note_ids: Optional[Set[str]] = None,
+        viewer_max_term: Optional[int] = None,
+        viewer_is_elevated: bool = False,
     ) -> Tuple[int, int, List[dict]]: ...
 
 

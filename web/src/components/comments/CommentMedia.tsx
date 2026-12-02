@@ -64,17 +64,30 @@ export const CommentCodeBlock: React.FC<{ language: string; value: string }> = (
   );
 };
 
+export function isSafeHttpsUrl(url?: string | null): url is string {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
 export const CommentAvatar: React.FC<{ avatarUrl?: string | null; name?: string | null }> = ({
   avatarUrl,
   name,
 }) => {
   const [imageError, setImageError] = useState(false);
   const initial = (name || 'S').charAt(0).toUpperCase();
+  const safeAvatarUrl = isSafeHttpsUrl(avatarUrl) ? avatarUrl.trim() : null;
 
-  if (avatarUrl && !imageError) {
+  if (safeAvatarUrl && !imageError) {
     return (
       <img
-        src={avatarUrl}
+        src={safeAvatarUrl}
         alt={name || 'Author avatar'}
         onError={() => setImageError(true)}
         className="w-8 h-8 rounded-full object-cover ring-1 ring-white/10 flex-shrink-0"

@@ -1,8 +1,8 @@
 """MongoDB notes and bookmarks repository implementations."""
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from pymongo.errors import DuplicateKeyError
 
-from api.core.database import in_memory_store
 from api.repositories.collections import Collections
 from api.schemas.note import extract_term_number
 
@@ -59,37 +59,24 @@ class _MongoNotesRepo:
                 doc["term_number"] = extract_term_number(doc.get("term", ""))
             notes_list.append(doc)
 
-        seen = {n["note_id"] for n in notes_list}
-        for item in in_memory_store.list_notes(
-            max_allowed_term=max_allowed_term,
-            include_drafts=include_drafts,
-        ):
-            if item["note_id"] not in seen:
-                notes_list.append(item)
-
         return notes_list
 
     def get_by_id(self, note_id: str) -> Optional[dict]:
-        doc = self._col.find_one({"note_id": note_id}, {"_id": 0})
-        if doc:
-            return doc
-        fallback = in_memory_store.get_note(note_id)
-        return dict(fallback) if fallback else None
+        return self._col.find_one({"note_id": note_id}, {"_id": 0})
 
     def exists(self, note_id: str) -> bool:
-        return (
-            self._col.count_documents({"note_id": note_id}) > 0
-            or in_memory_store.get_note(note_id) is not None
-        )
+        return self._col.count_documents({"note_id": note_id}, limit=1) > 0
 
     def create(self, note_data: dict) -> dict:
         note_id = note_data["note_id"]
         if self._col.find_one({"note_id": note_id}):
             raise KeyError(note_id)
         payload = dict(note_data)
-        self._col.insert_one(payload)
+        try:
+            self._col.insert_one(payload)
+        except DuplicateKeyError:
+            raise KeyError(note_id)
         payload.pop("_id", None)
-        in_memory_store.save_note(dict(payload))
         return payload
 
     def upsert(self, note_id: str, note_data: dict) -> dict:
@@ -97,10 +84,8 @@ class _MongoNotesRepo:
         payload["note_id"] = note_id
         self._col.update_one({"note_id": note_id}, {"$set": payload}, upsert=True)
         payload.pop("_id", None)
-        in_memory_store.save_note(dict(payload))
         return payload
 
     def delete(self, note_id: str) -> bool:
         res = self._col.delete_one({"note_id": note_id})
-        mem_deleted = in_memory_store.delete_note(note_id)
-        return res.deleted_count > 0 or mem_deleted
+        return res.deleted_count > 0

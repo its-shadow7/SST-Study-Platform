@@ -1,32 +1,23 @@
 """
 Database cleanup script for SST Study Platform.
-Safely removes all mock/test comments, test users, test sessions, notifications,
-and moderation audit records from MongoDB Atlas while strictly preserving 'acca3402'.
+Removes non-preserved user accounts, sessions, comments, moderation audit logs,
+and notifications from MongoDB Atlas while preserving any accounts configured
+in SPECIAL_EMAILS.
 """
 
 import os
 import sys
 
-# Auto-detect and switch to the installed project Python if run with an unconfigured interpreter
 try:
-    import pymongo
-    from dotenv import load_dotenv
-except ImportError:
-    import subprocess
-    target_pythons = [
-        r"C:\Users\Surya Rawat\AppData\Local\Programs\Python\Python312\python.exe",
-        "python",
-        "py -3.12"
-    ]
-    for py_bin in target_pythons:
-        if py_bin != sys.executable:
-            try:
-                check = subprocess.run([py_bin, "-c", "import pymongo, dotenv"], capture_output=True, text=True)
-                if check.returncode == 0:
-                    res = subprocess.run([py_bin, __file__] + sys.argv[1:])
-                    sys.exit(res.returncode)
-            except Exception:
-                continue
+    import pymongo  # noqa: F401
+    from dotenv import load_dotenv  # noqa: F401
+except ImportError as exc:
+    print(
+        f"[ERROR] Missing required backend dependencies for '{sys.executable}': {exc}\n"
+        f"Install them with: {sys.executable} -m pip install -r api/requirements.txt",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 # Add project root to sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

@@ -8,6 +8,7 @@
     "dev": "node scripts/dev.js",
     "dev:api": "uvicorn api.index:app --reload --port 8000",
     "dev:web": "npm --prefix web run dev",
+    "bootstrap": "python scripts/seed_db.py",
     "seed": "python scripts/seed_db.py",
     "clean:db": "python scripts/clean_db.py",
     "set:role": "python scripts/set_role.py",

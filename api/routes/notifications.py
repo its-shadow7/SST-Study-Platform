@@ -12,11 +12,11 @@ router = APIRouter(prefix="/api/notifications", tags=["notifications"])
 
 
 @router.get("", response_model=NotificationListResponse)
-async def get_user_notifications(
+def get_user_notifications(
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Retrieves the latest 20 notifications for the authenticated student and unread count."""
+    """Synchronous handler (threadpool): retrieves latest 20 notifications and unread count."""
     raw_items, unread_count = repos.notifications.list_for_user(user["user_id"], limit=20)
     return NotificationListResponse(
         notifications=[NotificationItem(**n) for n in raw_items],
@@ -25,13 +25,14 @@ async def get_user_notifications(
 
 
 @router.patch("/{notif_id}/read")
-async def mark_notification_as_read(
+def mark_notification_as_read(
     notif_id: str,
     request: Request,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    validate_csrf(request)
+    """Synchronous handler (threadpool): marks a notification as read."""
+    validate_csrf(request, expected_sub=user.get("google_sub_id"))
     clean_id = notif_id.strip()
     if not repos.notifications.mark_read(clean_id, user["user_id"]):
         raise HTTPException(
@@ -42,11 +43,12 @@ async def mark_notification_as_read(
 
 
 @router.post("/mark-all-read")
-async def mark_all_notifications_read(
+def mark_all_notifications_read(
     request: Request,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    validate_csrf(request)
+    """Synchronous handler (threadpool): marks all user notifications as read."""
+    validate_csrf(request, expected_sub=user.get("google_sub_id"))
     count = repos.notifications.mark_all_read(user["user_id"])
     return {"success": True, "marked_count": count}

@@ -13,6 +13,7 @@ import {
 import { PublicUserProfile } from '@/types/note';
 import { fetchPublicUserProfile } from '@/services/userService';
 import { RoleBadge } from './RoleBadge';
+import { isSafeHttpsUrl } from '@/components/comments/CommentMedia';
 
 export type { PublicUserProfile };
 
@@ -84,7 +85,7 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
           {/* Avatar & Header row */}
           <div className="flex items-end justify-between -mt-10">
             <div className="w-16 h-16 rounded-xl bg-white dark:bg-zinc-900 border-2 border-white dark:border-white/20 overflow-hidden shadow-lg flex items-center justify-center text-xl font-bold text-zinc-800 dark:text-zinc-100 shrink-0">
-              {profile?.avatar_url ? (
+              {isSafeHttpsUrl(profile?.avatar_url) ? (
                 <img
                   src={profile.avatar_url}
                   alt={profile.display_name}

@@ -3,6 +3,8 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
+import rehypeSanitize from 'rehype-sanitize';
+import { commentSanitizeSchema, isSafeCommentHref } from './commentSanitize';
 import {
   Send,
   Trash2,
@@ -134,16 +136,25 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
           ) : (
             <ReactMarkdown
               remarkPlugins={[remarkGfm, remarkMath]}
-              rehypePlugins={[[rehypeKatex, { trust: false }]]}
+              rehypePlugins={[
+                [rehypeSanitize, commentSanitizeSchema],
+                [rehypeKatex, { trust: false }],
+              ]}
               components={{
-                a: ({ ...props }) => (
-                  <a
-                    {...props}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-blue-600 dark:text-blue-400 hover:underline underline-offset-2"
-                  />
-                ),
+                a: ({ href, children, ...props }) =>
+                  isSafeCommentHref(href) ? (
+                    <a
+                      {...props}
+                      href={href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-blue-600 dark:text-blue-400 hover:underline underline-offset-2"
+                    >
+                      {children}
+                    </a>
+                  ) : (
+                    <span className="text-zinc-500 dark:text-zinc-400">{children}</span>
+                  ),
                 code({ node, inline, className, children, ...props }: any) {
                   const match = /language-(\w+)/.exec(className || '');
                   const codeString = String(children).replace(/\n$/, '');

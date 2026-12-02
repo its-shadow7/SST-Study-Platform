@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { RoleBadge } from '@/components/RoleBadge';
+import { isSafeHttpsUrl } from '@/components/comments/CommentMedia';
 import { PublicUserProfile } from '@/types/note';
 import { fetchPublicUserProfile } from '@/services/userService';
 
@@ -92,7 +93,7 @@ export const ProfilePage: React.FC = () => {
               {/* Avatar row with Action Button */}
               <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 -mt-12">
                 <div className="w-20 h-20 rounded-2xl bg-white dark:bg-zinc-900 border-2 border-white dark:border-white/20 overflow-hidden shadow-lg flex items-center justify-center text-2xl font-bold text-zinc-800 dark:text-zinc-100 shrink-0">
-                  {profile.avatar_url ? (
+                  {isSafeHttpsUrl(profile.avatar_url) ? (
                     <img
                       src={profile.avatar_url}
                       alt={profile.display_name}

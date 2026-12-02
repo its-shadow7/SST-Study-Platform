@@ -356,3 +356,346 @@ def test_readiness_probe_and_request_id_propagation(monkeypatch):
     assert ready_prod.status_code == 200
     assert ready_prod.json()["status"] == "ready"
     assert ready_prod.json()["checks"] == {"mongodb": "ok", "redis": "ok"}
+
+
+def test_slow_sync_dependency_does_not_block_async_event_loop(monkeypatch):
+    """
+    Phase 2 regression: synchronous dependencies and routes (e.g. get_current_student,
+    list_notes) run in the worker threadpool so a slow synchronous DB lookup never
+    blocks unrelated asynchronous requests on the event loop.
+    """
+    import inspect
+    import threading
+    import httpx
+    from api.core.dependencies import get_current_student, require_moderator
+    from api.core.in_memory_store import InMemoryStore
+    from api.core.seeder import seed_in_memory_notes
+    from api.index import readiness_check
+    from api.repositories import RepositoryBundle, get_repositories
+    from api.repositories.memory import build_in_memory_repositories
+    from api.routes.auth import get_me, login_google, refresh_session
+    from api.routes.comments import create_comment
+    from api.routes.notes import list_notes
+    from api.routes.scratchpad import save_scratchpad
+
+    assert not inspect.iscoroutinefunction(get_current_student)
+    assert not inspect.iscoroutinefunction(require_moderator)
+    assert not inspect.iscoroutinefunction(list_notes)
+    assert not inspect.iscoroutinefunction(get_me)
+    assert inspect.iscoroutinefunction(login_google)
+    assert inspect.iscoroutinefunction(refresh_session)
+    assert inspect.iscoroutinefunction(create_comment)
+    assert inspect.iscoroutinefunction(save_scratchpad)
+    assert inspect.iscoroutinefunction(readiness_check)
+
+    store = InMemoryStore()
+    seed_in_memory_notes(store)
+    store.upsert_user(
+        google_sub="conc_loop_sub",
+        email="loop.25bcs100@sst.scaler.com",
+        display_name="Loop Tester",
+    )
+    real_bundle = build_in_memory_repositories(store)
+
+    entered_db = threading.Event()
+    release_db = threading.Event()
+
+    class _SlowUsersWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def get_by_sub(self, google_sub: str):
+            entered_db.set()
+            assert release_db.wait(timeout=2.0), "Event loop was blocked; async task could not release slow sync worker"
+            return self._inner.get_by_sub(google_sub)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    slow_bundle = RepositoryBundle(
+        users=_SlowUsersWrapper(real_bundle.users),
+        bookmarks=real_bundle.bookmarks,
+        notes=real_bundle.notes,
+        comments=real_bundle.comments,
+        notifications=real_bundle.notifications,
+        quizzes=real_bundle.quizzes,
+        scratchpads=real_bundle.scratchpads,
+    )
+
+    token = create_access_jwt(sub="conc_loop_sub", email="loop.25bcs100@sst.scaler.com")
+    monkeypatch.setattr("api.core.dependencies.get_repositories", lambda: slow_bundle)
+    app.dependency_overrides[get_repositories] = lambda: slow_bundle
+    try:
+        async def _exercise():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://testserver",
+                cookies={"access_token": token},
+            ) as async_client:
+                slow_task = asyncio.create_task(async_client.get("/api/notes"))
+                for _ in range(200):
+                    if entered_db.is_set():
+                        break
+                    await asyncio.sleep(0.005)
+                assert entered_db.is_set()
+
+                # While get_current_student is actively blocked in the threadpool,
+                # unrelated async endpoints must still execute immediately on the event loop.
+                health_resp, cfg_resp = await asyncio.gather(
+                    async_client.get("/api/health"),
+                    async_client.get("/api/curriculum/config"),
+                )
+                assert health_resp.status_code == 200
+                assert cfg_resp.status_code == 200
+
+                release_db.set()
+                slow_resp = await slow_task
+                assert slow_resp.status_code == 200
+                assert len(slow_resp.json()) >= 1
+
+        asyncio.run(_exercise())
+    finally:
+        release_db.set()
+        app.dependency_overrides.pop(get_repositories, None)
+
+
+def test_single_authoritative_csrf_store_and_subject_binding(monkeypatch):
+    """
+    Phase 3 regression: CSRF tokens use one authoritative backend (Upstash -> MongoDB -> dev memory),
+    fail closed with 503 when the selected backend is unavailable, and never skip subject binding.
+    """
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    from api.core import security
+    from api.core.collections import Collections
+
+    security._csrf_store.clear()
+    mongo_docs = {}
+
+    class _FakeCsrfCol:
+        def update_one(self, query, update, upsert=False):
+            mongo_docs[query["token"]] = dict(update["$set"])
+
+        def find_one(self, query):
+            return mongo_docs.get(query["token"])
+
+        def delete_one(self, query):
+            mongo_docs.pop(query["token"], None)
+
+    fake_db = {Collections.CSRF_TOKENS: _FakeCsrfCol()}
+    monkeypatch.setattr(security, "_get_csrf_mongo_db", lambda: fake_db)
+
+    def _make_req(csrf_tok: str) -> Request:
+        return Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/bookmarks/x",
+                "headers": [(b"x-csrf-token", csrf_tok.encode("ascii"))],
+            }
+        )
+
+    # 1. Upstash authoritative: no memory/mongo mirror; fail-closed 503 on outage
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "https://mock-redis.upstash.io")
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "mock-token")
+    redis_map = {}
+
+    def fake_upstash_sync(cmd, timeout=3.0):
+        op = cmd[0]
+        if op == "SET":
+            redis_map[cmd[1]] = cmd[2]
+            return "OK"
+        if op == "GET":
+            return redis_map.get(cmd[1])
+        if op == "DEL":
+            return 1 if redis_map.pop(cmd[1], None) is not None else 0
+        return None
+
+    monkeypatch.setattr(security, "post_upstash_command_sync", fake_upstash_sync)
+    tok = security.generate_csrf_token(sub="sub_alice")
+    assert tok not in security._csrf_store
+    assert tok not in mongo_docs
+    assert redis_map.get(f"csrf:{tok}") == "sub_alice"
+
+    security.validate_csrf(_make_req(tok), expected_sub="sub_alice")
+
+    # Missing or mismatched caller subject must fail with 403
+    with pytest.raises(HTTPException) as exc_none:
+        security.validate_csrf(_make_req(tok), expected_sub=None)
+    assert exc_none.value.status_code == 403
+
+    with pytest.raises(HTTPException) as exc_empty:
+        security.validate_csrf(_make_req(tok), expected_sub="")
+    assert exc_empty.value.status_code == 403
+
+    with pytest.raises(HTTPException) as exc_bob:
+        security.validate_csrf(_make_req(tok), expected_sub="sub_bob")
+    assert exc_bob.value.status_code == 403
+
+    # Transient Upstash failure raises 503 without falling back to MongoDB or memory
+    def failing_upstash(*args, **kwargs):
+        raise HTTPException(status_code=503, detail="Outage")
+
+    monkeypatch.setattr(security, "post_upstash_command_sync", failing_upstash)
+    with pytest.raises(HTTPException) as exc_503:
+        security.validate_csrf(_make_req(tok), expected_sub="sub_alice")
+    assert exc_503.value.status_code == 503
+
+    # 2. MongoDB authoritative (Upstash unconfigured)
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "")
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "")
+    monkeypatch.setattr(settings, "MONGODB_URI", "mongodb://fake-host/db")
+    mongo_tok = security.generate_csrf_token(sub="sub_mongo")
+    assert mongo_tok not in security._csrf_store
+    assert mongo_tok in mongo_docs
+    security.validate_csrf(_make_req(mongo_tok), expected_sub="sub_mongo")
+    security.invalidate_csrf_token(mongo_tok)
+    assert mongo_tok not in mongo_docs
+
+    # 3. Production with no Upstash and no MongoDB fails closed with 503
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "MONGODB_URI", "")
+    monkeypatch.setattr(security, "_get_csrf_mongo_db", lambda: None)
+    with pytest.raises(HTTPException) as prod_exc:
+        security.generate_csrf_token(sub="sub_prod")
+    assert prod_exc.value.status_code == 503
+
+
+def test_cors_origin_policy_production_vs_development(monkeypatch):
+    """
+    Phase 3 regression: production CORS allows strictly the configured APP_ORIGIN
+    (rejecting localhost and wildcards), while development additionally allows local dev origins.
+    """
+    from api.index import get_cors_allowed_origins
+
+    client = TestClient(app)
+
+    # 1. Production mode: strictly https://study.sst.dev
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "APP_ORIGIN", "https://study.sst.dev/")
+    prod_origins = get_cors_allowed_origins()
+    assert prod_origins == ["https://study.sst.dev"]
+    assert "*" not in prod_origins
+
+    ok_preflight = client.options(
+        "/api/health",
+        headers={
+            "Origin": "https://study.sst.dev",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert ok_preflight.status_code == 200
+    assert ok_preflight.headers.get("access-control-allow-origin") == "https://study.sst.dev"
+    assert ok_preflight.headers.get("access-control-allow-credentials") == "true"
+
+    for disallowed in ("http://localhost:5173", "http://127.0.0.1:5173", "https://evil.example"):
+        bad_pre = client.options(
+            "/api/health",
+            headers={
+                "Origin": disallowed,
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert bad_pre.status_code == 400
+        assert "access-control-allow-origin" not in bad_pre.headers
+
+        bad_get = client.get("/api/health", headers={"Origin": disallowed})
+        assert bad_get.status_code == 200
+        assert "access-control-allow-origin" not in bad_get.headers
+
+    # 2. Development mode: allows configured APP_ORIGIN + localhost origins
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+    monkeypatch.setattr(settings, "APP_ORIGIN", "http://localhost:5173")
+    dev_origins = get_cors_allowed_origins()
+    assert "http://localhost:5173" in dev_origins
+    assert "http://127.0.0.1:5173" in dev_origins
+    assert "http://localhost:3000" in dev_origins
+
+    dev_pre = client.options(
+        "/api/health",
+        headers={
+            "Origin": "http://127.0.0.1:5173",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert dev_pre.status_code == 200
+    assert dev_pre.headers.get("access-control-allow-origin") == "http://127.0.0.1:5173"
+    assert dev_pre.headers.get("access-control-allow-credentials") == "true"
+
+    evil_dev = client.options(
+        "/api/health",
+        headers={
+            "Origin": "https://evil.example",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert evil_dev.status_code == 400
+
+
+def test_production_startup_skips_runtime_seeding_and_index_ddl(monkeypatch):
+    """
+    Phase 5.11: In production, neither get_mongo_db() nor ASGI lifespan(app) performs
+    runtime index DDL or fixture catalogue scanning/seeding.
+    """
+    import pymongo
+    from api.core import database, seeder
+    from api.index import lifespan
+    from scripts.generate_keys import generate_keys
+
+    priv_b64, pub_b64 = generate_keys()
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "JWT_PRIVATE_KEY_B64", priv_b64)
+    monkeypatch.setattr(settings, "JWT_PUBLIC_KEY_B64", pub_b64)
+    monkeypatch.setattr(settings, "MONGODB_URI", "mongodb+srv://user:pass@cluster.example.invalid/db")
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "https://redis.upstash.io")
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "token")
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "client-id.apps.googleusercontent.com")
+    monkeypatch.setattr(settings, "COOKIE_SECURE", True)
+    monkeypatch.setattr(settings, "ALLOW_DEV_MOCK_LOGIN", False)
+    monkeypatch.setattr(settings, "APP_ORIGIN", "https://study.sst.dev")
+
+    calls = {"indexes": 0, "seed_initial": 0, "seed_mongo": 0}
+
+    def fail_indexes(_db):
+        calls["indexes"] += 1
+        raise AssertionError("ensure_mongo_indexes must not run during production runtime/startup")
+
+    def fail_seed_initial(*_args, **_kwargs):
+        calls["seed_initial"] += 1
+        raise AssertionError("seed_initial_notes must not run during production startup")
+
+    def fail_seed_mongo(*_args, **_kwargs):
+        calls["seed_mongo"] += 1
+        raise AssertionError("seed_mongo_notes must not run during production startup")
+
+    monkeypatch.setattr(database, "ensure_mongo_indexes", fail_indexes)
+    monkeypatch.setattr(database, "_ensure_mongo_indexes", fail_indexes)
+    monkeypatch.setattr(seeder, "seed_initial_notes", fail_seed_initial)
+    monkeypatch.setattr(seeder, "seed_mongo_notes", fail_seed_mongo)
+    monkeypatch.setattr("api.index.ensure_mongo_indexes", fail_indexes)
+    monkeypatch.setattr("api.index.seed_initial_notes", fail_seed_initial)
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            self._dbs = {}
+
+        def __getitem__(self, name):
+            return {"_fake_db": name}
+
+    monkeypatch.setattr(database, "_mongo_client", None)
+    monkeypatch.setattr(database, "_mongo_db", None)
+    monkeypatch.setattr(pymongo, "MongoClient", _FakeClient)
+
+    db = database.get_mongo_db()
+    assert db == {"_fake_db": settings.MONGODB_DB_NAME}
+
+    async def _run():
+        async with lifespan(app):
+            pass
+
+    asyncio.run(_run())
+    assert calls == {"indexes": 0, "seed_initial": 0, "seed_mongo": 0}
+
+
+

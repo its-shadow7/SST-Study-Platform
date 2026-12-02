@@ -20,12 +20,12 @@ router = APIRouter(prefix="/api/notes", tags=["Notes"])
 
 
 @router.get("", response_model=List[NoteIndexItem])
-async def list_notes(
+def list_notes(
     include_drafts: bool = Query(False, description="Include draft notes (moderator/admin only)"),
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Returns catalogue index of available course notes filtered by student's active term eligibility."""
+    """Synchronous handler (threadpool): returns term-filtered catalogue index."""
     is_elevated = user.get("role") in ("moderator", "admin")
     can_include_drafts = include_drafts and is_elevated
     max_term = None if is_elevated else get_user_max_allowed_term(user)
@@ -38,25 +38,25 @@ async def list_notes(
 
 
 @router.get("/{note_id}")
-async def get_note_by_id(
+def get_note_by_id(
     note_id: str,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Fetches lecture note by note_id with term, draft, and role-based quiz answer projection."""
+    """Synchronous handler (threadpool): fetches note with term/draft/quiz projection."""
     doc = require_note_access(note_id, user, repos)
     return serialize_note_for_user(doc, user)
 
 
 @router.post("", response_model=NoteDocument, status_code=status.HTTP_201_CREATED)
-async def create_note(
+def create_note(
     request: Request,
     body: NoteUpsertRequest,
     user: dict = Depends(require_moderator),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Creates a new course lecture note directly in the repository."""
-    validate_csrf(request)
+    """Synchronous handler (threadpool): creates a new course lecture note."""
+    validate_csrf(request, expected_sub=user.get("google_sub_id"))
     note_data = body.model_dump()
     note_data["last_updated"] = datetime.now(timezone.utc).isoformat()
     note_data["schema_version"] = 1
@@ -83,15 +83,15 @@ async def create_note(
 
 
 @router.put("/{note_id}", response_model=NoteDocument)
-async def update_note(
+def update_note(
     note_id: str,
     request: Request,
     body: NoteUpsertRequest,
     user: dict = Depends(require_moderator),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Updates or upserts an existing course lecture note."""
-    validate_csrf(request)
+    """Synchronous handler (threadpool): updates or upserts an existing course lecture note."""
+    validate_csrf(request, expected_sub=user.get("google_sub_id"))
     note_data = body.model_dump()
     note_data["note_id"] = note_id
     note_data["last_updated"] = datetime.now(timezone.utc).isoformat()
@@ -111,14 +111,14 @@ async def update_note(
 
 
 @router.delete("/{note_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_note(
+def delete_note(
     note_id: str,
     request: Request,
     user: dict = Depends(require_moderator),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Deletes a course lecture note from the repository."""
-    validate_csrf(request)
+    """Synchronous handler (threadpool): deletes a course lecture note."""
+    validate_csrf(request, expected_sub=user.get("google_sub_id"))
     deleted = repos.notes.delete(note_id)
     if not deleted:
         raise HTTPException(

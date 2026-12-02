@@ -61,7 +61,7 @@ def test_unauthenticated_note_endpoints_rejected(client):
 
 def test_term_access_catalogue_filtering_by_year_of_study(client):
     """
-    Year 1 student (e.g. surya.26bcs10632@sst.scaler.com -> admitted 2026 -> Year 1 -> max_allowed_term=4)
+    Year 1 student (e.g. student.26bcs001@sst.scaler.com -> admitted 2026 -> Year 1 -> max_allowed_term=4)
     only receives notes with term_number <= 4 in GET /api/notes.
     Higher-term notes (e.g. Term 5) are excluded from the response.
     """
@@ -148,7 +148,7 @@ def test_moderator_bypasses_term_access_limits(client):
     })
 
     # Login as admin
-    admin_login = client.post("/api/auth/google", json={"id_token": "mock:acca3402@gmail.com"})
+    admin_login = client.post("/api/auth/google", json={"id_token": "mock:special-admin@example.invalid"})
     assert admin_login.status_code == 200
     admin_cookies = admin_login.cookies
 
@@ -210,7 +210,7 @@ def test_moderator_note_crud_lifecycle_and_csrf_protection(client):
     assert fail_student.status_code == 403
 
     # 2. Login as Administrator
-    admin_login = client.post("/api/auth/google", json={"id_token": "mock:acca3402@gmail.com"})
+    admin_login = client.post("/api/auth/google", json={"id_token": "mock:special-admin@example.invalid"})
     admin_csrf = admin_login.json()["csrf_token"]
     admin_cookies = admin_login.cookies
 
@@ -533,7 +533,7 @@ def test_student_note_responses_strip_quiz_answer_keys_and_reveal_feedback_per_c
     student_csrf = student_login.json()["csrf_token"]
     student_user_id = student_login.json()["user"]["user_id"]
 
-    admin_login = client.post("/api/auth/google", json={"id_token": "mock:acca3402@gmail.com"})
+    admin_login = client.post("/api/auth/google", json={"id_token": "mock:special-admin@example.invalid"})
     assert admin_login.status_code == 200
     admin_cookies = admin_login.cookies
 
@@ -623,7 +623,7 @@ def test_note_term_number_validation_and_consistency(client):
     Note creation/upserts must require term_number >= 1 and reject metadata where
     term_number contradicts the numeric term inside the 'term' label.
     """
-    admin_login = client.post("/api/auth/google", json={"id_token": "mock:acca3402@gmail.com"})
+    admin_login = client.post("/api/auth/google", json={"id_token": "mock:special-admin@example.invalid"})
     assert admin_login.status_code == 200
     admin_cookies = admin_login.cookies
     admin_csrf = admin_login.json()["csrf_token"]
@@ -676,3 +676,268 @@ def test_note_term_number_validation_and_consistency(client):
         assert ok_resp.json()["term_number"] == 5
     finally:
         in_memory_store.delete_note("test-term-validation-note")
+
+
+def test_mongo_notes_repo_isolated_from_in_memory_store(monkeypatch):
+    """
+    Phase 1 regression: _MongoNotesRepo must never fall back to or mutate in_memory_store.
+    - Draft note in MongoDB cannot be leaked by an approved stale copy in in_memory_store.
+    - Deleted note in MongoDB is never resurrected by a stale copy in in_memory_store.
+    - MongoDB writes (create, upsert, delete) do not mutate in_memory_store.
+    - Importing database module does not unconditionally seed in_memory_store.
+    """
+    import copy
+    import uuid
+    from api.core.collections import Collections
+    from api.core.in_memory_store import InMemoryStore
+    from api.core.seeder import ensure_in_memory_seeded
+    from api.index import app
+    from api.repositories.mongo.content import _MongoNotesRepo
+
+    # 1. Verify fresh InMemoryStore is empty until seeded, and local seeding serves all fixtures
+    fresh_store = InMemoryStore()
+    assert len(fresh_store.notes) == 0
+    seeded_count = ensure_in_memory_seeded(fresh_store)
+    assert seeded_count >= 31
+    assert len(fresh_store.list_notes(include_drafts=True)) == seeded_count
+
+    # 2. Isolated in-memory PyMongo collection double for _MongoNotesRepo unit isolation check
+    mongo_docs = {}
+
+    class _FakeCursor:
+        def __init__(self, items, projection):
+            self._items = items
+            self._projection = projection
+
+        def sort(self, keys):
+            for field, direction in reversed(keys):
+                self._items.sort(key=lambda d: d.get(field, ""), reverse=(direction < 0))
+            return self
+
+        def __iter__(self):
+            for item in self._items:
+                out = copy.deepcopy(item)
+                if self._projection:
+                    for k, v in self._projection.items():
+                        if v == 0:
+                            out.pop(k, None)
+                yield out
+
+    class _FakeNotesCol:
+        def _match(self, doc, query):
+            for k, v in query.items():
+                if isinstance(v, dict) and "$lte" in v:
+                    if doc.get(k, 0) > v["$lte"]:
+                        return False
+                elif doc.get(k) != v:
+                    return False
+            return True
+
+        def find(self, query, projection=None):
+            matched = [d for d in mongo_docs.values() if self._match(d, query)]
+            return _FakeCursor(matched, projection)
+
+        def find_one(self, query, projection=None):
+            for d in mongo_docs.values():
+                if self._match(d, query):
+                    out = copy.deepcopy(d)
+                    if projection:
+                        for k, v in projection.items():
+                            if v == 0:
+                                out.pop(k, None)
+                    return out
+            return None
+
+        def count_documents(self, query, limit=0):
+            count = sum(1 for d in mongo_docs.values() if self._match(d, query))
+            return min(count, limit) if limit else count
+
+        def insert_one(self, payload):
+            nid = payload["note_id"]
+            if nid in mongo_docs:
+                from pymongo.errors import DuplicateKeyError
+                raise DuplicateKeyError("dup")
+            mongo_docs[nid] = copy.deepcopy(payload)
+
+        def update_one(self, query, update, upsert=False):
+            nid = query["note_id"]
+            if "$set" in update:
+                mongo_docs[nid] = copy.deepcopy(update["$set"])
+
+        def delete_one(self, query):
+            nid = query["note_id"]
+            deleted = 1 if mongo_docs.pop(nid, None) is not None else 0
+
+            class _Res:
+                deleted_count = deleted
+
+            return _Res()
+
+    fake_db = {Collections.NOTES: _FakeNotesCol()}
+    mongo_repo = _MongoNotesRepo(fake_db)
+
+    draft_id = f"test-phase1-draft-{uuid.uuid4().hex[:6]}"
+    ghost_id = f"test-phase1-ghost-{uuid.uuid4().hex[:6]}"
+    write_id = f"test-phase1-write-{uuid.uuid4().hex[:6]}"
+
+    approved_fixture = {
+        "schema_version": 1,
+        "note_id": draft_id,
+        "term": "Term 1",
+        "term_number": 1,
+        "subject_code": "CS",
+        "topic_title": "Should Stay Draft",
+        "summary": "Draft isolation check",
+        "sections": [],
+        "approval_status": "approved",
+        "last_updated": "2026-10-27T00:00:00Z",
+    }
+    ghost_fixture = {
+        **approved_fixture,
+        "note_id": ghost_id,
+        "topic_title": "Deleted Ghost Note",
+    }
+
+    try:
+        # Stale approved copy in global in_memory_store
+        in_memory_store.save_note(dict(approved_fixture))
+        in_memory_store.save_note(dict(ghost_fixture))
+
+        # MongoDB holds draft_id as draft, and ghost_id is absent (deleted)
+        mongo_repo.create({**approved_fixture, "approval_status": "draft"})
+
+        student_ids = {n["note_id"] for n in mongo_repo.list_notes(max_allowed_term=4, include_drafts=False)}
+        assert draft_id not in student_ids
+        assert ghost_id not in student_ids
+        assert mongo_repo.get_by_id(ghost_id) is None
+        assert mongo_repo.exists(ghost_id) is False
+
+        # MongoDB writes must never populate or remove notes in in_memory_store
+        mongo_repo.create({**approved_fixture, "note_id": write_id})
+        assert in_memory_store.get_note(write_id) is None
+
+        mongo_repo.upsert(write_id, {**approved_fixture, "note_id": write_id, "topic_title": "Updated"})
+        assert in_memory_store.get_note(write_id) is None
+
+        assert mongo_repo.delete(write_id) is True
+        assert in_memory_store.get_note(draft_id) is not None
+        assert mongo_repo.delete(ghost_id) is False
+        assert in_memory_store.get_note(ghost_id) is not None
+
+        # Verify through FastAPI student catalogue when Mongo notes repo is active
+        from api.repositories import RepositoryBundle, get_repositories
+        from api.repositories.memory import build_in_memory_repositories
+
+        mem_bundle = build_in_memory_repositories(in_memory_store)
+        hybrid_bundle = RepositoryBundle(
+            users=mem_bundle.users,
+            bookmarks=mem_bundle.bookmarks,
+            notes=mongo_repo,
+            comments=mem_bundle.comments,
+            notifications=mem_bundle.notifications,
+            quizzes=mem_bundle.quizzes,
+            scratchpads=mem_bundle.scratchpads,
+        )
+        monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "")
+        monkeypatch.setattr(settings, "ALLOW_DEV_MOCK_LOGIN", True)
+        app.dependency_overrides[get_repositories] = lambda: hybrid_bundle
+        try:
+            api_client = TestClient(app)
+            login_resp = api_client.post("/api/auth/google", json={"id_token": "mock:student.26bcs101@sst.scaler.com"})
+            assert login_resp.status_code == 200
+            cookies = login_resp.cookies
+
+            cat_ids = {n["note_id"] for n in api_client.get("/api/notes", cookies=cookies).json()}
+            assert draft_id not in cat_ids
+            assert ghost_id not in cat_ids
+            assert api_client.get(f"/api/notes/{draft_id}", cookies=cookies).status_code == 403
+            assert api_client.get(f"/api/notes/{ghost_id}", cookies=cookies).status_code == 404
+        finally:
+            app.dependency_overrides.pop(get_repositories, None)
+    finally:
+        in_memory_store.delete_note(draft_id)
+        in_memory_store.delete_note(ghost_id)
+        in_memory_store.delete_note(write_id)
+
+
+def test_importing_database_in_production_does_not_seed_in_memory_store():
+    """Importing api.core.database in production must not populate in_memory_store."""
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ)
+    env["ENVIRONMENT"] = "production"
+    env["MONGODB_URI"] = " "
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from api.core.database import in_memory_store; assert len(in_memory_store.notes) == 0, len(in_memory_store.notes)",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_quiz_attempt_save_and_reset_rate_limits(client, monkeypatch):
+    """PUT and DELETE quiz attempt endpoints enforce per-user rate limits and return 429 / 503."""
+    from api.core.rate_limiter import _local_rate_limit_store
+
+    _local_rate_limit_store.clear()
+    quiz_note_id = "test-quiz-rl-note"
+    in_memory_store.save_note({
+        "schema_version": 1,
+        "note_id": quiz_note_id,
+        "term": "Term 1",
+        "term_number": 1,
+        "subject_code": "CS",
+        "topic_title": "Quiz Rate Limit Note",
+        "summary": "Quiz fixture",
+        "sections": [],
+        "quiz": {
+            "questions": [
+                {
+                    "id": "q1",
+                    "question": "2+2?",
+                    "type": "single_choice",
+                    "options": [{"id": "a", "text": "4"}, {"id": "b", "text": "5"}],
+                    "correctOptionIds": ["a"],
+                }
+            ]
+        },
+        "approval_status": "approved",
+        "last_updated": "2026-10-27T00:00:00Z",
+    })
+    try:
+        login_resp = client.post("/api/auth/google", json={"id_token": "mock:quizrl.25bcs201@sst.scaler.com"})
+        assert login_resp.status_code == 200
+        csrf = login_resp.json()["csrf_token"]
+        cookies = login_resp.cookies
+
+        monkeypatch.setattr(settings, "RATE_LIMIT_QUIZ_SAVE_MAX", 2)
+        monkeypatch.setattr(settings, "RATE_LIMIT_QUIZ_RESET_MAX", 1)
+
+        payload = {"selected_answers": {"q1": ["a"]}, "checked_questions": {"q1": True}, "is_completed": True}
+        assert client.put(f"/api/notes/{quiz_note_id}/quiz/attempt", json=payload, cookies=cookies, headers={"x-csrf-token": csrf}).status_code == 200
+        assert client.put(f"/api/notes/{quiz_note_id}/quiz/attempt", json=payload, cookies=cookies, headers={"x-csrf-token": csrf}).status_code == 200
+        save_blocked = client.put(f"/api/notes/{quiz_note_id}/quiz/attempt", json=payload, cookies=cookies, headers={"x-csrf-token": csrf})
+        assert save_blocked.status_code == 429
+
+        assert client.delete(f"/api/notes/{quiz_note_id}/quiz/attempt", cookies=cookies, headers={"x-csrf-token": csrf}).status_code == 204
+        reset_blocked = client.delete(f"/api/notes/{quiz_note_id}/quiz/attempt", cookies=cookies, headers={"x-csrf-token": csrf})
+        assert reset_blocked.status_code == 429
+
+        # Production without Upstash fails closed with 503
+        monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+        monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "")
+        monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "")
+        prod_resp = client.put(f"/api/notes/{quiz_note_id}/quiz/attempt", json=payload, cookies=cookies, headers={"x-csrf-token": csrf})
+        assert prod_resp.status_code == 503
+    finally:
+        in_memory_store.delete_note(quiz_note_id)
+
+

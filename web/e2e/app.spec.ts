@@ -25,23 +25,21 @@ test.describe('SST Study Platform Browser E2E', () => {
     await expect(page.getByText(/Restoring session/i)).toBeHidden({ timeout: 15_000 });
     await expect(page).toHaveURL(/\/terms/, { timeout: 15_000 });
 
-    // Capture note fetch responses and verify student note payload omits answer keys
-    const noteResponses: string[] = [];
-    page.on('response', async (resp) => {
-      if (resp.url().includes('/api/notes/cn-lecture-01-introduction') && resp.request().method() === 'GET') {
-        noteResponses.push(await resp.text());
-      }
-    });
+    // Capture note fetch response and verify student note payload omits answer keys
+    const noteResponsePromise = page.waitForResponse(
+      (resp) =>
+        resp.url().endsWith('/api/notes/cn-lecture-01-introduction') &&
+        resp.request().method() === 'GET'
+    );
 
     await page.goto('/term/term-1/cn/cn-lecture-01-introduction');
+    const noteResp = await noteResponsePromise;
+    const body = await noteResp.text();
     await expect(page.getByRole('heading', { level: 1 })).toBeVisible({ timeout: 15_000 });
 
-    expect(noteResponses.length).toBeGreaterThan(0);
-    for (const body of noteResponses) {
-      expect(body).not.toContain('correctOptionIds');
-      expect(body).not.toContain('is_correct');
-      expect(body).not.toContain('explanation');
-    }
+    expect(body).not.toContain('correctOptionIds');
+    expect(body).not.toContain('is_correct');
+    expect(body).not.toContain('explanation');
 
     // Attempt to visit Year 2 Term 5 -> restricted in UI
     await page.goto('/term/term-5');

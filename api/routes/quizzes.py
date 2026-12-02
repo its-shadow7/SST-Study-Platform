@@ -2,8 +2,11 @@ import logging
 from datetime import datetime, timezone
 from typing import Dict, List
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.concurrency import run_in_threadpool
 
+from api.core.config import settings
 from api.core.dependencies import get_current_student, require_note_access
+from api.core.rate_limiter import enforce_rate_limit
 from api.core.security import validate_csrf
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.note import NoteQuiz, QuizQuestion, _normalize_note_payload
@@ -140,12 +143,12 @@ def _grade_quiz_attempt(note: dict, payload: SaveQuizAttemptRequest) -> dict:
 
 
 @router.get("/api/notes/{note_id}/quiz/attempt", response_model=QuizAttemptResponse)
-async def get_quiz_attempt(
+def get_quiz_attempt(
     note_id: str,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Fetch student's saved quiz progress and checked-question feedback for a lecture note."""
+    """Synchronous handler (threadpool): fetches student's saved quiz progress."""
     note = require_note_access(note_id, user, repos)
     clean_note_id = note["note_id"]
     user_id = user["user_id"]
@@ -186,15 +189,13 @@ async def get_quiz_attempt(
     )
 
 
-@router.put("/api/notes/{note_id}/quiz/attempt", response_model=QuizAttemptResponse)
-async def save_quiz_attempt(
+def _save_quiz_attempt_sync(
     note_id: str,
     payload: SaveQuizAttemptRequest,
-    request: Request,
-    user: dict = Depends(get_current_student),
-    repos: RepositoryBundle = Depends(get_repositories),
-):
-    validate_csrf(request)
+    user: dict,
+    repos: RepositoryBundle,
+) -> QuizAttemptResponse:
+    """Synchronous quiz grading and DB write executed in threadpool."""
     note = require_note_access(note_id, user, repos)
     clean_note_id = note["note_id"]
     user_id = user["user_id"]
@@ -210,6 +211,37 @@ async def save_quiz_attempt(
     return QuizAttemptResponse(**update_data, question_feedback=question_feedback)
 
 
+def _reset_quiz_attempt_sync(
+    note_id: str,
+    user: dict,
+    repos: RepositoryBundle,
+) -> None:
+    """Synchronous quiz attempt reset executed in threadpool."""
+    note = require_note_access(note_id, user, repos)
+    repos.quizzes.delete_attempt(user["user_id"], note["note_id"])
+
+
+@router.put("/api/notes/{note_id}/quiz/attempt", response_model=QuizAttemptResponse)
+async def save_quiz_attempt(
+    note_id: str,
+    payload: SaveQuizAttemptRequest,
+    request: Request,
+    user: dict = Depends(get_current_student),
+    repos: RepositoryBundle = Depends(get_repositories),
+):
+    """Async handler: validates CSRF & DB save via threadpool and enforces rate limit."""
+    await run_in_threadpool(validate_csrf, request, expected_sub=user.get("google_sub_id"))
+    max_requests = getattr(settings, "RATE_LIMIT_QUIZ_SAVE_MAX", 60)
+    window_seconds = getattr(settings, "RATE_LIMIT_QUIZ_SAVE_WINDOW", 60)
+    await enforce_rate_limit(
+        limiter_key=f"rate_limit:quiz_attempt_save:{user['user_id']}",
+        max_requests=max_requests,
+        window_seconds=window_seconds,
+        detail=f"Too Many Requests: Maximum {max_requests} quiz saves per minute allowed.",
+    )
+    return await run_in_threadpool(_save_quiz_attempt_sync, note_id, payload, user, repos)
+
+
 @router.delete("/api/notes/{note_id}/quiz/attempt", status_code=204)
 async def reset_quiz_attempt(
     note_id: str,
@@ -217,16 +249,24 @@ async def reset_quiz_attempt(
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    validate_csrf(request)
-    note = require_note_access(note_id, user, repos)
-    repos.quizzes.delete_attempt(user["user_id"], note["note_id"])
+    """Async handler: validates CSRF & DB reset via threadpool and enforces rate limit."""
+    await run_in_threadpool(validate_csrf, request, expected_sub=user.get("google_sub_id"))
+    max_requests = getattr(settings, "RATE_LIMIT_QUIZ_RESET_MAX", 15)
+    window_seconds = getattr(settings, "RATE_LIMIT_QUIZ_RESET_WINDOW", 60)
+    await enforce_rate_limit(
+        limiter_key=f"rate_limit:quiz_attempt_reset:{user['user_id']}",
+        max_requests=max_requests,
+        window_seconds=window_seconds,
+        detail=f"Too Many Requests: Maximum {max_requests} quiz resets per minute allowed.",
+    )
+    await run_in_threadpool(_reset_quiz_attempt_sync, note_id, user, repos)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/api/users/me/quiz-stats", response_model=UserQuizStats)
-async def get_my_quiz_stats(
+def get_my_quiz_stats(
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Returns the authenticated student's aggregated quiz performance statistics."""
+    """Synchronous handler (threadpool): returns student's aggregated quiz stats."""
     return UserQuizStats(**repos.quizzes.get_user_stats(user["user_id"]))

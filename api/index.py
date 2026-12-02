@@ -6,19 +6,24 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from fastapi import FastAPI, Request, HTTPException, Depends
+from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from api.core.config import settings
-from api.core.database import get_mongo_db, seed_initial_notes
+from api.core.database import (
+    ensure_in_memory_seeded,
+    ensure_mongo_indexes,
+    get_mongo_db,
+    seed_initial_notes,
+)
 from api.core.dependencies import (
     get_current_student,
     get_user_max_allowed_term,
     require_note_access,
 )
-from api.core.rate_limiter import check_rate_limit
 from api.core.upstash import is_upstash_configured, post_upstash_command_async
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.note import StudentNoteResponse
@@ -36,12 +41,23 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("api.main")
 
 
+def _init_dev_startup(db) -> None:
+    """Initializes local/dev database indexes and fixture catalogue inside worker threadpool."""
+    if db is not None:
+        ensure_mongo_indexes(db)
+        seed_initial_notes(db)
+    else:
+        ensure_in_memory_seeded()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
     Application lifespan context manager:
-    Validates production configuration invariants, initializes database indexes,
-    and runs startup catalogue seeding from content/fixtures/.
+    - Validates production configuration invariants (fail-closed).
+    - Verifies MongoDB connection in production without running runtime DDL or fixture seeding
+      (run `python scripts/seed_db.py` / `npm run bootstrap` during deployment instead).
+    - In local development, initializes indexes/fixtures cleanly for convenience.
     """
     missing = settings.validate_production_invariants()
     if missing:
@@ -49,17 +65,22 @@ async def lifespan(app: FastAPI):
         logger.critical(msg)
         raise RuntimeError(msg)
 
-    db = get_mongo_db()
-    if settings.is_production and db is None:
-        msg = "Production startup aborted: MongoDB database connection is unavailable."
-        logger.critical(msg)
-        raise RuntimeError(msg)
-
-    try:
-        seed_initial_notes(db)
-        logger.info("Startup notes catalogue seeding completed successfully.")
-    except Exception as exc:
-        logger.warning("Startup catalogue seeding encountered a warning: %s", exc)
+    db = await run_in_threadpool(get_mongo_db)
+    if settings.is_production:
+        if db is None:
+            msg = "Production startup aborted: MongoDB database connection is unavailable."
+            logger.critical(msg)
+            raise RuntimeError(msg)
+        logger.info(
+            "Production startup ready: skipping runtime index DDL and fixture seeding "
+            "(handled explicitly via scripts/seed_db.py)."
+        )
+    else:
+        try:
+            await run_in_threadpool(_init_dev_startup, db)
+            logger.info("Development startup initialization completed.")
+        except Exception as exc:
+            logger.warning("Development startup initialization encountered a warning: %s", exc)
     yield
 
 
@@ -71,20 +92,51 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS configuration
-if settings.APP_ORIGIN:
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=[
-            settings.APP_ORIGIN,
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "http://localhost:3000",
-        ],
-        allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["*"],
-    )
+_DEV_CORS_ORIGINS = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
+    "http://localhost:3000",
+    "http://localhost:8000",
+)
+
+
+def get_cors_allowed_origins(cfg=None) -> list[str]:
+    """
+    Resolves CORS allowed origins dynamically from runtime settings.
+    - Production: allows strictly the configured APP_ORIGIN (never localhost or '*').
+    - Development: allows APP_ORIGIN plus local development origins.
+    """
+    active = cfg or settings
+    origins: list[str] = []
+    app_origin = (getattr(active, "APP_ORIGIN", "") or "").strip().rstrip("/")
+    if app_origin and app_origin != "*":
+        origins.append(app_origin)
+    if not getattr(active, "is_production", False):
+        for dev_origin in _DEV_CORS_ORIGINS:
+            if dev_origin not in origins:
+                origins.append(dev_origin)
+    return origins
+
+
+class EnvironmentAwareCORSMiddleware(CORSMiddleware):
+    """Evaluates CORS origin policy dynamically against current production/dev settings."""
+
+    def is_allowed_origin(self, origin: str) -> bool:
+        clean = (origin or "").strip().rstrip("/")
+        if not clean or clean == "*":
+            return False
+        return clean in get_cors_allowed_origins()
+
+
+app.add_middleware(
+    EnvironmentAwareCORSMiddleware,
+    allow_origins=get_cors_allowed_origins(),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+)
 
 
 # --- Request-ID & Structured Access Logging Middleware ---
@@ -134,21 +186,25 @@ async def http_exception_handler(request: Request, exc: HTTPException):
             "FORBIDDEN"
             if exc.status_code == 403
             else (
-                "NOT_FOUND"
-                if exc.status_code == 404
-                else (
-                    "UNPROCESSABLE_ENTITY"
-                    if exc.status_code == 422
+                    "NOT_FOUND"
+                    if exc.status_code == 404
                     else (
-                        "TOO_MANY_REQUESTS"
-                        if exc.status_code == 429
+                        "CONFLICT"
+                        if exc.status_code == 409
                         else (
-                            "SERVICE_UNAVAILABLE"
-                            if exc.status_code == 503
-                            else "BAD_REQUEST"
+                            "UNPROCESSABLE_ENTITY"
+                            if exc.status_code == 422
+                            else (
+                                "TOO_MANY_REQUESTS"
+                                if exc.status_code == 429
+                                else (
+                                    "SERVICE_UNAVAILABLE"
+                                    if exc.status_code == 503
+                                    else "BAD_REQUEST"
+                                )
+                            )
                         )
                     )
-                )
             )
         )
     )
@@ -209,24 +265,26 @@ async def health_check():
     }
 
 
+def _check_mongo_readiness() -> tuple[bool, str]:
+    """Synchronous MongoDB ping executed in the worker threadpool."""
+    db = get_mongo_db()
+    if db is None:
+        return False, "unavailable"
+    try:
+        db.command("ping")
+        return True, "ok"
+    except Exception:
+        return False, "error"
+
+
 @app.get("/api/health/ready")
 async def readiness_check():
-    """Deep readiness probe checking MongoDB and Redis connectivity when configured/in production."""
+    """Deep readiness probe checking MongoDB (threadpool) and Redis (async) connectivity."""
     has_mongo = bool((settings.MONGODB_URI or "").strip())
     mongo_status = "in_memory"
     mongo_ok = True
     if settings.is_production or has_mongo:
-        db = get_mongo_db()
-        if db is None:
-            mongo_ok = False
-            mongo_status = "unavailable"
-        else:
-            try:
-                db.command("ping")
-                mongo_status = "ok"
-            except Exception:
-                mongo_ok = False
-                mongo_status = "error"
+        mongo_ok, mongo_status = await run_in_threadpool(_check_mongo_readiness)
 
     redis_status = "in_memory"
     redis_ok = True
@@ -276,23 +334,23 @@ async def get_curriculum_config():
 # ==============================================================================
 
 @app.get("/data/notes-index.json")
-async def get_legacy_notes_index(
+def get_legacy_notes_index(
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Backward-compatibility shim enforcing the same term and publication filters as /api/notes."""
+    """Synchronous handler (threadpool) enforcing term and publication filters for /api/notes."""
     is_elevated = user.get("role") in ("moderator", "admin")
     max_term = None if is_elevated else get_user_max_allowed_term(user)
     return repos.notes.list_notes(max_allowed_term=max_term, include_drafts=False)
 
 
 @app.get("/data/notes/{note_id}.json", response_model=StudentNoteResponse)
-async def get_legacy_note_content(
+def get_legacy_note_content(
     note_id: str,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Backward-compatibility shim enforcing term, publication access rules, and student-safe quiz fields."""
+    """Synchronous handler (threadpool) enforcing term, publication rules, and student-safe quiz fields."""
     doc = require_note_access(note_id, user, repos)
     return StudentNoteResponse(**doc)
 

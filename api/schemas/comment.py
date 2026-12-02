@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
-from typing import Optional, List, Literal
-from pydantic import BaseModel, Field
+from typing import Any, Optional, List, Literal
+from pydantic import BaseModel, Field, field_validator
+from api.schemas.auth import sanitize_stored_avatar_url
 
 class CreateCommentRequest(BaseModel):
     content: str = Field(..., min_length=1, max_length=1000, description="Comment body (max 1000 characters)")
@@ -32,6 +33,11 @@ class CommentDocument(BaseModel):
     username: Optional[str] = Field(None, description="Author's public handle joined from Users")
     avatar_url: Optional[str] = Field(None, description="Author's avatar URL joined from Users")
     author_role: Optional[Literal["student", "moderator", "admin"]] = Field("student", description="Author's role joined from Users")
+
+    @field_validator("avatar_url", mode="before")
+    @classmethod
+    def _safe_avatar_url(cls, value: Any) -> Optional[str]:
+        return sanitize_stored_avatar_url(value)
 
 class CommentListResponse(BaseModel):
     comments: List[CommentDocument]

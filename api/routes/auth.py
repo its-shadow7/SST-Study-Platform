@@ -1,7 +1,9 @@
-import inspect
 import logging
+import re
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.concurrency import run_in_threadpool
 
 from api.core.config import settings
 from api.core.dependencies import (
@@ -9,11 +11,13 @@ from api.core.dependencies import (
     get_user_max_allowed_term,
     require_note_access,
 )
-from api.core.rate_limiter import check_rate_limit_async as _core_check_rate_limit_async
+from api.core.rate_limiter import check_rate_limit_async, enforce_rate_limit
 from api.core.security import (
     clear_auth_cookies,
     create_access_jwt,
+    decode_access_jwt,
     extract_batch_info,
+    extract_sub_from_expired_or_valid_jwt,
     generate_csrf_token,
     generate_login_nonce,
     generate_refresh_token,
@@ -35,6 +39,7 @@ from api.schemas.auth import (
     PublicUserProfileResponse,
     UpdateProfileRequest,
     UserResponse,
+    sanitize_stored_avatar_url,
 )
 
 logger = logging.getLogger("api.routes.auth")
@@ -45,18 +50,6 @@ _DEV_MOCK_EMAIL_KEYWORDS = (
     "student", "testuser", "bm_test", "csrf_test",
     "verified", "alice", "bob", "sec_", "spammer", "mod_", "user",
 )
-
-
-async def check_rate_limit(*args, **kwargs):
-    try:
-        import api.index
-        fn = getattr(api.index, "check_rate_limit", _core_check_rate_limit_async)
-        res = fn(*args, **kwargs)
-        if inspect.isawaitable(res):
-            return await res
-        return res
-    except Exception:
-        return await _core_check_rate_limit_async(*args, **kwargs)
 
 
 def _resolve_batch_info_or_forbid(email: str, allow_dev_keywords: bool = False, clear_resp: Response = None) -> dict:
@@ -119,42 +112,18 @@ def _to_user_response(user_doc: dict, batch_info: dict) -> UserResponse:
     )
 
 
-@router.get("/api/auth/nonce")
-async def get_login_nonce(request: Request):
-    """Issues a one-time nonce echoed back in the Google login request body."""
-    await check_rate_limit(
-        request,
-        action="nonce",
-        identifier="global",
-        max_requests=settings.RATE_LIMIT_NONCE_MAX,
-        window_seconds=settings.RATE_LIMIT_NONCE_WINDOW,
-    )
-    return {"nonce": generate_login_nonce()}
-
-
-@router.post("/api/auth/google", response_model=AuthResponse)
-async def login_google(
-    body: GoogleLoginRequest,
-    request: Request,
-    response: Response,
-):
-    is_mock = body.id_token.startswith("mock:")
-    in_dev_mode = is_dev_mock_login_allowed()
-    if not (in_dev_mode and is_mock):
-        await check_rate_limit(
-            request,
-            action="login",
-            identifier=body.id_token[:20],
-            max_requests=settings.RATE_LIMIT_LOGIN_MAX,
-            window_seconds=settings.RATE_LIMIT_LOGIN_WINDOW,
-        )
-
-    _validate_login_origin(request, in_dev_mode)
-    id_info = verify_google_id_token(body.id_token, expected_nonce=body.nonce)
+def _complete_google_login(
+    id_token_str: str,
+    nonce: Optional[str],
+    in_dev_mode: bool,
+    is_mock: bool,
+) -> tuple[dict, dict, str, str, str]:
+    """Synchronous Google OAuth/DB/CSRF handshake executed in the worker threadpool."""
+    id_info = verify_google_id_token(id_token_str, expected_nonce=nonce)
     sub = id_info["sub"]
     email = id_info.get("email", "").lower().strip()
     name = id_info.get("name", "SST Student")
-    picture = id_info.get("picture")
+    picture = sanitize_stored_avatar_url(id_info.get("picture"))
 
     is_special = is_special_email(email)
     batch_info = _resolve_batch_info_or_forbid(email, allow_dev_keywords=(in_dev_mode and is_mock))
@@ -164,20 +133,101 @@ async def login_google(
     raw_refresh, refresh_hash = generate_refresh_token()
     refresh_expires = now_utc + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
 
-    user_doc = repos.users.upsert_on_login(
-        sub=sub,
-        email=email,
-        display_name=name,
-        avatar_url=picture,
-        batch_info=batch_info,
-        is_special=is_special,
-    )
+    try:
+        user_doc = repos.users.upsert_on_login(
+            sub=sub,
+            email=email,
+            display_name=name,
+            avatar_url=picture,
+            batch_info=batch_info,
+            is_special=is_special,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     user_id = user_doc["user_id"]
     repos.users.create_session(user_id, refresh_hash, refresh_expires)
 
     user_role = user_doc.get("role") or ("admin" if is_special else "student")
     access_jwt = create_access_jwt(sub=sub, email=email, role=user_role)
     csrf_token = generate_csrf_token(sub=sub)
+    return user_doc, batch_info, access_jwt, raw_refresh, csrf_token
+
+
+def _rotate_refresh_session(
+    refresh_token: str,
+    repos: RepositoryBundle,
+) -> tuple[dict, dict, str, str, str]:
+    """Synchronous refresh session validation, rotation, and CSRF creation (threadpool)."""
+    old_hash = hash_token(refresh_token)
+    session = repos.users.get_active_session(old_hash)
+    if not session:
+        raise HTTPException(status_code=401, detail="Refresh session is expired or revoked.")
+
+    user_doc = repos.users.get_by_id(session["user_id"])
+    if not user_doc or user_doc.get("status") != "active":
+        raise HTTPException(status_code=401, detail="Account is disabled or not found.")
+
+    email = user_doc["email"]
+    sub = user_doc["google_sub_id"]
+    batch_info = _resolve_batch_info_or_forbid(
+        email, allow_dev_keywords=is_dev_mock_login_allowed()
+    )
+
+    new_raw_refresh, new_refresh_hash = generate_refresh_token()
+    new_expires = datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    rotated = repos.users.rotate_session(old_hash, new_refresh_hash, new_expires)
+    if not rotated:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh session is expired, revoked, or already rotated.",
+        )
+
+    user_role = user_doc.get("role") or ("admin" if is_special_email(email) else "student")
+    new_access_jwt = create_access_jwt(sub=sub, email=email, role=user_role)
+    csrf_token = generate_csrf_token(sub=sub)
+    return user_doc, batch_info, new_access_jwt, new_raw_refresh, csrf_token
+
+
+@router.get("/api/auth/nonce")
+async def get_login_nonce(request: Request):
+    """Async handler: checks async rate limit, then issues nonce in worker threadpool."""
+    await check_rate_limit_async(
+        request,
+        action="nonce",
+        identifier="global",
+        max_requests=settings.RATE_LIMIT_NONCE_MAX,
+        window_seconds=settings.RATE_LIMIT_NONCE_WINDOW,
+    )
+    nonce = await run_in_threadpool(generate_login_nonce)
+    return {"nonce": nonce}
+
+
+@router.post("/api/auth/google", response_model=AuthResponse)
+async def login_google(
+    body: GoogleLoginRequest,
+    request: Request,
+    response: Response,
+):
+    """Async handler: awaits async rate limiter, offloads blocking Google/DB/CSRF work."""
+    is_mock = body.id_token.startswith("mock:")
+    in_dev_mode = is_dev_mock_login_allowed()
+    if not (in_dev_mode and is_mock):
+        await check_rate_limit_async(
+            request,
+            action="login",
+            identifier=body.id_token[:20],
+            max_requests=settings.RATE_LIMIT_LOGIN_MAX,
+            window_seconds=settings.RATE_LIMIT_LOGIN_WINDOW,
+        )
+
+    _validate_login_origin(request, in_dev_mode)
+    user_doc, batch_info, access_jwt, raw_refresh, csrf_token = await run_in_threadpool(
+        _complete_google_login,
+        body.id_token,
+        body.nonce,
+        in_dev_mode,
+        is_mock,
+    )
     set_auth_cookies(response, access_jwt, raw_refresh)
 
     return AuthResponse(user=_to_user_response(user_doc, batch_info), csrf_token=csrf_token)
@@ -189,11 +239,12 @@ async def refresh_session(
     response: Response,
     repos: RepositoryBundle = Depends(get_repositories),
 ):
+    """Async handler: awaits async rate limiter, offloads blocking session rotation."""
     refresh_token = request.cookies.get("refresh_token")
     if not refresh_token:
         raise HTTPException(status_code=401, detail="Missing refresh token cookie.")
 
-    await check_rate_limit(
+    await check_rate_limit_async(
         request,
         action="refresh",
         identifier=refresh_token[:16],
@@ -201,48 +252,60 @@ async def refresh_session(
         window_seconds=settings.RATE_LIMIT_REFRESH_WINDOW,
     )
 
-    old_hash = hash_token(refresh_token)
-    session = repos.users.get_active_session(old_hash)
-    if not session:
-        clear_auth_cookies(response)
-        raise HTTPException(status_code=401, detail="Refresh session is expired or revoked.")
-
-    user_doc = repos.users.get_by_id(session["user_id"])
-    if not user_doc or user_doc.get("status") != "active":
-        clear_auth_cookies(response)
-        raise HTTPException(status_code=401, detail="Account is disabled or not found.")
-
-    email = user_doc["email"]
-    sub = user_doc["google_sub_id"]
-    batch_info = _resolve_batch_info_or_forbid(
-        email, allow_dev_keywords=is_dev_mock_login_allowed(), clear_resp=response
-    )
-
-    new_raw_refresh, new_refresh_hash = generate_refresh_token()
-    new_expires = datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
-    rotated = repos.users.rotate_session(old_hash, new_refresh_hash, new_expires)
-    if not rotated:
-        clear_auth_cookies(response)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh session is expired, revoked, or already rotated.",
+    try:
+        user_doc, batch_info, new_access_jwt, new_raw_refresh, csrf_token = await run_in_threadpool(
+            _rotate_refresh_session,
+            refresh_token,
+            repos,
         )
+    except HTTPException as exc:
+        if exc.status_code in (401, 403):
+            clear_auth_cookies(response)
+        raise
 
-    user_role = user_doc.get("role") or ("admin" if is_special_email(email) else "student")
-    new_access_jwt = create_access_jwt(sub=sub, email=email, role=user_role)
-    csrf_token = generate_csrf_token(sub=sub)
     set_auth_cookies(response, new_access_jwt, new_raw_refresh)
 
     return AuthResponse(user=_to_user_response(user_doc, batch_info), csrf_token=csrf_token)
 
 
+def _resolve_logout_caller_sub(request: Request, repos: RepositoryBundle) -> Optional[str]:
+    """Identifies the logout caller from valid access JWT, active refresh session, or signature-verified JWT."""
+    raw_jwt = request.cookies.get("access_token")
+    if not raw_jwt:
+        auth_hdr = request.headers.get("authorization", "")
+        if auth_hdr.startswith("Bearer "):
+            raw_jwt = auth_hdr.split(" ", 1)[1]
+    if raw_jwt:
+        try:
+            claims = decode_access_jwt(raw_jwt)
+            sub = (claims.get("sub") or "").strip()
+            if sub:
+                return sub
+        except Exception:
+            pass
+
+    refresh_token = request.cookies.get("refresh_token")
+    if refresh_token:
+        session = repos.users.get_active_session(hash_token(refresh_token))
+        if session:
+            user_doc = repos.users.get_by_id(session["user_id"])
+            if user_doc and user_doc.get("google_sub_id"):
+                return str(user_doc["google_sub_id"]).strip()
+
+    if raw_jwt:
+        return extract_sub_from_expired_or_valid_jwt(raw_jwt)
+    return None
+
+
 @router.post("/api/auth/logout", status_code=204)
-async def logout(
+def logout(
     request: Request,
     response: Response,
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    validate_csrf(request)
+    """Synchronous handler (threadpool): validates CSRF with resolved subject, revokes session, clears cookies."""
+    caller_sub = _resolve_logout_caller_sub(request, repos)
+    validate_csrf(request, expected_sub=caller_sub)
     refresh_token = request.cookies.get("refresh_token")
     csrf_header = request.headers.get("x-csrf-token", "").strip()
 
@@ -257,7 +320,8 @@ async def logout(
 
 
 @router.get("/api/users/me", response_model=UserResponse)
-async def get_me(user: dict = Depends(get_current_student)):
+def get_me(user: dict = Depends(get_current_student)):
+    """Synchronous handler (threadpool): returns authenticated user profile."""
     email = user["email"]
     batch_info = extract_batch_info(email) or {
         "batch_year": None,
@@ -268,11 +332,12 @@ async def get_me(user: dict = Depends(get_current_student)):
 
 
 @router.get("/api/users/{username}/profile", response_model=PublicUserProfileResponse)
-async def get_public_user_profile(
+def get_public_user_profile(
     username: str,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
+    """Synchronous handler (threadpool): fetches public student profile & stats."""
     clean_username = username.strip().lower()
     target_user = repos.users.get_by_username(clean_username)
     if not target_user:
@@ -284,25 +349,10 @@ async def get_public_user_profile(
     target_user_id = target_user["user_id"]
     is_elevated = user.get("role") in ("moderator", "admin")
     max_term = None if is_elevated else get_user_max_allowed_term(user)
-    published_notes = repos.notes.list_notes(max_allowed_term=None, include_drafts=False)
-    published_note_ids = {
-        (n.get("note_id") or "").strip().lower()
-        for n in published_notes
-        if n.get("note_id")
-    }
-    accessible_notes = repos.notes.list_notes(
-        max_allowed_term=max_term,
-        include_drafts=is_elevated,
-    )
-    accessible_note_ids = {
-        (n.get("note_id") or "").strip().lower()
-        for n in accessible_notes
-        if n.get("note_id")
-    }
     total_comments, total_upvotes, recent_comments = repos.comments.get_user_comment_stats(
         target_user_id,
-        accessible_note_ids=accessible_note_ids,
-        published_note_ids=published_note_ids,
+        viewer_max_term=max_term,
+        viewer_is_elevated=is_elevated,
     )
     quiz_stats = repos.quizzes.get_user_stats(target_user_id)
 
@@ -336,15 +386,12 @@ async def get_public_user_profile(
     )
 
 
-@router.patch("/api/users/me", response_model=UserResponse)
-async def update_my_profile(
+def _update_my_profile_sync(
     body: UpdateProfileRequest,
-    request: Request,
-    user: dict = Depends(get_current_student),
-    repos: RepositoryBundle = Depends(get_repositories),
-):
-    import re
-    validate_csrf(request)
+    user: dict,
+    repos: RepositoryBundle,
+) -> UserResponse:
+    """Synchronous profile update validation and persistence executed in threadpool."""
     user_id = user["user_id"]
     updates = {}
 
@@ -368,11 +415,11 @@ async def update_my_profile(
             raise HTTPException(status_code=400, detail=f"Active term must be between 1 and {settings.TOTAL_TERMS}.")
         updates["active_term"] = body.active_term
 
-    if body.avatar_url is not None:
-        updates["avatar_url"] = body.avatar_url.strip() or None
+    if "avatar_url" in body.model_fields_set:
+        updates["avatar_url"] = body.avatar_url
 
-    if body.bio is not None:
-        updates["bio"] = body.bio.strip() or None
+    if "bio" in body.model_fields_set:
+        updates["bio"] = body.bio.strip() or None if body.bio is not None else None
 
     if body.needs_profile_setup is not None:
         updates["needs_profile_setup"] = body.needs_profile_setup
@@ -393,14 +440,35 @@ async def update_my_profile(
     return _to_user_response(updated_user, batch_info)
 
 
+@router.patch("/api/users/me", response_model=UserResponse)
+async def update_my_profile(
+    body: UpdateProfileRequest,
+    request: Request,
+    user: dict = Depends(get_current_student),
+    repos: RepositoryBundle = Depends(get_repositories),
+):
+    """Async handler: validates CSRF & profile update via threadpool and enforces rate limit."""
+    await run_in_threadpool(validate_csrf, request, expected_sub=user.get("google_sub_id"))
+    max_requests = getattr(settings, "RATE_LIMIT_PROFILE_UPDATE_MAX", 15)
+    window_seconds = getattr(settings, "RATE_LIMIT_PROFILE_UPDATE_WINDOW", 60)
+    await enforce_rate_limit(
+        limiter_key=f"rate_limit:profile_update:{user['user_id']}",
+        max_requests=max_requests,
+        window_seconds=window_seconds,
+        detail=f"Too Many Requests: Maximum {max_requests} profile updates per minute allowed.",
+    )
+    return await run_in_threadpool(_update_my_profile_sync, body, user, repos)
+
+
 @router.delete("/api/users/me", status_code=204)
-async def delete_me(
+def delete_me(
     request: Request,
     response: Response,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    validate_csrf(request)
+    """Synchronous handler (threadpool): cascade-deletes account and clears session."""
+    validate_csrf(request, expected_sub=user.get("google_sub_id"))
     repos.users.delete_cascade(user["user_id"], raw_id=user.get("_id"))
 
     csrf_header = request.headers.get("x-csrf-token", "").strip()
@@ -413,23 +481,25 @@ async def delete_me(
 
 
 @router.get("/api/bookmarks", response_model=BookmarkListResponse)
-async def list_bookmarks(
+def list_bookmarks(
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
+    """Synchronous handler (threadpool): lists bookmarks for the authenticated student."""
     items = [BookmarkItem(**doc) for doc in repos.bookmarks.list_for_user(user["user_id"])]
     return BookmarkListResponse(bookmarks=items)
 
 
 @router.put("/api/bookmarks/{note_id}", response_model=BookmarkActionResponse)
-async def add_bookmark(
+def add_bookmark(
     note_id: str,
     request: Request,
     response: Response,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    validate_csrf(request)
+    """Synchronous handler (threadpool): bookmarks an accessible lecture note."""
+    validate_csrf(request, expected_sub=user.get("google_sub_id"))
     note = require_note_access(note_id, user, repos)
     clean_note_id = note["note_id"]
 
@@ -441,12 +511,13 @@ async def add_bookmark(
 
 
 @router.delete("/api/bookmarks/{note_id}", status_code=204)
-async def delete_bookmark(
+def delete_bookmark(
     note_id: str,
     request: Request,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    validate_csrf(request)
+    """Synchronous handler (threadpool): removes a bookmark."""
+    validate_csrf(request, expected_sub=user.get("google_sub_id"))
     repos.bookmarks.remove(user["user_id"], note_id.lower().strip())
     return Response(status_code=204)

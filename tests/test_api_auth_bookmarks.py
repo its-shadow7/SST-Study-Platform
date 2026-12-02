@@ -139,15 +139,15 @@ def test_google_login_non_student_sst_email_rejected(dev_client):
         assert err["error"] == "FORBIDDEN"
 
 
-def test_google_login_acca3402_special_gmail_allowed(dev_client):
-    """acca3402@gmail.com is the authorized special account and receives full 16-term curriculum access."""
-    payload = {"id_token": "mock:acca3402@gmail.com"}
+def test_google_login_special_account_allowed(dev_client):
+    """Configured special admin account is allowed and receives full 16-term curriculum access."""
+    payload = {"id_token": "mock:special-admin@example.invalid"}
     response = dev_client.post("/api/auth/google", json=payload)
     assert response.status_code == 200, response.json()
 
     data = response.json()
     user = data["user"]
-    assert user["email"] == "acca3402@gmail.com"
+    assert user["email"] == "special-admin@example.invalid"
     assert user["is_special"] is True
     assert isinstance(user.get("needs_profile_setup"), bool)
     assert user["max_allowed_term"] == 16
@@ -156,7 +156,7 @@ def test_google_login_acca3402_special_gmail_allowed(dev_client):
 
 def test_special_email_profile_setup_completion(dev_client):
     """Special user completes one-time onboarding by submitting user details via PATCH /api/users/me."""
-    login_resp = dev_client.post("/api/auth/google", json={"id_token": "mock:acca3402@gmail.com"})
+    login_resp = dev_client.post("/api/auth/google", json={"id_token": "mock:special-admin@example.invalid"})
     assert login_resp.status_code == 200
     csrf_token = login_resp.json()["csrf_token"]
     cookies = login_resp.cookies
@@ -197,7 +197,10 @@ def test_special_email_profile_setup_completion(dev_client):
 
 def test_mock_login_blocked_in_production(prod_client, monkeypatch):
     """When running in production, mock tokens must be rejected with 401 Unauthorized."""
-    monkeypatch.setattr("api.index.check_rate_limit", lambda *args, **kwargs: None)
+    async def _noop_rate_limit(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("api.routes.auth.check_rate_limit_async", _noop_rate_limit)
     payload = {"id_token": "mock:student@sst.scaler.com"}
     response = prod_client.post("/api/auth/google", json=payload)
     assert response.status_code == 401
@@ -858,7 +861,7 @@ def test_public_profile_filters_recent_comments_by_viewer_permissions(dev_mode):
     assert y2_client.post("/api/auth/google", json={"id_token": f"mock:y2.{uuid.uuid4().hex[:5]}.25bcs903@sst.scaler.com"}).status_code == 200
 
     admin_client = TestClient(app)
-    assert admin_client.post("/api/auth/google", json={"id_token": "mock:acca3402@gmail.com"}).status_code == 200
+    assert admin_client.post("/api/auth/google", json={"id_token": "mock:special-admin@example.invalid"}).status_code == 200
 
     created_cids = []
     try:
@@ -945,5 +948,243 @@ def test_public_profile_filters_recent_comments_by_viewer_permissions(dev_mode):
             in_memory_store.delete_note(nid)
         for cid in created_cids:
             in_memory_store.comments.pop(cid, None)
+
+
+def test_auth_async_rate_limiter_invoked_once_and_propagates_429_and_503(dev_client, monkeypatch):
+    """
+    Phase 1 regression: auth endpoints call check_rate_limit_async directly without
+    swallowing exceptions or retrying rejected requests.
+    """
+    from fastapi import HTTPException
+    from api.core import rate_limiter
+    import api.routes.auth as auth_routes
+
+    assert not hasattr(auth_routes, "check_rate_limit")
+
+    # 1. Verify allowed requests increment rate limit counter exactly once (not twice)
+    rate_limiter._local_rate_limit_store.clear()
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "")
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "")
+    monkeypatch.setattr(settings, "RATE_LIMIT_NONCE_MAX", 2)
+    monkeypatch.setattr(settings, "RATE_LIMIT_NONCE_WINDOW", 60)
+
+    call_count = 0
+    real_check = rate_limiter.check_rate_limit_async
+
+    async def counting_check(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return await real_check(*args, **kwargs)
+
+    monkeypatch.setattr(auth_routes, "check_rate_limit_async", counting_check)
+
+    assert dev_client.get("/api/auth/nonce").status_code == 200
+    assert dev_client.get("/api/auth/nonce").status_code == 200
+    assert call_count == 2
+
+    # 3rd request hits 429 and is NOT retried
+    blocked = dev_client.get("/api/auth/nonce")
+    assert blocked.status_code == 429
+    assert blocked.json()["error"] == "TOO_MANY_REQUESTS"
+    assert call_count == 3
+
+    # 2. Verify explicit 429 from async limiter propagates unchanged with 1 call
+    async def raise_429(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        raise HTTPException(status_code=429, detail="Too many requests for test.")
+
+    monkeypatch.setattr(auth_routes, "check_rate_limit_async", raise_429)
+    call_count = 0
+    r429 = dev_client.post("/api/auth/refresh", cookies={"refresh_token": "tok_123"})
+    assert r429.status_code == 429
+    assert r429.json()["error"] == "TOO_MANY_REQUESTS"
+    assert call_count == 1
+
+    # 3. Verify explicit 503 from async limiter propagates unchanged with 1 call
+    async def raise_503(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        raise HTTPException(status_code=503, detail="Rate limit service temporarily unavailable.")
+
+    monkeypatch.setattr(auth_routes, "check_rate_limit_async", raise_503)
+    call_count = 0
+    r503 = dev_client.post("/api/auth/google", json={"id_token": "real-google-token"})
+    assert r503.status_code == 503
+    assert r503.json()["error"] == "SERVICE_UNAVAILABLE"
+    assert call_count == 1
+
+
+def test_csrf_missing_subject_and_logout_with_expired_access_token(dev_client):
+    """
+    Phase 3 regression:
+    - Authenticated mutations / logout cannot bypass CSRF subject checks when subject is missing.
+    - Cross-user CSRF on logout is rejected with 403.
+    - Valid logout with an expired/missing access_token but valid refresh_token + CSRF token succeeds.
+    """
+    from api.index import app
+
+    client_a = TestClient(app)
+    resp_a = client_a.post("/api/auth/google", json={"id_token": "mock:logout_a.25bcs101@sst.scaler.com"})
+    assert resp_a.status_code == 200
+    csrf_a = resp_a.json()["csrf_token"]
+    refresh_a = resp_a.cookies["refresh_token"]
+
+    client_b = TestClient(app)
+    resp_b = client_b.post("/api/auth/google", json={"id_token": "mock:logout_b.25bcs102@sst.scaler.com"})
+    assert resp_b.status_code == 200
+    csrf_b = resp_b.json()["csrf_token"]
+
+    # 1. Unauthenticated logout with valid CSRF token but no cookies -> 403
+    anon_client = TestClient(app)
+    anon_logout = anon_client.post("/api/auth/logout", headers={"x-csrf-token": csrf_a})
+    assert anon_logout.status_code == 403
+
+    # 2. Cross-user CSRF on logout -> 403
+    cross_client = TestClient(app)
+    cross_client.cookies.set("refresh_token", refresh_a)
+    cross_logout = cross_client.post("/api/auth/logout", headers={"x-csrf-token": csrf_b})
+    assert cross_logout.status_code == 403
+
+    # 3. Valid logout when 15-min access_token cookie is absent/expired but refresh_token is active -> 204
+    refresh_only_client = TestClient(app)
+    refresh_only_client.cookies.set("refresh_token", refresh_a)
+    ok_logout = refresh_only_client.post("/api/auth/logout", headers={"x-csrf-token": csrf_a})
+    assert ok_logout.status_code == 204
+    assert refresh_only_client.post("/api/auth/refresh").status_code == 401
+
+
+def test_avatar_url_validation_and_legacy_fallback(dev_client, monkeypatch):
+    """
+    Phase 3 regression:
+    - Accepts valid https:// avatar URLs.
+    - Accepts None and empty string to clear avatar_url.
+    - Rejects javascript:, data:, file:, http:, embedded credentials, and malformed URLs with 422.
+    - Strips unsafe external OAuth pictures before storing and degrades legacy invalid DB values safely.
+    """
+    from google.oauth2 import id_token as google_id_token
+    from api.core.database import in_memory_store
+    from api.index import app
+
+    client = TestClient(app)
+    login_resp = client.post("/api/auth/google", json={"id_token": "mock:avatar_user.25bcs103@sst.scaler.com"})
+    assert login_resp.status_code == 200
+    csrf = login_resp.json()["csrf_token"]
+    uname = login_resp.json()["user"]["username"]
+    uid = login_resp.json()["user"]["user_id"]
+
+    # 1. Valid HTTPS URL accepted
+    ok_resp = client.patch(
+        "/api/users/me",
+        json={"avatar_url": "https://cdn.example.com/avatars/student.png"},
+        headers={"x-csrf-token": csrf},
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["avatar_url"] == "https://cdn.example.com/avatars/student.png"
+
+    # 2. Empty string clears avatar_url even when sent alone
+    clear_empty = client.patch(
+        "/api/users/me",
+        json={"avatar_url": ""},
+        headers={"x-csrf-token": csrf},
+    )
+    assert clear_empty.status_code == 200
+    assert clear_empty.json()["avatar_url"] is None
+
+    # Set again, then clear with null
+    assert client.patch(
+        "/api/users/me",
+        json={"avatar_url": "https://cdn.example.com/avatars/student2.png"},
+        headers={"x-csrf-token": csrf},
+    ).status_code == 200
+    clear_null = client.patch(
+        "/api/users/me",
+        json={"avatar_url": None},
+        headers={"x-csrf-token": csrf},
+    )
+    assert clear_null.status_code == 200
+    assert clear_null.json()["avatar_url"] is None
+
+    # 3. Dangerous / non-HTTPS / credentialed / malformed URLs rejected with 422
+    for bad_url in (
+        "javascript:alert(1)",
+        "data:image/svg+xml,<svg onload=alert(1)>",
+        "file:///etc/passwd",
+        "http://cdn.example.com/avatar.png",
+        "https://user:pass@cdn.example.com/avatar.png",
+        "https://localhost",
+        "not-a-valid-url",
+    ):
+        bad_resp = client.patch(
+            "/api/users/me",
+            json={"avatar_url": bad_url},
+            headers={"x-csrf-token": csrf},
+        )
+        assert bad_resp.status_code == 422, f"Expected 422 for {bad_url!r}, got {bad_resp.status_code}"
+
+    # 4. Legacy invalid value stored directly in persistence renders safely as None
+    in_memory_store.users[uid]["avatar_url"] = "javascript:alert(1)"
+    me_resp = client.get("/api/users/me")
+    assert me_resp.status_code == 200
+    assert me_resp.json()["avatar_url"] is None
+    pub_resp = client.get(f"/api/users/{uname}/profile")
+    assert pub_resp.status_code == 200
+    assert pub_resp.json()["avatar_url"] is None
+
+    # 5. Unsafe external Google OAuth picture is stripped before saving
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "real-google-client-id.apps.googleusercontent.com")
+    monkeypatch.setattr(settings, "ALLOW_DEV_MOCK_LOGIN", False)
+    nonce = client.get("/api/auth/nonce").json()["nonce"]
+
+    def fake_verify(token_str, request_adapter, audience):
+        return {
+            "sub": "google_sub_bad_pic",
+            "iss": "https://accounts.google.com",
+            "email": "badpic.25bcs104@sst.scaler.com",
+            "email_verified": True,
+            "hd": "sst.scaler.com",
+            "name": "Bad Pic Student",
+            "picture": "http://insecure.example.com/pic.png",
+            "nonce": nonce,
+        }
+
+    monkeypatch.setattr(google_id_token, "verify_oauth2_token", fake_verify)
+    oauth_resp = client.post("/api/auth/google", json={"id_token": "signed-tok", "nonce": nonce})
+    assert oauth_resp.status_code == 200
+    assert oauth_resp.json()["user"]["avatar_url"] is None
+
+
+def test_profile_update_rate_limit_and_username_conflict(dev_client, monkeypatch):
+    """PATCH /api/users/me returns 409 on duplicate username and 429 when exceeding rate limit."""
+    from api.core.rate_limiter import _local_rate_limit_store
+    from api.index import app
+
+    _local_rate_limit_store.clear()
+
+    client_a = TestClient(app)
+    resp_a = client_a.post("/api/auth/google", json={"id_token": "mock:prof_a.25bcs301@sst.scaler.com"})
+    assert resp_a.status_code == 200
+    csrf_a = resp_a.json()["csrf_token"]
+
+    client_b = TestClient(app)
+    resp_b = client_b.post("/api/auth/google", json={"id_token": "mock:prof_b.25bcs302@sst.scaler.com"})
+    assert resp_b.status_code == 200
+    csrf_b = resp_b.json()["csrf_token"]
+
+    taken_name = "taken_handle_409"
+    assert client_a.patch("/api/users/me", json={"username": taken_name}, headers={"x-csrf-token": csrf_a}).status_code == 200
+    conflict = client_b.patch("/api/users/me", json={"username": taken_name}, headers={"x-csrf-token": csrf_b})
+    assert conflict.status_code == 409
+    assert conflict.json()["error"] == "CONFLICT"
+
+    _local_rate_limit_store.clear()
+    monkeypatch.setattr(settings, "RATE_LIMIT_PROFILE_UPDATE_MAX", 2)
+    assert client_a.patch("/api/users/me", json={"display_name": "Alpha One"}, headers={"x-csrf-token": csrf_a}).status_code == 200
+    assert client_a.patch("/api/users/me", json={"display_name": "Alpha Two"}, headers={"x-csrf-token": csrf_a}).status_code == 200
+    limited = client_a.patch("/api/users/me", json={"display_name": "Alpha Three"}, headers={"x-csrf-token": csrf_a})
+    assert limited.status_code == 429
+
+
+
 
 
