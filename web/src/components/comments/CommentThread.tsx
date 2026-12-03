@@ -23,7 +23,7 @@ interface CommentThreadProps {
   comment: ThreadedComment;
   currentUserId?: string;
   onVote: (commentId: string, action: 'upvote' | 'downvote') => void;
-  onReply: (content: string, parentId?: string | null) => Promise<void>;
+  onReply: (content: string, parentId?: string | null) => Promise<boolean>;
   onDelete: (commentId: string) => void;
   onReport: (commentId: string) => void;
   onLoadMoreReplies?: (parentId: string) => Promise<void>;
@@ -59,14 +59,14 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
 
   const handleSendReply = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!replyContent.trim()) return;
+    if (isSubmittingReply || !replyContent.trim()) return;
+    setIsSubmittingReply(true);
     try {
-      setIsSubmittingReply(true);
-      await onReply(replyContent.trim(), comment.id);
-      setReplyContent('');
-      setIsReplying(false);
-    } catch {
-      // Error surfaced via parent toast
+      const succeeded = await onReply(replyContent.trim(), comment.id);
+      if (succeeded) {
+        setReplyContent('');
+        setIsReplying(false);
+      }
     } finally {
       setIsSubmittingReply(false);
     }

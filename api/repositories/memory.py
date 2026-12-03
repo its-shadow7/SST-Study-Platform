@@ -121,6 +121,19 @@ class _InMemoryNotesRepo:
             meta["term_number"] = doc["term_number"]
         return meta
 
+    def get_quiz_doc(self, note_id: str) -> Optional[dict]:
+        doc = self._store.get_note(note_id)
+        if not doc:
+            return None
+        quiz_doc: Dict[str, Any] = {
+            "note_id": doc.get("note_id", note_id),
+            "approval_status": doc.get("approval_status", "approved"),
+        }
+        for field in ("term", "term_number", "topic_title", "quiz"):
+            if field in doc:
+                quiz_doc[field] = doc[field]
+        return quiz_doc
+
     def exists(self, note_id: str) -> bool:
         return self._store.get_note(note_id) is not None
 
@@ -152,7 +165,7 @@ class _InMemoryCommentsRepo:
         sort: str = "top",
         limit: int = 20,
         cursor: Optional[str] = None,
-        reply_preview_limit: int = 5,
+        reply_preview_limit: int = 3,
         target_comment_id: Optional[str] = None,
     ) -> Tuple[List[dict], Optional[str], bool]:
         return self._store.get_comments_for_note_paginated(

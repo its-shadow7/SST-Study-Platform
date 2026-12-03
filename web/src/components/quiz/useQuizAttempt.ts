@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Quiz, QuizQuestion } from '@/types/note';
 import { api } from '@/services/apiClient';
 import { useAuth } from '@/context/AuthContext';
@@ -18,6 +18,12 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
   const [isSavingAttempt, setIsSavingAttempt] = useState<boolean>(false);
   const [showResetModal, setShowResetModal] = useState<boolean>(false);
   const [isResetting, setIsResetting] = useState<boolean>(false);
+
+  const activeNoteIdRef = useRef<string | undefined>(noteId);
+  const activeLoadIdRef = useRef<number>(0);
+  const hasLocalInteractionRef = useRef<boolean>(false);
+  const quizQuestionsRef = useRef(quiz.questions);
+  quizQuestionsRef.current = quiz.questions;
 
   const totalQuestions = quiz.questions.length;
   const currentQ: QuizQuestion = quiz.questions[currentIndex] || quiz.questions[0];
@@ -64,45 +70,67 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
   }, [noteId, isCompleted, serverScore, correctCount]);
 
   useEffect(() => {
-    if (!noteId || !user) {
+    activeNoteIdRef.current = noteId;
+    hasLocalInteractionRef.current = false;
+    const loadId = ++activeLoadIdRef.current;
+
+    // Reset note-specific quiz state immediately when noteId changes so stale
+    // answers, feedback, or completion status never carry over to another lecture.
+    setCurrentIndex(0);
+    setSelectedAnswers({});
+    setCheckedQuestions({});
+    setQuestionFeedback({});
+    setServerScore(0);
+    setIsCompleted(false);
+    setShowResetModal(false);
+
+    if (!noteId || !user?.user_id) {
       setIsLoadingSaved(false);
       return;
     }
 
-    let isMounted = true;
+    setIsLoadingSaved(true);
     api
       .get<SavedQuizAttempt>(`/api/notes/${encodeURIComponent(noteId)}/quiz/attempt`)
       .then((attempt) => {
-        if (!isMounted || !attempt) return;
+        if (activeLoadIdRef.current !== loadId || activeNoteIdRef.current !== noteId || !attempt) {
+          return;
+        }
 
         const savedAnswers = attempt.selected_answers || {};
         const savedChecked = attempt.checked_questions || {};
         const savedCompleted = Boolean(attempt.is_completed);
 
-        setSelectedAnswers(savedAnswers);
-        setCheckedQuestions(savedChecked);
-        setQuestionFeedback(attempt.question_feedback || {});
-        setServerScore(attempt.score ?? 0);
-        setIsCompleted(savedCompleted);
+        // Preserve any answer selections the student made while the initial GET was still in flight
+        setSelectedAnswers((prev) => ({ ...savedAnswers, ...prev }));
+        setCheckedQuestions((prev) => ({ ...savedChecked, ...prev }));
+        setQuestionFeedback((prev) => ({ ...(attempt.question_feedback || {}), ...prev }));
+        if (!hasLocalInteractionRef.current) {
+          setServerScore(attempt.score ?? 0);
+          setIsCompleted(savedCompleted);
 
-        if (!savedCompleted) {
-          const firstUncheckedIdx = quiz.questions.findIndex((q) => !savedChecked[q.id]);
-          if (firstUncheckedIdx >= 0) {
-            setCurrentIndex(firstUncheckedIdx);
+          if (!savedCompleted) {
+            const firstUncheckedIdx = quizQuestionsRef.current.findIndex((q) => !savedChecked[q.id]);
+            if (firstUncheckedIdx >= 0) {
+              setCurrentIndex(firstUncheckedIdx);
+            }
           }
         }
       })
       .catch((err) => {
+        if (activeLoadIdRef.current !== loadId) return;
         console.warn('Could not load saved quiz attempt from server:', err);
       })
       .finally(() => {
-        if (isMounted) setIsLoadingSaved(false);
+        if (activeLoadIdRef.current === loadId) {
+          setIsLoadingSaved(false);
+        }
       });
 
     return () => {
-      isMounted = false;
+      activeLoadIdRef.current += 1;
     };
-  }, [noteId, user, quiz.questions]);
+  }, [noteId, user?.user_id]);
 
   const persistAttempt = useCallback(
     async (
@@ -111,18 +139,19 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
       newCompleted: boolean
     ): Promise<SavedQuizAttempt | null> => {
       if (!noteId || !user) return null;
+      const targetNoteId = noteId;
 
       setIsSavingAttempt(true);
       try {
         const res = await api.put<SavedQuizAttempt>(
-          `/api/notes/${encodeURIComponent(noteId)}/quiz/attempt`,
+          `/api/notes/${encodeURIComponent(targetNoteId)}/quiz/attempt`,
           {
             selected_answers: newAnswers,
             checked_questions: newChecked,
             is_completed: newCompleted,
           }
         );
-        if (res && typeof res === 'object') {
+        if (activeNoteIdRef.current === targetNoteId && res && typeof res === 'object') {
           setSelectedAnswers(res.selected_answers ?? newAnswers);
           setCheckedQuestions(res.checked_questions ?? newChecked);
           setQuestionFeedback(res.question_feedback || {});
@@ -131,11 +160,15 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
         }
         return res;
       } catch (err: any) {
-        console.error('Failed to sync quiz attempt to database:', err);
-        toast.error(err?.message || 'Failed to check answer. Please try again.');
+        if (activeNoteIdRef.current === targetNoteId) {
+          console.error('Failed to sync quiz attempt to database:', err);
+          toast.error(err?.message || 'Failed to check answer. Please try again.');
+        }
         return null;
       } finally {
-        setIsSavingAttempt(false);
+        if (activeNoteIdRef.current === targetNoteId) {
+          setIsSavingAttempt(false);
+        }
       }
     },
     [noteId, user]
@@ -143,6 +176,7 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
 
   const handleSelectOption = (optId: string) => {
     if (isChecked || isSavingAttempt) return;
+    hasLocalInteractionRef.current = true;
 
     if (currentQ.type === 'single_choice') {
       setSelectedAnswers((prev) => {
@@ -173,6 +207,7 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
 
   const handleCheckAnswer = useCallback(async () => {
     if (currentSelected.length === 0 || isSavingAttempt) return;
+    hasLocalInteractionRef.current = true;
 
     const nextChecked = {
       ...checkedQuestions,
@@ -197,6 +232,7 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
   ]);
 
   const handleResetCurrentQuestion = useCallback(async () => {
+    hasLocalInteractionRef.current = true;
     const updatedAnswers = { ...selectedAnswers };
     delete updatedAnswers[currentQ.id];
 
@@ -230,11 +266,14 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
   ]);
 
   const handleConfirmResetEntireQuiz = async () => {
+    const targetNoteId = noteId;
+    hasLocalInteractionRef.current = true;
     setIsResetting(true);
     try {
-      if (noteId && user) {
-        await api.delete(`/api/notes/${encodeURIComponent(noteId)}/quiz/attempt`);
+      if (targetNoteId && user) {
+        await api.delete(`/api/notes/${encodeURIComponent(targetNoteId)}/quiz/attempt`);
       }
+      if (activeNoteIdRef.current !== targetNoteId) return;
       setSelectedAnswers({});
       setCheckedQuestions({});
       setQuestionFeedback({});
@@ -244,9 +283,13 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
       setShowResetModal(false);
       toast.success('All questions in this topic quiz have been reset.');
     } catch (err: any) {
-      toast.error(err?.message || 'Failed to reset quiz. Please try again.');
+      if (activeNoteIdRef.current === targetNoteId) {
+        toast.error(err?.message || 'Failed to reset quiz. Please try again.');
+      }
     } finally {
-      setIsResetting(false);
+      if (activeNoteIdRef.current === targetNoteId) {
+        setIsResetting(false);
+      }
     }
   };
 

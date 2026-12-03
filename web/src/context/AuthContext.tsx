@@ -1,6 +1,8 @@
 import React, { createContext, useContext, useState, useEffect, useRef, ReactNode } from 'react';
 import { User } from '../types/note';
 import { api, getCsrfToken, setCsrfToken } from '../services/apiClient';
+import { buildAuthCacheScope, setNotesCacheScope } from '../services/notesService';
+import { setWorkspaceCacheScope } from '../services/workspaceService';
 
 interface AuthContextType {
   user: User | null;
@@ -29,6 +31,13 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [error, setError] = useState<string | null>(null);
   const hasInitializedAuth = useRef(false);
 
+  const applyAuthenticatedUser = (nextUser: User | null) => {
+    const scope = buildAuthCacheScope(nextUser);
+    setNotesCacheScope(scope);
+    setWorkspaceCacheScope(scope);
+    setUser(nextUser);
+  };
+
   const initAuth = async () => {
     setLoading(true);
     try {
@@ -37,11 +46,11 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       // so using it here would leave us without a CSRF token after a page reload,
       // breaking logout and delete account.
       const authData = await api.post<{ user: User; csrf_token: string }>('/api/auth/refresh');
-      setUser(authData.user);
+      applyAuthenticatedUser(authData.user);
       setCsrfToken(authData.csrf_token);
       setError(null);
     } catch {
-      setUser(null);
+      applyAuthenticatedUser(null);
       setCsrfToken(null);
     } finally {
       setLoading(false);
@@ -67,7 +76,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         payload.nonce = nonce;
       }
       const res = await api.post<{ user: User; csrf_token: string }>('/api/auth/google', payload);
-      setUser(res.user);
+      applyAuthenticatedUser(res.user);
       setCsrfToken(res.csrf_token);
     } catch (err: any) {
       setError(err.message || 'Google sign-in failed');
@@ -82,7 +91,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setLoading(true);
       setError(null);
       const res = await api.post<{ user: User; csrf_token: string }>('/api/auth/google', { id_token: `mock:${email}` });
-      setUser(res.user);
+      applyAuthenticatedUser(res.user);
       setCsrfToken(res.csrf_token);
     } catch (err: any) {
       if (import.meta.env.DEV && (!err.status || err.status >= 500)) {
@@ -109,7 +118,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           max_allowed_term: 16,
           is_special: isSpecial
         };
-        setUser(mockUser);
+        applyAuthenticatedUser(mockUser);
         setCsrfToken('mock_csrf_dev');
         setError(null);
         return;
@@ -134,7 +143,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     } catch (err) {
       console.warn('Logout error', err);
     } finally {
-      setUser(null);
+      applyAuthenticatedUser(null);
       setCsrfToken(null);
     }
   };
@@ -155,18 +164,18 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       return;
     }
 
-    setUser(null);
+    applyAuthenticatedUser(null);
     setCsrfToken(null);
   };
 
   const refreshSession = async (): Promise<boolean> => {
     try {
       const res = await api.post<{ user: User; csrf_token: string }>('/api/auth/refresh');
-      setUser(res.user);
+      applyAuthenticatedUser(res.user);
       setCsrfToken(res.csrf_token);
       return true;
     } catch {
-      setUser(null);
+      applyAuthenticatedUser(null);
       return false;
     }
   };
@@ -180,7 +189,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     needs_profile_setup?: boolean;
   }): Promise<User> => {
     const updatedUser = await api.patch<User>('/api/users/me', updates);
-    setUser(updatedUser);
+    applyAuthenticatedUser(updatedUser);
     return updatedUser;
   };
 

@@ -1064,7 +1064,7 @@ def test_cursor_pagination_threads_replies_and_deep_links(monkeypatch):
     assert client.get(f"/api/notes/{note_id}/comments?cursor=not-valid-base64!").status_code == 400
     assert client.get(f"/api/notes/{note_id}/comments?sort=newest&cursor={p1_cursor}").status_code == 400
 
-    # Add 8 replies under roots[6] (first page top root) and verify bounded preview=5 + paginated /replies
+    # Add 8 replies under roots[6] (first page top root) and verify bounded preview=3 + paginated /replies
     reply_ids = []
     for j in range(8):
         rep = in_memory_store.add_comment(
@@ -1082,7 +1082,7 @@ def test_cursor_pagination_threads_replies_and_deep_links(monkeypatch):
     assert top_root["reply_count"] == 8
     assert top_root["has_more_replies"] is True
     loaded_replies = [c for c in p1["comments"] if c["parent_id"] == roots[6]["id"]]
-    assert len(loaded_replies) == 5
+    assert len(loaded_replies) == 3
 
     # Paginate /replies endpoint
     rep_p1 = client.get(f"/api/notes/{note_id}/comments/{roots[6]['id']}/replies?limit=5")
@@ -1116,6 +1116,56 @@ def test_cursor_pagination_threads_replies_and_deep_links(monkeypatch):
     assert len(deep_ids) == len(set(deep_ids))
     assert roots[0]["id"] in deep_ids
     assert deep_child["id"] in deep_ids
+
+
+def test_reply_creation_succeeds_even_if_notification_fails():
+    """
+    Notification delivery failure must not fail comment creation (201) after the
+    comment has already been persisted, preventing duplicate comment retries.
+    """
+    from dataclasses import replace
+    from api.repositories import get_repositories
+
+    suffix = uuid.uuid4().hex[:6]
+    parent_client = TestClient(app)
+    p_csrf, _ = _login(parent_client, f"notif_p.{suffix}.25bcs150@sst.scaler.com")
+    reply_client = TestClient(app)
+    r_csrf, _ = _login(reply_client, f"notif_r.{suffix}.25bcs151@sst.scaler.com")
+    note_id = _new_test_note()
+
+    root_res = parent_client.post(
+        f"/api/notes/{note_id}/comments",
+        json={"content": "Parent comment before notification outage"},
+        headers={"x-csrf-token": p_csrf},
+    )
+    assert root_res.status_code == 201
+    parent_id = root_res.json()["id"]
+
+    real_repos = get_repositories()
+
+    class FailingNotificationsRepo:
+        def __getattr__(self, name):
+            return getattr(real_repos.notifications, name)
+
+        def create(self, *args, **kwargs):
+            raise RuntimeError("Simulated notification store outage")
+
+    app.dependency_overrides[get_repositories] = lambda: replace(
+        real_repos, notifications=FailingNotificationsRepo()
+    )
+    try:
+        reply_res = reply_client.post(
+            f"/api/notes/{note_id}/comments",
+            json={"content": "Persisted reply despite notif error", "parent_id": parent_id},
+            headers={"x-csrf-token": r_csrf},
+        )
+        assert reply_res.status_code == 201
+        assert reply_res.json()["content"] == "Persisted reply despite notif error"
+
+        listed = parent_client.get(f"/api/notes/{note_id}/comments").json()["comments"]
+        assert any(c["id"] == reply_res.json()["id"] for c in listed)
+    finally:
+        app.dependency_overrides.pop(get_repositories, None)
 
 
 

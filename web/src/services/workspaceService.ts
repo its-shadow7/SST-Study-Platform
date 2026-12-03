@@ -2,21 +2,76 @@ import { NotificationListResponse } from '@/types/note';
 import { ScratchpadData, ScratchpadSummary } from '@/types/scratchpad';
 import { api } from './apiClient';
 
-let scratchpadSummaryCache: { noteIds: string[]; timestamp: number } | null = null;
+let activeSummaryScope: string | null = null;
+let summaryGeneration = 0;
+let scratchpadSummaryCache: { scope: string; noteIds: string[]; timestamp: number } | null = null;
+let inFlightSummaryRequest: {
+  scope: string | null;
+  generation: number;
+  promise: Promise<string[]>;
+} | null = null;
 const SUMMARY_TTL_MS = 30 * 1000;
 
-export function invalidateScratchpadSummaryCache(): void {
+export function setWorkspaceCacheScope(scope: string | null): void {
+  if (scope === activeSummaryScope) return;
+  activeSummaryScope = scope;
+  summaryGeneration += 1;
   scratchpadSummaryCache = null;
+  inFlightSummaryRequest = null;
+}
+
+export function invalidateScratchpadSummaryCache(): void {
+  summaryGeneration += 1;
+  scratchpadSummaryCache = null;
+  inFlightSummaryRequest = null;
 }
 
 export async function fetchScratchpadSummary(): Promise<string[]> {
-  if (scratchpadSummaryCache && Date.now() - scratchpadSummaryCache.timestamp < SUMMARY_TTL_MS) {
+  const reqScope = activeSummaryScope;
+  const reqGen = summaryGeneration;
+
+  if (
+    reqScope !== null &&
+    scratchpadSummaryCache &&
+    scratchpadSummaryCache.scope === reqScope &&
+    Date.now() - scratchpadSummaryCache.timestamp < SUMMARY_TTL_MS
+  ) {
     return scratchpadSummaryCache.noteIds;
   }
-  const data = await api.get<ScratchpadSummary>('/api/scratchpads/summary');
-  const noteIds = data?.note_ids || [];
-  scratchpadSummaryCache = { noteIds, timestamp: Date.now() };
-  return noteIds;
+
+  if (
+    inFlightSummaryRequest &&
+    inFlightSummaryRequest.scope === reqScope &&
+    inFlightSummaryRequest.generation === reqGen
+  ) {
+    return inFlightSummaryRequest.promise;
+  }
+
+  const requestPromise = api
+    .get<ScratchpadSummary>('/api/scratchpads/summary')
+    .then((data) => {
+      const noteIds = data?.note_ids || [];
+      if (reqScope !== null && reqGen === summaryGeneration && activeSummaryScope === reqScope) {
+        scratchpadSummaryCache = { scope: reqScope, noteIds, timestamp: Date.now() };
+      }
+      return noteIds;
+    })
+    .finally(() => {
+      if (
+        inFlightSummaryRequest &&
+        inFlightSummaryRequest.scope === reqScope &&
+        inFlightSummaryRequest.generation === reqGen
+      ) {
+        inFlightSummaryRequest = null;
+      }
+    });
+
+  inFlightSummaryRequest = {
+    scope: reqScope,
+    generation: reqGen,
+    promise: requestPromise,
+  };
+  return requestPromise;
 }
 
 export async function fetchScratchpad(noteId: string): Promise<ScratchpadData> {

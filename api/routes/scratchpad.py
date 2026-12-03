@@ -54,7 +54,7 @@ def get_scratchpad(
     )
     clean_note_id = note["note_id"]
     user_id = user["user_id"]
-    with measure_stage("db"):
+    with measure_stage("db_wait"):
         doc = repos.scratchpads.get(user_id, clean_note_id)
     if not doc:
         return ScratchpadResponse(

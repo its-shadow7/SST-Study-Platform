@@ -1,9 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { NoteSection } from '@/types/note';
 import { Scratchpad } from '@/components/Scratchpad';
-import { api } from '@/services/apiClient';
+import { fetchScratchpadSummary } from '@/services/workspaceService';
 import { useAuth } from '@/context/AuthContext';
-import { ScratchpadData } from '@/types/scratchpad';
 import {
   AlignLeft,
   PenLine,
@@ -23,18 +22,22 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ noteId, sections }) 
   const [hasPersonalNotes, setHasPersonalNotes] = useState<boolean>(false);
   const [activeSectionId, setActiveSectionId] = useState<string>('');
 
-  // Check if current lecture note has saved scratchpad content to display indicator dot
+  const handleHasNotesChange = useCallback((has: boolean) => {
+    setHasPersonalNotes(has);
+  }, []);
+
+  // Check lightweight scratchpad summary so indicator dot does not trigger a full scratchpad GET
   useEffect(() => {
-    if (!user) {
+    if (!user?.user_id || !noteId) {
       setHasPersonalNotes(false);
       return;
     }
 
     let isSubscribed = true;
-    api.get<ScratchpadData>(`/api/notes/${noteId}/scratchpad`)
-      .then((data) => {
+    fetchScratchpadSummary()
+      .then((noteIds) => {
         if (isSubscribed) {
-          setHasPersonalNotes((data?.content || '').trim().length > 0);
+          setHasPersonalNotes(noteIds.includes(noteId));
         }
       })
       .catch(() => {
@@ -46,12 +49,15 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ noteId, sections }) 
     return () => {
       isSubscribed = false;
     };
-  }, [noteId, user]);
+  }, [noteId, user?.user_id]);
 
   // Intersection observer for Table of Contents
   useEffect(() => {
     if (sections.length > 0 && !activeSectionId) {
       setActiveSectionId(sections[0].section_id);
+    }
+    if (typeof IntersectionObserver === 'undefined') {
+      return;
     }
 
     const observer = new IntersectionObserver(
@@ -165,7 +171,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ noteId, sections }) 
         <div className="flex-1 overflow-hidden">
           <Scratchpad
             noteId={noteId}
-            onHasNotesChange={(has) => setHasPersonalNotes(has)}
+            onHasNotesChange={handleHasNotesChange}
           />
         </div>
       )}

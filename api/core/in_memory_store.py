@@ -439,7 +439,7 @@ class InMemoryStore:
         sort: str = "top",
         limit: int = 20,
         cursor: Optional[str] = None,
-        reply_preview_limit: int = 5,
+        reply_preview_limit: int = 3,
         target_comment_id: Optional[str] = None,
     ) -> Tuple[List[dict], Optional[str], bool]:
         from api.repositories.pagination import decode_comment_cursor, encode_comment_cursor
@@ -505,9 +505,10 @@ class InMemoryStore:
                     combined.append(self._hydrate_comment_author(child))
                     lvl1_ids.append(child["id"])
 
+        lvl2_limit = min(reply_preview_limit, 2)
         for pid in lvl1_ids:
             children = by_parent.get(pid, [])
-            preview = children[:reply_preview_limit]
+            preview = children[:lvl2_limit]
             loaded_map[pid] = len(preview)
             for child in preview:
                 if child["id"] not in seen_ids:

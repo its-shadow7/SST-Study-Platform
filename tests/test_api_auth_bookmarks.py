@@ -1184,6 +1184,74 @@ def test_profile_update_rate_limit_and_username_conflict(dev_client, monkeypatch
     assert limited.status_code == 429
 
 
+def test_login_rate_limiting_separates_ip_flood_and_verified_sub(dev_client, monkeypatch):
+    """
+    Invalid login tokens are rate-limited by IP (not arbitrary id_token prefixes),
+    and valid logins are additionally rate-limited by verified Google sub across IPs.
+    """
+    from google.oauth2 import id_token as google_id_token
+    from api.core.rate_limiter import _local_rate_limit_store
+
+    _local_rate_limit_store.clear()
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "real-cid.apps.googleusercontent.com")
+    monkeypatch.setattr(settings, "ALLOW_DEV_MOCK_LOGIN", False)
+    monkeypatch.setattr(settings, "RATE_LIMIT_LOGIN_MAX", 2)
+    monkeypatch.setattr(settings, "RATE_LIMIT_LOGIN_WINDOW", 60)
+
+    def _reject_token(*args, **kwargs):
+        raise ValueError("Invalid token signature")
+
+    monkeypatch.setattr(google_id_token, "verify_oauth2_token", _reject_token)
+
+    # 1. Invalid tokens from same IP with different token prefixes share IP budget and hit 429 on 3rd
+    for idx in range(2):
+        r = dev_client.post(
+            "/api/auth/google",
+            json={"id_token": f"bad-prefix-{idx}-token"},
+            headers={"x-vercel-forwarded-for": "198.51.100.10"},
+        )
+        assert r.status_code == 401
+    blocked_ip = dev_client.post(
+        "/api/auth/google",
+        json={"id_token": "completely-different-prefix-token"},
+        headers={"x-vercel-forwarded-for": "198.51.100.10"},
+    )
+    assert blocked_ip.status_code == 429
+
+    # 2. Valid tokens for the same verified sub from rotating IPs hit verified-user limiter on 3rd
+    _local_rate_limit_store.clear()
+    nonces = [dev_client.get("/api/auth/nonce").json()["nonce"] for _ in range(3)]
+
+    def _accept_token(token_str, adapter, audience):
+        idx = int(token_str.rsplit("-", 1)[-1])
+        return {
+            "sub": "verified_stable_google_sub",
+            "iss": "https://accounts.google.com",
+            "email": "ratelimit.25bcs888@sst.scaler.com",
+            "email_verified": True,
+            "hd": "sst.scaler.com",
+            "name": "Rate Limit Student",
+            "nonce": nonces[idx],
+        }
+
+    monkeypatch.setattr(google_id_token, "verify_oauth2_token", _accept_token)
+
+    for idx, ip in enumerate(("203.0.113.1", "203.0.113.2")):
+        ok = dev_client.post(
+            "/api/auth/google",
+            json={"id_token": f"valid-jwt-prefix-{idx}-{idx}", "nonce": nonces[idx]},
+            headers={"x-vercel-forwarded-for": ip},
+        )
+        assert ok.status_code == 200
+
+    blocked_sub = dev_client.post(
+        "/api/auth/google",
+        json={"id_token": "valid-jwt-prefix-new-2", "nonce": nonces[2]},
+        headers={"x-vercel-forwarded-for": "203.0.113.3"},
+    )
+    assert blocked_sub.status_code == 429
+
+
 
 
 

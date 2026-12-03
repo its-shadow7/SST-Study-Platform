@@ -112,13 +112,13 @@ def _to_user_response(user_doc: dict, batch_info: dict) -> UserResponse:
     )
 
 
-def _complete_google_login(
+def _verify_google_login_identity(
     id_token_str: str,
     nonce: Optional[str],
     in_dev_mode: bool,
     is_mock: bool,
-) -> tuple[dict, dict, str, str, str]:
-    """Synchronous Google OAuth/DB/CSRF handshake executed in the worker threadpool."""
+) -> tuple[str, str, str, Optional[str], dict, bool]:
+    """Verifies Google ID token, nonce, and academic domain eligibility in the threadpool."""
     id_info = verify_google_id_token(id_token_str, expected_nonce=nonce)
     sub = id_info["sub"]
     email = id_info.get("email", "").lower().strip()
@@ -127,7 +127,18 @@ def _complete_google_login(
 
     is_special = is_special_email(email)
     batch_info = _resolve_batch_info_or_forbid(email, allow_dev_keywords=(in_dev_mode and is_mock))
+    return sub, email, name, picture, batch_info, is_special
 
+
+def _create_google_login_session(
+    sub: str,
+    email: str,
+    name: str,
+    picture: Optional[str],
+    batch_info: dict,
+    is_special: bool,
+) -> tuple[dict, str, str, str]:
+    """Persists verified user upsert + refresh session and mints JWT/CSRF tokens in threadpool."""
     repos = get_repositories()
     now_utc = datetime.now(timezone.utc)
     raw_refresh, refresh_hash = generate_refresh_token()
@@ -150,7 +161,7 @@ def _complete_google_login(
     user_role = user_doc.get("role") or ("admin" if is_special else "student")
     access_jwt = create_access_jwt(sub=sub, email=email, role=user_role)
     csrf_token = generate_csrf_token(sub=sub)
-    return user_doc, batch_info, access_jwt, raw_refresh, csrf_token
+    return user_doc, access_jwt, raw_refresh, csrf_token
 
 
 def _rotate_refresh_session(
@@ -215,18 +226,35 @@ async def login_google(
         await check_rate_limit_async(
             request,
             action="login",
-            identifier=body.id_token[:20],
+            identifier="ip",
             max_requests=settings.RATE_LIMIT_LOGIN_MAX,
             window_seconds=settings.RATE_LIMIT_LOGIN_WINDOW,
         )
 
     _validate_login_origin(request, in_dev_mode)
-    user_doc, batch_info, access_jwt, raw_refresh, csrf_token = await run_in_threadpool(
-        _complete_google_login,
+    sub, email, name, picture, batch_info, is_special = await run_in_threadpool(
+        _verify_google_login_identity,
         body.id_token,
         body.nonce,
         in_dev_mode,
         is_mock,
+    )
+    if not (in_dev_mode and is_mock):
+        await enforce_rate_limit(
+            limiter_key=f"rate_limit:login_user:{hash_token(sub)[:16]}",
+            max_requests=settings.RATE_LIMIT_LOGIN_MAX,
+            window_seconds=settings.RATE_LIMIT_LOGIN_WINDOW,
+            detail="Too many requests for login. Please wait a moment before trying again.",
+        )
+
+    user_doc, access_jwt, raw_refresh, csrf_token = await run_in_threadpool(
+        _create_google_login_session,
+        sub,
+        email,
+        name,
+        picture,
+        batch_info,
+        is_special,
     )
     set_auth_cookies(response, access_jwt, raw_refresh)
 

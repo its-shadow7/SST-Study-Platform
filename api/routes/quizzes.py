@@ -149,7 +149,7 @@ def get_quiz_attempt(
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     """Synchronous handler (threadpool): fetches student's saved quiz progress."""
-    note = require_note_access(note_id, user, repos)
+    note = require_note_access(note_id, user, repos, quiz_only=True)
     clean_note_id = note["note_id"]
     user_id = user["user_id"]
     doc = repos.quizzes.get_attempt(user_id, clean_note_id)
@@ -196,7 +196,7 @@ def _save_quiz_attempt_sync(
     repos: RepositoryBundle,
 ) -> QuizAttemptResponse:
     """Synchronous quiz grading and DB write executed in threadpool."""
-    note = require_note_access(note_id, user, repos)
+    note = require_note_access(note_id, user, repos, quiz_only=True)
     clean_note_id = note["note_id"]
     user_id = user["user_id"]
     graded = _grade_quiz_attempt(note, payload)

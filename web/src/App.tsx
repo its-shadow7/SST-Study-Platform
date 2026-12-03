@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useState, useEffect } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useRef } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
 import { NoteIndexItem } from '@/types/note';
@@ -35,6 +35,7 @@ export const App: React.FC = () => {
   const [isMobileOpen, setIsMobileOpen] = useState(false);
   const [indexLoading, setIndexLoading] = useState(false);
   const [indexError, setIndexError] = useState<string | null>(null);
+  const indexRequestIdRef = useRef(0);
 
   // Global Ctrl+K / Cmd+K search listener
   useEffect(() => {
@@ -49,9 +50,11 @@ export const App: React.FC = () => {
   }, []);
 
   const loadNotesIndex = () => {
+    const reqId = ++indexRequestIdRef.current;
     if (!user) {
       setNotesIndex([]);
       setIndexError(null);
+      setIndexLoading(false);
       return;
     }
 
@@ -60,21 +63,26 @@ export const App: React.FC = () => {
 
     fetchNotesIndex()
       .then((data) => {
+        if (indexRequestIdRef.current !== reqId) return;
         setNotesIndex(data);
         setIndexLoading(false);
         setIndexError(null);
       })
       .catch((err) => {
+        if (indexRequestIdRef.current !== reqId) return;
         console.warn('Could not fetch notes index:', err);
         setIndexError('Failed to load course catalogue. Please verify your connection.');
         setIndexLoading(false);
       });
   };
 
-  // Fetch approved notes index once authenticated
+  // Fetch approved notes index once authenticated and invalidate in-flight loads on principal changes
   useEffect(() => {
     loadNotesIndex();
-  }, [user]);
+    return () => {
+      indexRequestIdRef.current += 1;
+    };
+  }, [user?.user_id, user?.role, user?.max_allowed_term, user?.is_special]);
 
   // Loading screen while checking existing auth session
   if (authLoading) {

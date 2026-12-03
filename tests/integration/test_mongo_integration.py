@@ -812,6 +812,8 @@ def test_mongo_comments_cursor_pagination_and_explain(mongo_db):
 
         def _stages(node):
             out = [node["stage"]] if "stage" in node else []
+            if "queryPlan" in node:
+                out.extend(_stages(node["queryPlan"]))
             if "inputStage" in node:
                 out.extend(_stages(node["inputStage"]))
             for sub in node.get("inputStages", []):
@@ -821,6 +823,45 @@ def test_mongo_comments_cursor_pagination_and_explain(mongo_db):
         names = _stages(wp)
         assert "SORT" not in names, f"Unexpected SORT stage for {sort_mode}: {wp}"
         assert "IXSCAN" in names
+
+    # Verify reply-count aggregation restricts by note_id and uses IXSCAN (never COLLSCAN)
+    reply_count_exp = mongo_db.command(
+        "explain",
+        {
+            "aggregate": Collections.COMMENTS,
+            "pipeline": [
+                {
+                    "$match": {
+                        "note_id": note_id,
+                        "parent_id": {"$in": [roots[5], roots[0]]},
+                        "$or": [
+                            {"status": {"$in": ["published", "reported"]}},
+                            {"status": {"$exists": False}},
+                        ],
+                    }
+                },
+                {"$group": {"_id": "$parent_id", "count": {"$sum": 1}}},
+            ],
+            "cursor": {},
+        },
+        verbosity="executionStats",
+    )
+    rc_qp = (
+        reply_count_exp["stages"][0]["$cursor"]["queryPlanner"]
+        if "stages" in reply_count_exp
+        else reply_count_exp["queryPlanner"]
+    )
+    rc_names = _stages(rc_qp["winningPlan"])
+    assert "COLLSCAN" not in rc_names, f"Reply-count aggregation fell back to COLLSCAN: {rc_qp['winningPlan']}"
+    assert "IXSCAN" in rc_names, f"Expected IXSCAN in reply-count plan, got: {rc_qp['winningPlan']}"
+    rc_stats = (
+        reply_count_exp["stages"][0]["$cursor"].get("executionStats", {})
+        if "stages" in reply_count_exp
+        else reply_count_exp.get("executionStats", {})
+    )
+    if "totalDocsExamined" in rc_stats:
+        # Must examine only documents matching note_id + parent_id, never scanning unrelated notes
+        assert rc_stats["totalDocsExamined"] <= 10
 
 
 

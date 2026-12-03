@@ -79,7 +79,7 @@ def get_comments_for_note(
     )
     clean_target = comment_id.strip() if comment_id and comment_id.strip() else None
     try:
-        with measure_stage("db"):
+        with measure_stage("db_wait"):
             raw_comments, next_cursor, has_more = repos.comments.list_for_note_paginated(
                 note["note_id"],
                 sort=sort,
@@ -121,7 +121,8 @@ def get_comment_replies(
         request, note_id, repos, metadata_only=True
     )
     clean_parent_id = parent_id.strip()
-    parent = repos.comments.get_by_id(clean_parent_id)
+    with measure_stage("db_wait"):
+        parent = repos.comments.get_by_id(clean_parent_id)
     if not parent or parent.get("note_id") != note["note_id"]:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -129,7 +130,7 @@ def get_comment_replies(
         )
 
     try:
-        with measure_stage("db"):
+        with measure_stage("db_wait"):
             raw_replies, next_cursor, has_more = repos.comments.list_replies_paginated(
                 note["note_id"],
                 parent_id=clean_parent_id,
@@ -198,13 +199,21 @@ def _persist_comment_and_notify(
     comment_id = created["id"]
 
     if clean_parent_id and parent and parent.get("user_id") != user_id:
-        repos.notifications.create(
-            user_id=parent["user_id"],
-            notif_type="reply",
-            title="New Reply",
-            message=f"@{user.get('username', 'Student')} replied to your comment on '{clean_note_id}'.",
-            link=f"/read/{clean_note_id}?commentId={comment_id}#comment-{comment_id}",
-        )
+        try:
+            repos.notifications.create(
+                user_id=parent["user_id"],
+                notif_type="reply",
+                title="New Reply",
+                message=f"@{user.get('username', 'Student')} replied to your comment on '{clean_note_id}'.",
+                link=f"/read/{clean_note_id}?commentId={comment_id}#comment-{comment_id}",
+            )
+        except Exception as exc:
+            logger.warning(
+                "Comment created cleanly, but reply notification failed [comment_id=%s, note_id=%s]: %s",
+                comment_id,
+                clean_note_id,
+                type(exc).__name__,
+            )
     return created
 
 

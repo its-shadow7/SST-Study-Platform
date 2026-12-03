@@ -28,30 +28,38 @@ export const Scratchpad: React.FC<ScratchpadProps> = ({ noteId, onHasNotesChange
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // References for bulletproof debouncing & zero-data-loss race condition prevention
+  // References for debouncing, parent callback stability, and race-condition prevention
   const pendingSaveRef = useRef<{ noteId: string; content: string } | null>(null);
-  const debounceTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const currentNoteIdRef = useRef<string>(noteId);
   const activeFetchIdRef = useRef<number>(0);
+  const hasLocalEditRef = useRef<boolean>(false);
+  const onHasNotesChangeRef = useRef(onHasNotesChange);
+  onHasNotesChangeRef.current = onHasNotesChange;
+
+  const userId = user?.user_id;
 
   // Save worker executing the atomic PUT API call
   const executeSave = useCallback(async (targetNoteId: string, textToSave: string) => {
-    if (!user) return;
+    if (!userId) return;
     setSaveStatus('saving');
     setErrorMessage(null);
 
     try {
       await saveScratchpad(targetNoteId, textToSave);
 
-      // Only update local UI state if the student is still viewing this note
+      if (
+        pendingSaveRef.current?.noteId === targetNoteId &&
+        pendingSaveRef.current?.content === textToSave
+      ) {
+        pendingSaveRef.current = null;
+      }
+
       if (currentNoteIdRef.current === targetNoteId) {
-        if (pendingSaveRef.current?.content === textToSave) {
-          pendingSaveRef.current = null;
-        }
         setSaveStatus('saved');
         const formattedTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
         setLastSavedAt(formattedTime);
-        onHasNotesChange?.(textToSave.trim().length > 0);
+        onHasNotesChangeRef.current?.(textToSave.trim().length > 0);
       }
     } catch (err: any) {
       console.error(`Failed to save scratchpad for ${targetNoteId}:`, err);
@@ -60,16 +68,13 @@ export const Scratchpad: React.FC<ScratchpadProps> = ({ noteId, onHasNotesChange
         setErrorMessage(err?.message || 'Failed to auto-save notes');
       }
     }
-  }, [user, onHasNotesChange]);
+  }, [userId]);
 
-  // Handle noteId switching & initial load with race condition cleanup
+  // Handle noteId switching & initial load without restarting on parent callback identity changes
   useEffect(() => {
-    const prevNoteId = currentNoteIdRef.current;
     currentNoteIdRef.current = noteId;
+    hasLocalEditRef.current = false;
 
-    // Critical Cleanup Rule:
-    // If switching note_id while a debounced save is still pending for the previous note,
-    // immediately flush/fire the pending PUT request before loading the new note's scratchpad!
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
@@ -83,7 +88,7 @@ export const Scratchpad: React.FC<ScratchpadProps> = ({ noteId, onHasNotesChange
       });
     }
 
-    if (!user) {
+    if (!userId) {
       setIsLoading(false);
       setContent('');
       setSaveStatus('saved');
@@ -97,37 +102,44 @@ export const Scratchpad: React.FC<ScratchpadProps> = ({ noteId, onHasNotesChange
 
     fetchScratchpad(noteId)
       .then((data) => {
-        // Race-condition guard: verify this response corresponds to the active lecture
-        if (activeFetchIdRef.current === fetchId) {
-          const loadedContent = data?.content || '';
-          setContent(loadedContent);
-          setIsLoading(false);
-          setSaveStatus('saved');
-          if (data?.updated_at) {
-            setLastSavedAt(new Date(data.updated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
-          } else {
-            setLastSavedAt(null);
-          }
-          onHasNotesChange?.(loadedContent.trim().length > 0);
+        if (activeFetchIdRef.current !== fetchId) return;
+        setIsLoading(false);
+
+        // Never overwrite unsaved/in-flight local edits with a late GET response
+        if (hasLocalEditRef.current || pendingSaveRef.current?.noteId === noteId) {
+          return;
         }
+
+        const loadedContent = data?.content || '';
+        setContent(loadedContent);
+        setSaveStatus('saved');
+        if (data?.updated_at) {
+          setLastSavedAt(new Date(data.updated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+        } else {
+          setLastSavedAt(null);
+        }
+        onHasNotesChangeRef.current?.(loadedContent.trim().length > 0);
       })
       .catch((err) => {
-        if (activeFetchIdRef.current === fetchId) {
-          console.error(`Failed to load scratchpad for ${noteId}:`, err);
-          setContent('');
-          setIsLoading(false);
-          setSaveStatus('error');
-          setErrorMessage('Failed to load saved notes');
+        if (activeFetchIdRef.current !== fetchId) return;
+        console.error(`Failed to load scratchpad for ${noteId}:`, err);
+        setIsLoading(false);
+        if (hasLocalEditRef.current || pendingSaveRef.current?.noteId === noteId) {
+          return;
         }
+        setContent('');
+        setSaveStatus('error');
+        setErrorMessage('Failed to load saved notes');
       });
 
-    // Cleanup on unmount: flush any pending save
+    // Cleanup on note switch / unmount: invalidate in-flight fetch & flush pending save
     return () => {
+      activeFetchIdRef.current += 1;
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
-      if (pendingSaveRef.current) {
+      if (pendingSaveRef.current && pendingSaveRef.current.noteId === noteId) {
         const toFlush = pendingSaveRef.current;
         pendingSaveRef.current = null;
         saveScratchpad(toFlush.noteId, toFlush.content).catch((err: any) => {
@@ -135,15 +147,17 @@ export const Scratchpad: React.FC<ScratchpadProps> = ({ noteId, onHasNotesChange
         });
       }
     };
-  }, [noteId, user, executeSave, onHasNotesChange]);
+  }, [noteId, userId]);
 
   // Handle typing inside the textarea with 1000ms debounce
   const handleContentChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const newContent = e.target.value;
     if (newContent.length > 30000) return; // Strict 30k char ceiling
 
+    hasLocalEditRef.current = true;
     setContent(newContent);
     setSaveStatus('unsaved');
+    setErrorMessage(null);
     pendingSaveRef.current = { noteId, content: newContent };
 
     if (debounceTimerRef.current) {
@@ -151,7 +165,8 @@ export const Scratchpad: React.FC<ScratchpadProps> = ({ noteId, onHasNotesChange
     }
 
     debounceTimerRef.current = setTimeout(() => {
-      executeSave(noteId, newContent);
+      debounceTimerRef.current = null;
+      void executeSave(noteId, newContent);
     }, 1000);
   };
 
@@ -214,7 +229,7 @@ export const Scratchpad: React.FC<ScratchpadProps> = ({ noteId, onHasNotesChange
 
       {/* 2. Main Editor / Preview Body */}
       <div className="flex-1 overflow-hidden relative">
-        {isLoading ? (
+        {isLoading && !hasLocalEditRef.current ? (
           <div className="flex items-center justify-center h-full space-x-2 text-zinc-500 dark:text-zinc-400 text-xs">
             <Loader2 className="w-4 h-4 animate-spin text-blue-500 dark:text-blue-400" />
             <span>Loading your notes...</span>

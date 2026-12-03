@@ -15,11 +15,27 @@ Object.defineProperty(window, 'matchMedia', {
   }),
 });
 
-// Mock IntersectionObserver
+// Mock IntersectionObserver (jsdom has no layout engine, so observed targets intersect cleanly unless overridden)
 class MockIntersectionObserver {
-  observe = () => {};
+  private callback: IntersectionObserverCallback;
+  private disconnected = false;
+  constructor(callback: IntersectionObserverCallback) {
+    this.callback = callback;
+  }
+  observe = (target: Element) => {
+    Promise.resolve().then(() => {
+      if (!this.disconnected) {
+        this.callback(
+          [{ isIntersecting: true, target } as IntersectionObserverEntry],
+          this as unknown as IntersectionObserver
+        );
+      }
+    });
+  };
   unobserve = () => {};
-  disconnect = () => {};
+  disconnect = () => {
+    this.disconnected = true;
+  };
 }
 Object.defineProperty(window, 'IntersectionObserver', {
   writable: true,

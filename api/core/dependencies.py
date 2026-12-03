@@ -20,13 +20,28 @@ from fastapi import HTTPException, Request, status
 from api.core.config import settings
 from api.core.database import get_db_or_fail
 from api.core.security import decode_access_jwt, extract_batch_info, is_special_email
-from api.core.timing import get_request_timer, measure_stage
+from api.core.timing import (
+    RequestTimer,
+    get_request_timer,
+    measure_sequential_db,
+    measure_stage,
+)
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.note import extract_term_number
 
 logger = logging.getLogger("api.core.dependencies")
 
 _DB_READ_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="db-read")
+
+
+def _timed_call(timer: Optional[RequestTimer], metric: str, fn, *args):
+    """Runs a blocking call in a worker thread while recording elapsed ms into an explicit RequestTimer."""
+    start = time.perf_counter()
+    try:
+        return fn(*args)
+    finally:
+        if timer is not None:
+            timer.add(metric, (time.perf_counter() - start) * 1000.0)
 
 
 def _extract_and_verify_jwt_sub(request: Request) -> str:
@@ -95,11 +110,12 @@ def get_current_student(request: Request) -> dict:
     and looks up the live user record via synchronous repository I/O.
     Returns active user document with user_id mapped to stringified _id.
     """
-    with measure_stage("auth"):
+    with measure_stage("auth_work"):
         sub = _extract_and_verify_jwt_sub(request)
         repos = get_repositories()
-        with measure_stage("db"):
-            user = repos.users.get_by_sub(sub)
+    with measure_sequential_db("db_user"):
+        user = repos.users.get_by_sub(sub)
+    with measure_stage("auth_work"):
         return _authorize_user_doc(user)
 
 
@@ -150,20 +166,28 @@ def require_note_access(
     repos: RepositoryBundle,
     *,
     metadata_only: bool = False,
+    quiz_only: bool = False,
 ) -> dict:
     """
     Verifies that a note exists and that the authenticated user is allowed to access it
     based on academic term progression and publication approval status.
-    When `metadata_only=True`, fetches only the minimal authorization metadata fields.
+    - `metadata_only=True`: fetches only authorization metadata fields.
+    - `quiz_only=True`: fetches authorization metadata plus quiz definition (omits note sections).
     """
     clean_id = (note_id or "").strip()
-    loader = repos.notes.get_access_meta if metadata_only else repos.notes.get_by_id
+    if metadata_only:
+        loader = repos.notes.get_access_meta
+    elif quiz_only:
+        loader = repos.notes.get_quiz_doc
+    else:
+        loader = repos.notes.get_by_id
 
-    with measure_stage("db"):
+    with measure_sequential_db("db_note"):
         doc = loader(clean_id)
         if not doc and clean_id.lower() != clean_id:
             doc = loader(clean_id.lower())
-    return _authorize_note_doc(doc, clean_id, user)
+    with measure_stage("auth_work"):
+        return _authorize_note_doc(doc, clean_id, user)
 
 
 def authenticate_and_require_note_access(
@@ -182,7 +206,7 @@ def authenticate_and_require_note_access(
     overrides = getattr(app_obj, "dependency_overrides", {}) or {}
     override = overrides.get(get_current_student)
     if override is not None:
-        with measure_stage("auth"):
+        with measure_stage("auth_work"):
             sig = inspect.signature(override)
             user = override(request) if len(sig.parameters) > 0 else override()
         doc = require_note_access(note_id, user, repos, metadata_only=metadata_only)
@@ -191,36 +215,35 @@ def authenticate_and_require_note_access(
     timer = get_request_timer()
     clean_id = (note_id or "").strip()
     loader = repos.notes.get_access_meta if metadata_only else repos.notes.get_by_id
-    auth_start = time.perf_counter()
-    auth_recorded = False
 
-    try:
+    with measure_stage("auth_work"):
         sub = _extract_and_verify_jwt_sub(request)
 
-        db_start = time.perf_counter()
-        user_fut = _DB_READ_EXECUTOR.submit(repos.users.get_by_sub, sub)
-        note_fut = _DB_READ_EXECUTOR.submit(loader, clean_id)
-        try:
-            wait((user_fut, note_fut))
-            user_raw = user_fut.result()
-            doc = note_fut.result()
-        finally:
-            if timer is not None:
-                timer.add("db", (time.perf_counter() - db_start) * 1000.0)
-
-        user = _authorize_user_doc(user_raw)
-        if timer is not None:
-            timer.add("auth", (time.perf_counter() - auth_start) * 1000.0)
-            auth_recorded = True
-
-        if not doc and clean_id.lower() != clean_id:
-            with measure_stage("db"):
-                doc = loader(clean_id.lower())
-        doc = _authorize_note_doc(doc, clean_id, user)
-        return user, doc
+    db_start = time.perf_counter()
+    user_fut = _DB_READ_EXECUTOR.submit(
+        _timed_call, timer, "db_user", repos.users.get_by_sub, sub
+    )
+    note_fut = _DB_READ_EXECUTOR.submit(
+        _timed_call, timer, "db_note", loader, clean_id
+    )
+    try:
+        wait((user_fut, note_fut))
+        user_raw = user_fut.result()
+        doc = note_fut.result()
     finally:
-        if not auth_recorded and timer is not None:
-            timer.add("auth", (time.perf_counter() - auth_start) * 1000.0)
+        if timer is not None:
+            timer.add("db_wait", (time.perf_counter() - db_start) * 1000.0)
+
+    with measure_stage("auth_work"):
+        user = _authorize_user_doc(user_raw)
+
+    if not doc and clean_id.lower() != clean_id:
+        with measure_sequential_db("db_note"):
+            doc = loader(clean_id.lower())
+
+    with measure_stage("auth_work"):
+        doc = _authorize_note_doc(doc, clean_id, user)
+    return user, doc
 
 
 __all__ = [

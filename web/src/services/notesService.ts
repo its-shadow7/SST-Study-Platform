@@ -1,11 +1,31 @@
-import { Note, NoteIndexItem } from '../types/note';
-import { api, ApiError } from './apiClient';
+import { Note, NoteIndexItem, User } from '../types/note';
+import { api } from './apiClient';
 
-// In-memory cache for fast navigation between reader and studio
+// User- and authorization-scoped in-memory cache for fast navigation between reader and studio.
 const cache = new Map<string, { data: any; timestamp: number }>();
 const CACHE_TTL_MS = 60 * 1000; // 1 minute
 
+let activeCacheScope: string | null = null;
+let cacheGeneration = 0;
+
+export function buildAuthCacheScope(
+  user: Pick<User, 'user_id' | 'role' | 'max_allowed_term' | 'is_special'> | null | undefined
+): string | null {
+  if (!user) return null;
+  return `${user.user_id}|${user.role || 'student'}|${user.max_allowed_term ?? ''}|${
+    user.is_special ? '1' : '0'
+  }`;
+}
+
+export function setNotesCacheScope(scope: string | null): void {
+  if (scope === activeCacheScope) return;
+  activeCacheScope = scope;
+  cacheGeneration += 1;
+  cache.clear();
+}
+
 export function clearNotesCache(): void {
+  cacheGeneration += 1;
   cache.clear();
 }
 
@@ -14,17 +34,24 @@ export function clearNotesCache(): void {
  * If includeDrafts is true (moderator/admin), includes draft status notes.
  */
 export async function fetchNotesIndex(includeDrafts: boolean = false): Promise<NoteIndexItem[]> {
-  const cacheKey = `notes_index_${includeDrafts}`;
-  const cached = cache.get(cacheKey);
-  if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
-    return cached.data as NoteIndexItem[];
+  const reqScope = activeCacheScope;
+  const reqGen = cacheGeneration;
+  const cacheKey = reqScope !== null ? `${reqScope}::notes_index_${includeDrafts}` : null;
+
+  if (cacheKey) {
+    const cached = cache.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
+      return cached.data as NoteIndexItem[];
+    }
   }
 
   try {
     const data = await api.get<NoteIndexItem[]>(
       `/api/notes?include_drafts=${includeDrafts ? 'true' : 'false'}`
     );
-    cache.set(cacheKey, { data, timestamp: Date.now() });
+    if (cacheKey && reqGen === cacheGeneration && activeCacheScope === reqScope) {
+      cache.set(cacheKey, { data, timestamp: Date.now() });
+    }
     return data;
   } catch (err: any) {
     if (err?.status === 401 || err?.status === 403) {
@@ -40,15 +67,22 @@ export async function fetchNotesIndex(includeDrafts: boolean = false): Promise<N
  */
 export async function fetchNoteById(noteId: string): Promise<Note> {
   const cleanId = noteId.toLowerCase().trim();
-  const cacheKey = `note_${cleanId}`;
-  const cached = cache.get(cacheKey);
-  if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
-    return cached.data as Note;
+  const reqScope = activeCacheScope;
+  const reqGen = cacheGeneration;
+  const cacheKey = reqScope !== null ? `${reqScope}::note_${cleanId}` : null;
+
+  if (cacheKey) {
+    const cached = cache.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
+      return cached.data as Note;
+    }
   }
 
   try {
     const data = await api.get<Note>(`/api/notes/${encodeURIComponent(cleanId)}`);
-    cache.set(cacheKey, { data, timestamp: Date.now() });
+    if (cacheKey && reqGen === cacheGeneration && activeCacheScope === reqScope) {
+      cache.set(cacheKey, { data, timestamp: Date.now() });
+    }
     return data;
   } catch (err: any) {
     if (err?.status === 401) {

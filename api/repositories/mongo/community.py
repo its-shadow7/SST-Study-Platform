@@ -112,7 +112,13 @@ class _MongoCommentsRepo:
         )
         return reply_docs, total_by_parent, loaded_by_parent
 
-    def _enrich_reply_counts(self, docs: List[dict], loaded_by_parent: Dict[str, int], extra_ids: Optional[List[str]] = None) -> None:
+    def _enrich_reply_counts(
+        self,
+        note_id: str,
+        docs: List[dict],
+        loaded_by_parent: Dict[str, int],
+        extra_ids: Optional[List[str]] = None,
+    ) -> None:
         """Annotates comments with direct `reply_count` and `has_more_replies` flags."""
         check_ids = list({d["id"] for d in docs} | set(extra_ids or []))
         if not check_ids:
@@ -122,6 +128,7 @@ class _MongoCommentsRepo:
                 [
                     {
                         "$match": {
+                            "note_id": note_id,
                             "parent_id": {"$in": check_ids},
                             **self._visible_status_filter(),
                         }
@@ -144,7 +151,7 @@ class _MongoCommentsRepo:
         sort: str = "top",
         limit: int = 20,
         cursor: Optional[str] = None,
-        reply_preview_limit: int = 5,
+        reply_preview_limit: int = 3,
         target_comment_id: Optional[str] = None,
     ) -> Tuple[List[dict], Optional[str], bool]:
         base_match: Dict[str, Any] = {
@@ -201,7 +208,7 @@ class _MongoCommentsRepo:
         )
         lvl1_ids = [r["id"] for r in lvl1_replies]
         lvl2_replies, total_map_2, loaded_map_2 = self._fetch_bounded_replies(
-            note_id, lvl1_ids, reply_preview_limit
+            note_id, lvl1_ids, min(reply_preview_limit, 2)
         )
         loaded_map.update(loaded_map_2)
         total_map.update(total_map_2)
@@ -252,7 +259,7 @@ class _MongoCommentsRepo:
                         if pid:
                             loaded_map[pid] = loaded_map.get(pid, 0) + 1
 
-        self._enrich_reply_counts(combined, loaded_map)
+        self._enrich_reply_counts(note_id, combined, loaded_map)
         return combined, next_cursor, has_more
 
     def list_replies_paginated(
@@ -294,7 +301,7 @@ class _MongoCommentsRepo:
         has_more = len(rows) > limit
         page = rows[:limit]
         next_cursor = encode_comment_cursor("replies", page[-1]) if has_more and page else None
-        self._enrich_reply_counts(page, {})
+        self._enrich_reply_counts(note_id, page, {})
         return page, next_cursor, has_more
 
     def get_by_id(self, comment_id: str) -> Optional[dict]:

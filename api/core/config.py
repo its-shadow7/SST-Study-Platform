@@ -109,6 +109,10 @@ class Settings(BaseModel):
     COOKIE_SECURE: bool = Field(default=False)
     COOKIE_SAMESITE: str = Field(default="strict")
 
+    # Observability / Server-Timing Exposure
+    ENABLE_SERVER_TIMING: Optional[bool] = Field(default=None)
+    SERVER_TIMING_DEBUG_TOKEN: str = Field(default="")
+
     @property
     def max_academic_years(self) -> int:
         return max(1, self.TOTAL_TERMS // self.TERMS_PER_YEAR)
@@ -235,6 +239,8 @@ class Settings(BaseModel):
             APP_ORIGIN=_env_str("APP_ORIGIN", "http://localhost:5173"),
             COOKIE_SECURE=_env_bool("COOKIE_SECURE", False),
             COOKIE_SAMESITE="strict",
+            ENABLE_SERVER_TIMING=_env_opt_bool("ENABLE_SERVER_TIMING"),
+            SERVER_TIMING_DEBUG_TOKEN=_env_str("SERVER_TIMING_DEBUG_TOKEN", ""),
         )
 
 

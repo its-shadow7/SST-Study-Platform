@@ -288,14 +288,15 @@ describe('Frontend Component Acceptance Suite', () => {
     fireEvent.change(textarea, { target: { value: 'Optimistic comment test' } });
     const postBtn = screen.getByRole('button', { name: /Post/i });
 
-    // Click post -> optimistic insertion
+    // Click post -> optimistic insertion (textarea retains text + optimistic comment appears)
     fireEvent.click(postBtn);
-    expect(screen.getByText('Optimistic comment test')).toBeDefined();
+    expect(screen.getAllByText('Optimistic comment test').length).toBeGreaterThanOrEqual(2);
 
-    // Because post rejected with error, it must rollback the comment from the list
+    // Because post rejected with error, it must rollback the comment from the list while preserving textarea input
     await waitFor(() => {
       expect(screen.queryByText('@SST Student')).toBeNull();
     });
+    expect((textarea as HTMLTextAreaElement).value).toBe('Optimistic comment test');
 
     expect(postSpy).toHaveBeenCalled();
   });

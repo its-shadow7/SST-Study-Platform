@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { Note, NoteIndexItem } from '@/types/note';
 import { fetchNoteById } from '@/services/notesService';
@@ -68,6 +68,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
   const [currentNote, setCurrentNote] = useState<Note | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const activeRequestIdRef = useRef<number>(0);
   const [isZenMode, setIsZenMode] = useState<boolean>(false);
   const [linkCopied, setLinkCopied] = useState<boolean>(false);
   const [density, setDensity] = useState<'compact' | 'comfortable'>(() => {
@@ -122,6 +123,9 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
   // Auto-resolve valid note if noteId is missing or literally 'index'
   useEffect(() => {
     if (isTermLocked) {
+      activeRequestIdRef.current += 1;
+      setCurrentNote(null);
+      setLoadError(null);
       setLoading(false);
       return;
     }
@@ -143,6 +147,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
         );
       } else {
         // Term has no notes yet
+        activeRequestIdRef.current += 1;
         setCurrentNote(null);
         setLoading(false);
       }
@@ -150,15 +155,18 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
   }, [noteId, notesIndex, currentTermFormatted, navigate, isTermLocked]);
 
   const loadNote = (id: string) => {
+    const requestId = ++activeRequestIdRef.current;
     setLoading(true);
     setLoadError(null);
     fetchNoteById(id)
       .then((data) => {
+        if (activeRequestIdRef.current !== requestId) return;
         setCurrentNote(data);
         setLoadError(null);
         setLoading(false);
       })
       .catch((err) => {
+        if (activeRequestIdRef.current !== requestId) return;
         console.error(`Failed to load note ${id}:`, err);
         setCurrentNote(null);
         setLoadError('Failed to load lecture note. Please check your network connection.');
@@ -169,7 +177,10 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
 
   // Fetch the active note
   useEffect(() => {
-    if (!noteId || noteId === 'index' || isTermLocked) return;
+    if (!noteId || noteId === 'index' || isTermLocked) {
+      activeRequestIdRef.current += 1;
+      return;
+    }
     const normalizedId = noteId.replace(/-l(\d)$/i, '-l0$1');
     if (normalizedId !== noteId) {
       navigate(
@@ -179,6 +190,9 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
       return;
     }
     loadNote(noteId);
+    return () => {
+      activeRequestIdRef.current += 1;
+    };
   }, [noteId, isTermLocked, termId, subjectCode, navigate]);
 
   const bookmarked = noteId ? isBookmarked(noteId) : false;

@@ -70,6 +70,20 @@ class _MongoNotesRepo:
             {"_id": 0, "note_id": 1, "term": 1, "term_number": 1, "approval_status": 1},
         )
 
+    def get_quiz_doc(self, note_id: str) -> Optional[dict]:
+        return self._col.find_one(
+            {"note_id": note_id},
+            {
+                "_id": 0,
+                "note_id": 1,
+                "term": 1,
+                "term_number": 1,
+                "approval_status": 1,
+                "topic_title": 1,
+                "quiz": 1,
+            },
+        )
+
     def exists(self, note_id: str) -> bool:
         return self._col.count_documents({"note_id": note_id}, limit=1) > 0
 

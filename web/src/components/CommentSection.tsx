@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { toast } from 'sonner';
 import {
   MessageSquare,
@@ -23,7 +23,45 @@ interface CommentSectionProps {
   noteId: string;
 }
 
+function hasCommentDeepLink(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('commentId')) return true;
+    return Boolean(window.location.hash && window.location.hash.startsWith('#comment-'));
+  } catch {
+    return false;
+  }
+}
+
 export const CommentSection: React.FC<CommentSectionProps> = ({ noteId }) => {
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const [activatedNoteId, setActivatedNoteId] = useState<string | null>(() =>
+    typeof IntersectionObserver === 'undefined' || hasCommentDeepLink() ? noteId : null
+  );
+  const isActivated =
+    activatedNoteId === noteId ||
+    typeof IntersectionObserver === 'undefined' ||
+    hasCommentDeepLink();
+
+  useEffect(() => {
+    if (isActivated || typeof IntersectionObserver === 'undefined') return;
+    const node = sectionRef.current;
+    if (!node) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setActivatedNoteId(noteId);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '200px 0px', threshold: 0.01 }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [isActivated, noteId]);
+
   const {
     user,
     flatComments,
@@ -44,7 +82,7 @@ export const CommentSection: React.FC<CommentSectionProps> = ({ noteId }) => {
     handleVote,
     handleDelete,
     markCommentReported,
-  } = useComments(noteId);
+  } = useComments(noteId, isActivated);
 
   const [newComment, setNewComment] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
@@ -55,14 +93,14 @@ export const CommentSection: React.FC<CommentSectionProps> = ({ noteId }) => {
 
   const handleRootSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!newComment.trim()) return;
+    if (isSubmitting || !newComment.trim()) return;
+    if (!isActivated) setActivatedNoteId(noteId);
     setIsSubmitting(true);
-    const originalInput = newComment;
-    setNewComment('');
     try {
-      await handlePost(originalInput, null);
-    } catch {
-      setNewComment(originalInput);
+      const succeeded = await handlePost(newComment, null);
+      if (succeeded) {
+        setNewComment('');
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -90,6 +128,7 @@ export const CommentSection: React.FC<CommentSectionProps> = ({ noteId }) => {
 
   return (
     <section
+      ref={sectionRef}
       aria-label="Discussion"
       className="mt-14 pt-8 border-t border-zinc-200 dark:border-white/10 space-y-6"
     >
@@ -161,7 +200,20 @@ export const CommentSection: React.FC<CommentSectionProps> = ({ noteId }) => {
       )}
 
       <div className="space-y-4 pt-2">
-        {loading ? (
+        {!isActivated ? (
+          <div className="py-8 text-center rounded-xl border border-zinc-200/80 dark:border-white/5 bg-zinc-50/40 dark:bg-transparent space-y-2.5">
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              Discussion loads automatically when scrolled into view.
+            </p>
+            <button
+              type="button"
+              onClick={() => setActivatedNoteId(noteId)}
+              className="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-zinc-100 dark:hover:bg-white/10 text-xs font-medium text-zinc-700 dark:text-zinc-200 transition-colors"
+            >
+              Load discussion
+            </button>
+          </div>
+        ) : loading && threadedTree.length === 0 ? (
           <div className="flex items-center justify-center py-10 text-zinc-500 dark:text-zinc-400 gap-2">
             <Loader2 className="w-4 h-4 animate-spin text-zinc-400" />
             <span className="text-xs">Loading comments...</span>

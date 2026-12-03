@@ -1157,3 +1157,95 @@ def test_parallel_user_and_note_reads_enforce_authz_boundaries(client):
         in_memory_store.delete_note(locked_id)
 
 
+def test_quiz_endpoints_use_quiz_doc_projection_and_enforce_access(client):
+    """GET/PUT quiz attempt routes use get_quiz_doc (never full get_by_id) while enforcing 404/403."""
+    from dataclasses import replace
+    from api.core.database import ensure_in_memory_seeded
+    from api.index import app
+    from api.repositories import get_repositories
+    from api.repositories.mongo.content import _MongoNotesRepo
+
+    ensure_in_memory_seeded(in_memory_store)
+    locked_id = "test-quiz-proj-locked-t12"
+    in_memory_store.save_note({
+        "schema_version": 1,
+        "note_id": locked_id,
+        "term": "Term 12",
+        "term_number": 12,
+        "subject_code": "CS",
+        "topic_title": "Locked Quiz Projection Note",
+        "summary": "Locked",
+        "sections": [{"section_id": "s1", "heading": "H", "body": "Heavy body", "citations": []}],
+        "quiz": {"questions": []},
+        "approval_status": "approved",
+        "last_updated": "2026-10-27T00:00:00Z",
+    })
+
+    calls = {"full": [], "quiz_doc": []}
+    real_repos = get_repositories()
+
+    class SpyNotesRepo:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def get_by_id(self, note_id: str):
+            calls["full"].append(note_id)
+            return self._inner.get_by_id(note_id)
+
+        def get_quiz_doc(self, note_id: str):
+            calls["quiz_doc"].append(note_id)
+            doc = self._inner.get_quiz_doc(note_id)
+            if doc is not None:
+                assert "sections" not in doc
+                assert "summary" not in doc
+            return doc
+
+    app.dependency_overrides[get_repositories] = lambda: replace(
+        real_repos, notes=SpyNotesRepo(real_repos.notes)
+    )
+    try:
+        login = client.post("/api/auth/google", json={"id_token": "mock:quizproj.25bcs777@sst.scaler.com"})
+        assert login.status_code == 200
+        cookies = login.cookies
+        csrf = login.json()["csrf_token"]
+
+        assert client.get("/api/notes/cn-t5-l02/quiz/attempt", headers=_with_cookies(cookies)).status_code == 200
+        save_res = client.put(
+            "/api/notes/cn-t5-l02/quiz/attempt",
+            json={"selected_answers": {}, "checked_questions": {}, "is_completed": False},
+            headers=_with_cookies(cookies, {"x-csrf-token": csrf}),
+        )
+        assert save_res.status_code == 200
+        assert calls["full"] == []
+        assert calls["quiz_doc"] == ["cn-t5-l02", "cn-t5-l02"]
+
+        assert client.get(f"/api/notes/{locked_id}/quiz/attempt", headers=_with_cookies(cookies)).status_code == 403
+        assert client.get("/api/notes/missing-quiz-proj-note/quiz/attempt", headers=_with_cookies(cookies)).status_code == 404
+
+        captured = {}
+
+        class FakeCol:
+            def find_one(self, query, projection=None):
+                captured["query"] = query
+                captured["projection"] = projection
+                return {"note_id": "cn-t5-l02", "term_number": 5, "approval_status": "approved", "quiz": {}}
+
+        mongo_repo = _MongoNotesRepo({"notes": FakeCol()})
+        mongo_repo.get_quiz_doc("cn-t5-l02")
+        assert captured["projection"] == {
+            "_id": 0,
+            "note_id": 1,
+            "term": 1,
+            "term_number": 1,
+            "approval_status": 1,
+            "topic_title": 1,
+            "quiz": 1,
+        }
+    finally:
+        app.dependency_overrides.pop(get_repositories, None)
+        in_memory_store.delete_note(locked_id)
+
+

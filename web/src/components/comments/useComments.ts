@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { toast } from 'sonner';
 import { useAuth } from '@/context/AuthContext';
 import { api } from '@/services/apiClient';
@@ -9,7 +9,7 @@ import {
   reconcileVoteResponse,
 } from './commentUtils';
 
-export function useComments(noteId: string) {
+export function useComments(noteId: string, enabled: boolean = true) {
   const { user } = useAuth();
   const [flatComments, setFlatComments] = useState<Comment[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -22,6 +22,8 @@ export function useComments(noteId: string) {
   const [loadingRepliesFor, setLoadingRepliesFor] = useState<Record<string, boolean>>({});
   const [quarantineWarning, setQuarantineWarning] = useState<string | null>(null);
   const [highlightedCommentId, setHighlightedCommentId] = useState<string | null>(null);
+  const activeFetchSeqRef = useRef<number>(0);
+  const recentCreatedRef = useRef<Set<string>>(new Set());
 
   const targetCommentId = useMemo(() => {
     if (typeof window === 'undefined') return null;
@@ -60,7 +62,11 @@ export function useComments(noteId: string) {
   }, [loading, flatComments, targetCommentId]);
 
   const fetchComments = useCallback(async () => {
-    if (!noteId) return;
+    if (!noteId || !enabled) {
+      setLoading(false);
+      return;
+    }
+    const fetchSeq = ++activeFetchSeqRef.current;
     try {
       setLoading(true);
       setNextCursor(null);
@@ -77,22 +83,35 @@ export function useComments(noteId: string) {
       const res = await api.get<CommentListResponse>(
         `/api/notes/${encodeURIComponent(noteId)}/comments?${query.toString()}`
       );
+      if (activeFetchSeqRef.current !== fetchSeq) return;
       const commentsWithRank = (res.comments || []).map((c, index) => ({
         ...c,
         initialRank: c.initialRank ?? index,
       }));
-      setFlatComments(commentsWithRank);
+      // Preserve any optimistic or just-created comments that raced with an in-flight GET
+      setFlatComments((prev) => {
+        const freshIds = new Set(commentsWithRank.map((c) => c.id));
+        const preserved = prev.filter(
+          (c) =>
+            !freshIds.has(c.id) &&
+            (c.id.startsWith('temp-') || recentCreatedRef.current.has(c.id))
+        );
+        return [...preserved, ...commentsWithRank];
+      });
       const resolvedCursor = res.next_cursor ?? null;
       setNextCursor(resolvedCursor);
       setHasMore(Boolean(res.has_more && resolvedCursor));
     } catch (err: any) {
+      if (activeFetchSeqRef.current !== fetchSeq) return;
       if (err?.status !== 401) {
         toast.error(err.message || 'Unable to load comments.');
       }
     } finally {
-      setLoading(false);
+      if (activeFetchSeqRef.current === fetchSeq) {
+        setLoading(false);
+      }
     }
-  }, [noteId, sortMode, targetCommentId]);
+  }, [noteId, enabled, sortMode, targetCommentId]);
 
   const loadMore = useCallback(async () => {
     if (!noteId || !hasMore || !nextCursor || loadingMore) return;
@@ -174,28 +193,39 @@ export function useComments(noteId: string) {
   );
 
   useEffect(() => {
+    activeFetchSeqRef.current += 1;
+    recentCreatedRef.current.clear();
+    setFlatComments([]);
+    setNextCursor(null);
+    setHasMore(false);
+    setLoadMoreError(null);
+    setReplyCursors({});
+  }, [noteId, sortMode]);
+
+  useEffect(() => {
+    if (!enabled) return;
     void fetchComments();
-  }, [fetchComments]);
+  }, [enabled, fetchComments]);
 
   const threadedTree = useMemo(
     () => buildCommentTree(flatComments, sortMode),
     [flatComments, sortMode]
   );
 
-  const handlePost = async (content: string, parentId?: string | null) => {
+  const handlePost = async (content: string, parentId?: string | null): Promise<boolean> => {
     if (!user) {
       toast.error('Please sign in to join the discussion.');
-      return;
+      return false;
     }
     const trimmed = content.trim();
-    if (!trimmed) return;
+    if (!trimmed) return false;
 
     if (trimmed.length > 1000) {
       toast.error('Comment cannot exceed 1000 characters.');
-      return;
+      return false;
     }
 
-    const tempId = `temp-${Date.now()}`;
+    const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const nowIso = new Date().toISOString();
     const optimisticComment: Comment = {
       id: tempId,
@@ -212,7 +242,6 @@ export function useComments(noteId: string) {
       initialRank: parentId ? 999999 : -1,
     };
 
-    const rollbackComments = [...flatComments];
     setFlatComments((prev) => [optimisticComment, ...prev]);
 
     try {
@@ -230,11 +259,19 @@ export function useComments(noteId: string) {
         setQuarantineWarning(null);
       }
 
-      setFlatComments((prev) =>
-        prev.map((c) => (c.id === tempId ? { ...created, initialRank: c.initialRank } : c))
-      );
+      recentCreatedRef.current.add(created.id);
+      setFlatComments((prev) => {
+        const exists = prev.some((c) => c.id === tempId);
+        if (exists) {
+          return prev.map((c) => (c.id === tempId ? { ...created, initialRank: c.initialRank } : c));
+        }
+        return prev.some((c) => c.id === created.id)
+          ? prev
+          : [{ ...created, initialRank: parentId ? 999999 : -1 }, ...prev];
+      });
+      return true;
     } catch (err: any) {
-      setFlatComments(rollbackComments);
+      setFlatComments((prev) => prev.filter((c) => c.id !== tempId));
       if (
         err?.status === 400 ||
         err?.message?.toLowerCase()?.includes('community guidelines') ||
@@ -244,7 +281,7 @@ export function useComments(noteId: string) {
       } else {
         toast.error(err.message || 'Failed to post comment. Maximum 10 per minute allowed.');
       }
-      throw err;
+      return false;
     }
   };
 
