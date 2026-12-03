@@ -395,12 +395,14 @@ def test_content_moderation_flags_violation(monkeypatch):
         json={"content": "Flagged content evaluated by AI"},
         headers={"x-csrf-token": csrf}
     )
-    # AI flagged content is saved as quarantined with moderation reasons
+    # AI flagged content is saved as quarantined; public POST response must omit moderation_reasons
     assert res_flagged.status_code == 201
     flagged_data = res_flagged.json()
     assert flagged_data["status"] == "quarantined"
-    assert "hate" in flagged_data["moderation_reasons"]
-    assert "self-harm" in flagged_data["moderation_reasons"]
+    assert "moderation_reasons" not in flagged_data
+    stored_flagged = in_memory_store.get_comment_by_id(flagged_data["id"])
+    assert "hate" in stored_flagged["moderation_reasons"]
+    assert "self-harm" in stored_flagged["moderation_reasons"]
 
     # Quarantined comments should NOT appear in the public list
     public_res = client.get(f"/api/notes/{note_id}/comments")
@@ -447,7 +449,9 @@ def test_content_moderation_flags_violation(monkeypatch):
     assert res_spam.status_code == 201
     spam_data = res_spam.json()
     assert spam_data["status"] == "quarantined"
-    assert any("spam" in r for r in spam_data["moderation_reasons"])
+    assert "moderation_reasons" not in spam_data
+    stored_spam = in_memory_store.get_comment_by_id(spam_data["id"])
+    assert any("spam" in r for r in stored_spam["moderation_reasons"])
 
 
 def test_comment_reporting_pipeline():
@@ -506,9 +510,13 @@ def test_comment_reporting_pipeline():
     assert len(matching) == 1
     target = matching[0]
     assert target["status"] == "reported"
-    assert bob_id in target["reported_by"]
-    assert charlie_id in target["reported_by"]
-    assert target["reported_by"].count(bob_id) == 1
+    assert "reported_by" not in target
+    assert "report_history" not in target
+    assert "moderation_reasons" not in target
+    stored = in_memory_store.get_comment_by_id(comment_id)
+    assert bob_id in stored["reported_by"]
+    assert charlie_id in stored["reported_by"]
+    assert stored["reported_by"].count(bob_id) == 1
 
 
 def test_moderation_queue_rbac_and_resolution():
@@ -667,12 +675,15 @@ def test_delete_account_recalculates_comment_scores():
     by_id = {c["id"]: c for c in comments}
 
     assert by_id[c_up]["score"] == 0
-    assert by_id[c_up]["upvoted_by"] == []
     assert by_id[c_down]["score"] == 0
-    assert by_id[c_down]["downvoted_by"] == []
     assert by_id[c_multi]["score"] == 0
-    assert len(by_id[c_multi]["upvoted_by"]) == 1
-    assert len(by_id[c_multi]["downvoted_by"]) == 1
+    for item in by_id.values():
+        assert "upvoted_by" not in item
+        assert "downvoted_by" not in item
+    assert in_memory_store.get_comment_by_id(c_up)["upvoted_by"] == []
+    assert in_memory_store.get_comment_by_id(c_down)["downvoted_by"] == []
+    assert len(in_memory_store.get_comment_by_id(c_multi)["upvoted_by"]) == 1
+    assert len(in_memory_store.get_comment_by_id(c_multi)["downvoted_by"]) == 1
 
 
 def test_comment_vote_and_report_rate_limits(monkeypatch):
@@ -891,6 +902,222 @@ def test_mongo_comment_report_quarantine_promotion_is_concurrency_safe():
     assert docs["c-race-1"]["status"] == "quarantined"
     assert set(docs["c-race-1"]["reported_by"]) == {"u1", "u2", "u3", "u4", "u5"}
     assert sum(1 for _, newly in results if newly) == 1
+
+
+def test_public_comment_privacy_and_moderation_isolation():
+    """
+    Verifies all student-facing comment endpoints omit internal voter lists, reporter
+    lists, report_history, and moderation_reasons while returning per-viewer user_vote,
+    and ensures moderation queue access stays strictly restricted to moderators/admins.
+    """
+    suffix = uuid.uuid4().hex[:6]
+    alice_client = TestClient(app)
+    alice_csrf, alice_id = _login(alice_client, f"priv_alice.{suffix}.25bcs111@sst.scaler.com")
+    bob_client = TestClient(app)
+    bob_csrf, bob_id = _login(bob_client, f"priv_bob.{suffix}.25bcs112@sst.scaler.com")
+    mod_client = TestClient(app)
+    _, mod_id = _login(mod_client, f"priv_mod.{suffix}.25bcs113@sst.scaler.com")
+    in_memory_store.users[mod_id]["role"] = "moderator"
+
+    note_id = _new_test_note()
+    created_pub = alice_client.post(
+        f"/api/notes/{note_id}/comments",
+        json={"content": "Privacy check public comment"},
+        headers={"x-csrf-token": alice_csrf},
+    )
+    assert created_pub.status_code == 201
+    pub_json = created_pub.json()
+    for private_key in ("upvoted_by", "downvoted_by", "reported_by", "report_history", "moderation_reasons"):
+        assert private_key not in pub_json
+    assert pub_json["user_vote"] is None
+
+    # Alice upvotes and Bob reports the comment
+    cid = pub_json["id"]
+    assert alice_client.post(f"/api/comments/{cid}/vote", json={"action": "upvote"}, headers={"x-csrf-token": alice_csrf}).json()["user_vote"] == "upvote"
+    assert bob_client.post(f"/api/comments/{cid}/report", json={"reason": "Privacy test flag"}, headers={"x-csrf-token": bob_csrf}).status_code == 200
+
+    # Alice sees her own user_vote == "upvote" and no private arrays
+    alice_list = alice_client.get(f"/api/notes/{note_id}/comments").json()["comments"]
+    alice_item = next(c for c in alice_list if c["id"] == cid)
+    assert alice_item["user_vote"] == "upvote"
+    for private_key in ("upvoted_by", "downvoted_by", "reported_by", "report_history", "moderation_reasons"):
+        assert private_key not in alice_item
+
+    # Bob sees user_vote == None (Alice's vote is never exposed) and no report metadata
+    bob_list = bob_client.get(f"/api/notes/{note_id}/comments").json()["comments"]
+    bob_item = next(c for c in bob_list if c["id"] == cid)
+    assert bob_item["user_vote"] is None
+    for private_key in ("upvoted_by", "downvoted_by", "reported_by", "report_history", "moderation_reasons"):
+        assert private_key not in bob_item
+
+    # Quarantined post response also hides moderation_reasons from the student
+    quarantined_post = alice_client.post(
+        f"/api/notes/{note_id}/comments",
+        json={"content": "Claim free bitcoin airdrop at http://crypto.xyz now!"},
+        headers={"x-csrf-token": alice_csrf},
+    )
+    assert quarantined_post.status_code == 201
+    assert quarantined_post.json()["status"] == "quarantined"
+    assert "moderation_reasons" not in quarantined_post.json()
+
+    # Ordinary student cannot access moderation queue
+    assert alice_client.get("/api/moderation/queue").status_code == 403
+    assert bob_client.get("/api/moderation/queue").status_code == 403
+
+    # Authorized moderator receives full ModerationCommentResponse details
+    mod_queue = mod_client.get("/api/moderation/queue")
+    assert mod_queue.status_code == 200
+    queue_by_id = {q["id"]: q for q in mod_queue.json()["queue"]}
+    assert alice_id in queue_by_id[cid]["upvoted_by"]
+    assert bob_id in queue_by_id[cid]["reported_by"]
+    assert "Privacy test flag" in queue_by_id[cid]["moderation_reasons"]
+    assert len(queue_by_id[cid]["report_history"]) == 1
+
+
+def test_cursor_pagination_threads_replies_and_deep_links(monkeypatch):
+    """
+    Tests keyset pagination across top/newest sorts, deterministic tie breaking,
+    no duplicates across pages, malformed cursor rejection (400), bounded reply
+    previews + paginated /replies, and deep-link ancestor chain inclusion.
+    """
+    monkeypatch.setattr(settings, "RATE_LIMIT_COMMENT_MAX", 100)
+    suffix = uuid.uuid4().hex[:6]
+    client = TestClient(app)
+    csrf, user_id = _login(client, f"pager.{suffix}.25bcs140@sst.scaler.com")
+    note_id = _new_test_note()
+
+    # Seed 7 root comments directly with controlled scores and timestamps (including ties)
+    roots = []
+    for i in range(7):
+        created = in_memory_store.add_comment(
+            note_id=note_id,
+            user_id=user_id,
+            content=f"Root comment {i}",
+            parent_id=None,
+            status="published",
+        )
+        # Deterministic timestamps and score ties on i=2,3 (score=5) and i=4,5 (score=1)
+        created["created_at"] = f"2026-10-01T00:0{i}:00+00:00"
+        if i in (2, 3):
+            created["score"] = 5
+        elif i in (4, 5):
+            created["score"] = 1
+        elif i == 6:
+            created["score"] = 10
+        roots.append(created)
+
+    # Empty final check on single-page large limit
+    full = client.get(f"/api/notes/{note_id}/comments?sort=top&limit=50")
+    assert full.status_code == 200
+    assert full.json()["has_more"] is False
+    assert full.json()["next_cursor"] is None
+    assert len(full.json()["comments"]) == 7
+
+    # Walk pages (limit=3) in sort=top without duplicates
+    seen_top = []
+    cursor = None
+    pages = 0
+    while True:
+        url = f"/api/notes/{note_id}/comments?sort=top&limit=3"
+        if cursor:
+            url += f"&cursor={cursor}"
+        res = client.get(url)
+        assert res.status_code == 200
+        body = res.json()
+        page_roots = [c["id"] for c in body["comments"] if not c["parent_id"]]
+        seen_top.extend(page_roots)
+        pages += 1
+        if not body["has_more"]:
+            assert body["next_cursor"] is None
+            break
+        cursor = body["next_cursor"]
+        assert cursor
+        if pages == 1:
+            p1_cursor = cursor
+
+    assert pages == 3
+    assert len(seen_top) == 7
+    assert len(set(seen_top)) == 7
+    # Top score first (roots[6]=10), then score=5 tie broken by newer created_at (roots[3], roots[2])
+    assert seen_top[0] == roots[6]["id"]
+    assert seen_top[1] == roots[3]["id"]
+    assert seen_top[2] == roots[2]["id"]
+
+    # Walk pages in sort=newest without duplicates
+    seen_newest = []
+    cursor_n = None
+    while True:
+        url = f"/api/notes/{note_id}/comments?sort=newest&limit=4"
+        if cursor_n:
+            url += f"&cursor={cursor_n}"
+        res = client.get(url)
+        assert res.status_code == 200
+        body = res.json()
+        seen_newest.extend(c["id"] for c in body["comments"] if not c["parent_id"])
+        if not body["has_more"]:
+            break
+        cursor_n = body["next_cursor"]
+
+    assert seen_newest == [r["id"] for r in reversed(roots)]
+
+    # Invalid & mismatched-sort cursors must be rejected with 400 Bad Request
+    assert client.get(f"/api/notes/{note_id}/comments?cursor=not-valid-base64!").status_code == 400
+    assert client.get(f"/api/notes/{note_id}/comments?sort=newest&cursor={p1_cursor}").status_code == 400
+
+    # Add 8 replies under roots[6] (first page top root) and verify bounded preview=5 + paginated /replies
+    reply_ids = []
+    for j in range(8):
+        rep = in_memory_store.add_comment(
+            note_id=note_id,
+            user_id=user_id,
+            content=f"Reply {j}",
+            parent_id=roots[6]["id"],
+            status="published",
+        )
+        rep["created_at"] = f"2026-10-01T01:0{j}:00+00:00"
+        reply_ids.append(rep["id"])
+
+    p1 = client.get(f"/api/notes/{note_id}/comments?sort=top&limit=2").json()
+    top_root = next(c for c in p1["comments"] if c["id"] == roots[6]["id"])
+    assert top_root["reply_count"] == 8
+    assert top_root["has_more_replies"] is True
+    loaded_replies = [c for c in p1["comments"] if c["parent_id"] == roots[6]["id"]]
+    assert len(loaded_replies) == 5
+
+    # Paginate /replies endpoint
+    rep_p1 = client.get(f"/api/notes/{note_id}/comments/{roots[6]['id']}/replies?limit=5")
+    assert rep_p1.status_code == 200
+    rp1_data = rep_p1.json()
+    assert len(rp1_data["comments"]) == 5
+    assert rp1_data["has_more"] is True
+    rep_p2 = client.get(
+        f"/api/notes/{note_id}/comments/{roots[6]['id']}/replies?limit=5&cursor={rp1_data['next_cursor']}"
+    )
+    assert rep_p2.status_code == 200
+    rp2_data = rep_p2.json()
+    assert len(rp2_data["comments"]) == 3
+    assert rp2_data["has_more"] is False
+    all_rep_ids = [c["id"] for c in rp1_data["comments"]] + [c["id"] for c in rp2_data["comments"]]
+    assert all_rep_ids == reply_ids
+
+    # Deep link to nested reply under roots[0] (not on top page 1) includes ancestor chain on page 1
+    deep_child = in_memory_store.add_comment(
+        note_id=note_id,
+        user_id=user_id,
+        content="Deep-linked child reply",
+        parent_id=roots[0]["id"],
+        status="published",
+    )
+    deep_res = client.get(
+        f"/api/notes/{note_id}/comments?sort=top&limit=2&comment_id={deep_child['id']}"
+    )
+    assert deep_res.status_code == 200
+    deep_ids = [c["id"] for c in deep_res.json()["comments"]]
+    assert len(deep_ids) == len(set(deep_ids))
+    assert roots[0]["id"] in deep_ids
+    assert deep_child["id"] in deep_ids
+
+
 
 
 

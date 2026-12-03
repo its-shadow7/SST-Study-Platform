@@ -11,6 +11,7 @@ import json
 import logging
 import sys
 from pathlib import Path
+from typing import Optional
 
 # Add project root to sys.path
 project_root = Path(__file__).resolve().parent.parent
@@ -26,18 +27,18 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger("seed_db")
 
 
-def load_validated_fixtures() -> list[dict]:
-    fixtures_dir = project_root / "content" / "fixtures"
-    if not fixtures_dir.exists():
-        logger.error("Fixtures directory not found: %s", fixtures_dir)
+def load_validated_fixtures(fixtures_dir: Optional[Path] = None) -> list[dict]:
+    target_dir = fixtures_dir or (project_root / "content" / "fixtures")
+    if not target_dir.exists():
+        logger.error("Fixtures directory not found: %s", target_dir)
         sys.exit(1)
 
-    json_files = sorted(list(fixtures_dir.rglob("*.json")))
+    json_files = sorted(list(target_dir.rglob("*.json")))
     if not json_files:
-        logger.warning("No JSON fixtures found in %s", fixtures_dir)
-        return []
+        logger.error("No JSON fixtures found in %s; refusing empty bootstrap.", target_dir)
+        sys.exit(1)
 
-    logger.info("Found %d fixture files in %s", len(json_files), fixtures_dir)
+    logger.info("Found %d fixture files in %s", len(json_files), target_dir)
 
     validated_notes: list[dict] = []
     errors = 0
@@ -64,6 +65,10 @@ def load_validated_fixtures() -> list[dict]:
         logger.error("Aborting due to %d fixture validation error(s).", errors)
         sys.exit(1)
 
+    if not validated_notes:
+        logger.error("No valid lecture note fixtures loaded from %s.", target_dir)
+        sys.exit(1)
+
     return validated_notes
 
 
@@ -71,6 +76,7 @@ def bootstrap_cli(
     force_overwrite: bool = False,
     indexes_only: bool = False,
     seed_only: bool = False,
+    fixtures_dir: Optional[Path] = None,
 ) -> None:
     db = get_mongo_db()
     if db is None and settings.is_production:
@@ -86,7 +92,7 @@ def bootstrap_cli(
             logger.warning("No MongoDB connection configured; skipped index creation.")
         return
 
-    validated_notes = load_validated_fixtures()
+    validated_notes = load_validated_fixtures(fixtures_dir=fixtures_dir)
 
     if db is not None:
         from pymongo import UpdateOne
@@ -99,15 +105,21 @@ def bootstrap_cli(
             )
             for note_dict in validated_notes
         ]
-        if operations:
-            res = db[Collections.NOTES].bulk_write(operations, ordered=False)
-            logger.info(
-                "MongoDB bootstrap complete for '%s': %d notes processed (%d inserted, %d modified).",
+        res = db[Collections.NOTES].bulk_write(operations, ordered=False)
+        verified = db[Collections.NOTES].find_one({"approval_status": "approved"}, {"_id": 1})
+        if not verified:
+            logger.error(
+                "Post-bootstrap catalogue verification failed: no approved notes exist in '%s'.",
                 db.name,
-                len(operations),
-                res.upserted_count,
-                res.modified_count,
             )
+            sys.exit(1)
+        logger.info(
+            "MongoDB bootstrap complete for '%s': %d notes processed (%d inserted, %d modified).",
+            db.name,
+            len(operations),
+            res.upserted_count,
+            res.modified_count,
+        )
     else:
         for note_dict in validated_notes:
             in_memory_store.save_note(note_dict)

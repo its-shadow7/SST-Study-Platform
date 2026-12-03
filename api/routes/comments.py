@@ -15,14 +15,15 @@ from api.core.security import validate_csrf
 from api.core.timing import measure_stage
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.comment import (
-    CommentDocument,
     CommentListResponse,
     CreateCommentRequest,
     DeleteCommentResponse,
+    PublicCommentResponse,
     ReportCommentRequest,
     ReportCommentResponse,
     VoteCommentRequest,
     VoteCommentResponse,
+    to_public_comment,
 )
 
 logger = logging.getLogger("api.routes.comments")
@@ -67,17 +68,89 @@ def get_comments_for_note(
     note_id: str,
     request: Request,
     sort: str = Query("top", pattern="^(newest|top)$"),
+    limit: int = Query(20, ge=1, le=50),
+    cursor: Optional[str] = Query(None),
+    comment_id: Optional[str] = Query(None),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Synchronous handler (threadpool): checks authz via concurrent user+note meta reads first."""
-    _, note = authenticate_and_require_note_access(
+    """Synchronous handler (threadpool): returns paginated root threads + bounded reply previews."""
+    user, note = authenticate_and_require_note_access(
         request, note_id, repos, metadata_only=True
     )
-    with measure_stage("db"):
-        raw_comments = repos.comments.list_for_note(note["note_id"], sort=sort)
+    clean_target = comment_id.strip() if comment_id and comment_id.strip() else None
+    try:
+        with measure_stage("db"):
+            raw_comments, next_cursor, has_more = repos.comments.list_for_note_paginated(
+                note["note_id"],
+                sort=sort,
+                limit=limit,
+                cursor=cursor,
+                target_comment_id=clean_target,
+            )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    viewer_id = user.get("user_id")
     with measure_stage("ser"):
-        comments = [CommentDocument(**c) for c in raw_comments]
-        return CommentListResponse(comments=comments, total=len(comments))
+        comments = [to_public_comment(c, viewer_id) for c in raw_comments]
+        return CommentListResponse(
+            comments=comments,
+            total=len(comments),
+            next_cursor=next_cursor,
+            has_more=has_more,
+        )
+
+
+@router.get(
+    "/api/notes/{note_id}/comments/{parent_id}/replies",
+    response_model=CommentListResponse,
+)
+def get_comment_replies(
+    note_id: str,
+    parent_id: str,
+    request: Request,
+    limit: int = Query(20, ge=1, le=50),
+    cursor: Optional[str] = Query(None),
+    repos: RepositoryBundle = Depends(get_repositories),
+):
+    """Synchronous handler (threadpool): loads cursor-paginated direct replies for a parent comment."""
+    user, note = authenticate_and_require_note_access(
+        request, note_id, repos, metadata_only=True
+    )
+    clean_parent_id = parent_id.strip()
+    parent = repos.comments.get_by_id(clean_parent_id)
+    if not parent or parent.get("note_id") != note["note_id"]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Parent comment '{clean_parent_id}' not found.",
+        )
+
+    try:
+        with measure_stage("db"):
+            raw_replies, next_cursor, has_more = repos.comments.list_replies_paginated(
+                note["note_id"],
+                parent_id=clean_parent_id,
+                limit=limit,
+                cursor=cursor,
+            )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    viewer_id = user.get("user_id")
+    with measure_stage("ser"):
+        comments = [to_public_comment(c, viewer_id) for c in raw_replies]
+        return CommentListResponse(
+            comments=comments,
+            total=len(comments),
+            next_cursor=next_cursor,
+            has_more=has_more,
+        )
 
 
 def _validate_comment_request(
@@ -137,7 +210,7 @@ def _persist_comment_and_notify(
 
 @router.post(
     "/api/notes/{note_id}/comments",
-    response_model=CommentDocument,
+    response_model=PublicCommentResponse,
     status_code=status.HTTP_201_CREATED,
 )
 async def create_comment(
@@ -160,12 +233,13 @@ async def create_comment(
     cleaned_content = sanitize_comment_content(payload.content)
     if not cleaned_content:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Comment content cannot be empty after sanitization.",
         )
 
-    flagged_reasons = await check_content_safety(cleaned_content)
-    comment_status = "quarantined" if flagged_reasons else "published"
+    evaluation = await default_moderation_pipeline.evaluate_detailed(cleaned_content)
+    flagged_reasons = evaluation.reasons
+    comment_status = "quarantined" if evaluation.should_quarantine else "published"
     clean_parent_id = payload.parent_id.strip() if payload.parent_id else None
 
     created = await run_in_threadpool(
@@ -180,18 +254,17 @@ async def create_comment(
     )
     comment_id = created["id"]
 
-    return CommentDocument(
+    return PublicCommentResponse(
         id=comment_id,
         note_id=clean_note_id,
         user_id=user_id,
         content=cleaned_content,
         parent_id=clean_parent_id,
         score=0,
-        upvoted_by=[],
-        downvoted_by=[],
+        user_vote=None,
         status=comment_status,
-        moderation_reasons=flagged_reasons,
-        reported_by=[],
+        reply_count=0,
+        has_more_replies=False,
         created_at=created["created_at"],
         updated_at=created["updated_at"],
         username=user.get("username"),
@@ -310,7 +383,7 @@ def _report_comment_sync(
     reason = raw_reason.strip()
     if not reason:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Report reason cannot be empty.",
         )
 

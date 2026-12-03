@@ -199,7 +199,7 @@ def test_production_get_db_or_fail_never_falls_back_to_memory(monkeypatch):
 
     token = create_access_jwt(sub="prod_check_sub", email="student.25bcs100@sst.scaler.com")
     client = TestClient(app)
-    resp = client.get("/api/notes", cookies={"access_token": token})
+    resp = client.get("/api/notes", headers={"Cookie": f"access_token={token}"})
     assert resp.status_code == 503
     assert resp.json()["error"] == "SERVICE_UNAVAILABLE"
 
@@ -326,7 +326,11 @@ def test_readiness_probe_and_request_id_propagation(monkeypatch):
     ready_dev = client.get("/api/health/ready")
     assert ready_dev.status_code == 200
     assert ready_dev.json()["status"] == "ready"
-    assert ready_dev.json()["checks"] == {"mongodb": "in_memory", "redis": "in_memory"}
+    assert ready_dev.json()["checks"] == {
+        "mongodb": "in_memory",
+        "redis": "in_memory",
+        "catalogue": "ok",
+    }
 
     # 3. Production with missing DB/Redis returns 503 degraded
     monkeypatch.setattr(settings, "ENVIRONMENT", "production")
@@ -336,11 +340,16 @@ def test_readiness_probe_and_request_id_propagation(monkeypatch):
     degraded = client.get("/api/health/ready")
     assert degraded.status_code == 503
     assert degraded.json()["status"] == "degraded"
-    assert degraded.json()["checks"] == {"mongodb": "unavailable", "redis": "unconfigured"}
+    assert degraded.json()["checks"] == {
+        "mongodb": "unavailable",
+        "redis": "unconfigured",
+        "catalogue": "unavailable",
+    }
 
     # 4. Production with healthy MongoDB ping and Upstash PING returns 200 ready
     fake_db = MagicMock()
     fake_db.command.return_value = {"ok": 1}
+    fake_db.__getitem__.return_value.find_one.return_value = {"_id": "note1"}
     monkeypatch.setattr("api.index.get_mongo_db", lambda: fake_db)
     monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "https://mock-redis.upstash.io")
     monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "mock-token")
@@ -355,7 +364,11 @@ def test_readiness_probe_and_request_id_propagation(monkeypatch):
     ready_prod = client.get("/api/health/ready")
     assert ready_prod.status_code == 200
     assert ready_prod.json()["status"] == "ready"
-    assert ready_prod.json()["checks"] == {"mongodb": "ok", "redis": "ok"}
+    assert ready_prod.json()["checks"] == {
+        "mongodb": "ok",
+        "redis": "ok",
+        "catalogue": "ok",
+    }
 
 
 def test_slow_sync_dependency_does_not_block_async_event_loop(monkeypatch):

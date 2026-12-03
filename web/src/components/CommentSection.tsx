@@ -31,6 +31,12 @@ export const CommentSection: React.FC<CommentSectionProps> = ({ noteId }) => {
     loading,
     sortMode,
     setSortMode,
+    hasMore,
+    loadingMore,
+    loadMoreError,
+    loadMore,
+    loadMoreReplies,
+    loadingRepliesFor,
     quarantineWarning,
     setQuarantineWarning,
     highlightedCommentId,
@@ -178,11 +184,40 @@ export const CommentSection: React.FC<CommentSectionProps> = ({ noteId }) => {
               onReply={handlePost}
               onDelete={(commentId) => setDeleteConfirmId(commentId)}
               onReport={handleOpenReport}
+              onLoadMoreReplies={loadMoreReplies}
+              loadingRepliesFor={loadingRepliesFor}
               getRelativeTime={getRelativeTime}
               onViewProfile={(uname) => setSelectedProfileUsername(uname)}
               highlightedCommentId={highlightedCommentId}
             />
           ))
+        )}
+
+        {!loading && loadMoreError && (
+          <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-xs text-rose-700 dark:text-rose-200">
+            <span>{loadMoreError}</span>
+            <button
+              type="button"
+              onClick={() => void loadMore()}
+              className="px-2.5 py-1 rounded-md font-medium bg-white dark:bg-white/10 border border-rose-500/30 hover:bg-rose-50 dark:hover:bg-white/20 transition-colors"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {!loading && hasMore && (
+          <div className="pt-2 flex justify-center">
+            <button
+              type="button"
+              onClick={() => void loadMore()}
+              disabled={loadingMore}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 hover:bg-zinc-100 dark:bg-white/[0.03] dark:hover:bg-white/[0.07] text-xs font-medium text-zinc-700 dark:text-zinc-200 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+            >
+              {loadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>{loadingMore ? 'Loading more comments...' : 'Load more comments'}</span>
+            </button>
+          </div>
         )}
       </div>
 

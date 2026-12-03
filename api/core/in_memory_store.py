@@ -5,7 +5,7 @@ import re
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from api.core.config import settings
 
@@ -421,6 +421,167 @@ class InMemoryStore:
             results.sort(key=lambda x: x.get("created_at", ""), reverse=True)
 
         return results
+
+    def _hydrate_comment_author(self, raw_comment: dict) -> dict:
+        user = self.get_user_by_id(raw_comment.get("user_id"))
+        item = dict(raw_comment)
+        if user:
+            item["username"] = user.get("username") or item.get("username")
+            item["avatar_url"] = user.get("avatar_url") or item.get("avatar_url")
+            item["author_role"] = user.get("role", "student")
+        else:
+            item.setdefault("author_role", "student")
+        return item
+
+    def get_comments_for_note_paginated(
+        self,
+        note_id: str,
+        sort: str = "top",
+        limit: int = 20,
+        cursor: Optional[str] = None,
+        reply_preview_limit: int = 5,
+        target_comment_id: Optional[str] = None,
+    ) -> Tuple[List[dict], Optional[str], bool]:
+        from api.repositories.pagination import decode_comment_cursor, encode_comment_cursor
+
+        visible = [
+            c
+            for c in self.comments.values()
+            if c.get("note_id") == note_id and c.get("status", "published") in ("published", "reported")
+        ]
+        roots = [c for c in visible if not c.get("parent_id")]
+
+        if sort == "top":
+            roots.sort(
+                key=lambda x: (x.get("score", 0), x.get("created_at", ""), str(x["id"])),
+                reverse=True,
+            )
+            if cursor:
+                c_data = decode_comment_cursor(cursor, "top")
+                cursor_key = (c_data["sc"], c_data["c"], c_data["id"])
+                roots = [
+                    r
+                    for r in roots
+                    if (r.get("score", 0), r.get("created_at", ""), str(r["id"])) < cursor_key
+                ]
+        else:
+            roots.sort(
+                key=lambda x: (x.get("created_at", ""), str(x["id"])),
+                reverse=True,
+            )
+            if cursor:
+                c_data = decode_comment_cursor(cursor, "newest")
+                cursor_key = (c_data["c"], c_data["id"])
+                roots = [
+                    r
+                    for r in roots
+                    if (r.get("created_at", ""), str(r["id"])) < cursor_key
+                ]
+
+        has_more = len(roots) > limit
+        page_roots = [self._hydrate_comment_author(r) for r in roots[:limit]]
+        next_cursor = encode_comment_cursor(sort, page_roots[-1]) if has_more and page_roots else None
+
+        by_parent: Dict[str, List[dict]] = {}
+        for c in visible:
+            pid = c.get("parent_id")
+            if pid:
+                by_parent.setdefault(pid, []).append(c)
+        for pid in by_parent:
+            by_parent[pid].sort(key=lambda x: (x.get("created_at", ""), str(x["id"])))
+
+        loaded_map: Dict[str, int] = {}
+        combined: List[dict] = list(page_roots)
+        seen_ids = {r["id"] for r in page_roots}
+
+        lvl1_ids: List[str] = []
+        for root_id in [r["id"] for r in page_roots]:
+            children = by_parent.get(root_id, [])
+            preview = children[:reply_preview_limit]
+            loaded_map[root_id] = len(preview)
+            for child in preview:
+                if child["id"] not in seen_ids:
+                    seen_ids.add(child["id"])
+                    combined.append(self._hydrate_comment_author(child))
+                    lvl1_ids.append(child["id"])
+
+        for pid in lvl1_ids:
+            children = by_parent.get(pid, [])
+            preview = children[:reply_preview_limit]
+            loaded_map[pid] = len(preview)
+            for child in preview:
+                if child["id"] not in seen_ids:
+                    seen_ids.add(child["id"])
+                    combined.append(self._hydrate_comment_author(child))
+
+        # Deep-link ancestor chain inclusion on page 1
+        if not cursor and target_comment_id and target_comment_id not in seen_ids:
+            visible_by_id = {c["id"]: c for c in visible}
+            chain: List[dict] = []
+            visited = set()
+            curr_id: Optional[str] = target_comment_id
+            for _ in range(20):
+                if not curr_id or curr_id in seen_ids or curr_id in visited:
+                    break
+                visited.add(curr_id)
+                found = visible_by_id.get(curr_id)
+                if not found:
+                    chain.clear()
+                    break
+                chain.append(found)
+                curr_id = found.get("parent_id")
+            for doc in reversed(chain):
+                if doc["id"] not in seen_ids:
+                    seen_ids.add(doc["id"])
+                    combined.append(self._hydrate_comment_author(doc))
+                    pid = doc.get("parent_id")
+                    if pid:
+                        loaded_map[pid] = loaded_map.get(pid, 0) + 1
+
+        for doc in combined:
+            total_children = len(by_parent.get(doc["id"], []))
+            doc["reply_count"] = total_children
+            doc["has_more_replies"] = total_children > loaded_map.get(doc["id"], 0)
+
+        return combined, next_cursor, has_more
+
+    def get_replies_paginated(
+        self,
+        note_id: str,
+        parent_id: str,
+        limit: int = 20,
+        cursor: Optional[str] = None,
+    ) -> Tuple[List[dict], Optional[str], bool]:
+        from api.repositories.pagination import decode_comment_cursor, encode_comment_cursor
+
+        visible = [
+            c
+            for c in self.comments.values()
+            if c.get("note_id") == note_id and c.get("status", "published") in ("published", "reported")
+        ]
+        replies = [c for c in visible if c.get("parent_id") == parent_id]
+        replies.sort(key=lambda x: (x.get("created_at", ""), str(x["id"])))
+
+        if cursor:
+            c_data = decode_comment_cursor(cursor, "replies")
+            cursor_key = (c_data["c"], c_data["id"])
+            replies = [r for r in replies if (r.get("created_at", ""), str(r["id"])) > cursor_key]
+
+        has_more = len(replies) > limit
+        page = [self._hydrate_comment_author(r) for r in replies[:limit]]
+        next_cursor = encode_comment_cursor("replies", page[-1]) if has_more and page else None
+
+        child_counts: Dict[str, int] = {}
+        for c in visible:
+            pid = c.get("parent_id")
+            if pid:
+                child_counts[pid] = child_counts.get(pid, 0) + 1
+        for doc in page:
+            cnt = child_counts.get(doc["id"], 0)
+            doc["reply_count"] = cnt
+            doc["has_more_replies"] = cnt > 0
+
+        return page, next_cursor, has_more
 
     def get_comment_by_id(self, comment_id: str) -> Optional[dict]:
         return self.comments.get(comment_id)

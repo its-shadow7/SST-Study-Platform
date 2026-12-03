@@ -146,6 +146,38 @@ class _InMemoryCommentsRepo:
     def list_for_note(self, note_id: str, sort: str = "top") -> List[dict]:
         return self._store.get_comments_for_note(note_id, sort=sort)
 
+    def list_for_note_paginated(
+        self,
+        note_id: str,
+        sort: str = "top",
+        limit: int = 20,
+        cursor: Optional[str] = None,
+        reply_preview_limit: int = 5,
+        target_comment_id: Optional[str] = None,
+    ) -> Tuple[List[dict], Optional[str], bool]:
+        return self._store.get_comments_for_note_paginated(
+            note_id,
+            sort=sort,
+            limit=limit,
+            cursor=cursor,
+            reply_preview_limit=reply_preview_limit,
+            target_comment_id=target_comment_id,
+        )
+
+    def list_replies_paginated(
+        self,
+        note_id: str,
+        parent_id: str,
+        limit: int = 20,
+        cursor: Optional[str] = None,
+    ) -> Tuple[List[dict], Optional[str], bool]:
+        return self._store.get_replies_paginated(
+            note_id,
+            parent_id=parent_id,
+            limit=limit,
+            cursor=cursor,
+        )
+
     def get_by_id(self, comment_id: str) -> Optional[dict]:
         doc = self._store.get_comment_by_id(comment_id)
         return dict(doc) if doc else None

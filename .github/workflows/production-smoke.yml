@@ -1,0 +1,36 @@
+name: Production Read-Only Smoke Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      note_id:
+        description: "Lecture note_id to probe when SMOKE_BEARER_TOKEN is configured"
+        required: false
+        default: "cn-t5-l02"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    name: Read-Only Live Smoke Check
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Run read-only production smoke script
+        env:
+          SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL }}
+          SMOKE_BEARER_TOKEN: ${{ secrets.SMOKE_BEARER_TOKEN }}
+          SMOKE_NOTE_ID: ${{ inputs.note_id }}
+        run: python scripts/smoke_prod.py

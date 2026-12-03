@@ -69,21 +69,21 @@ def _grade_quiz_attempt(note: dict, payload: SaveQuizAttemptRequest) -> dict:
         payload.selected_answers or payload.checked_questions or payload.is_completed
     ):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="This lecture note does not contain a quiz.",
         )
 
     for q_id in payload.selected_answers:
         if q_id not in question_map:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Unknown quiz question ID '{q_id}'.",
             )
 
     for q_id in payload.checked_questions:
         if q_id not in question_map:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Unknown checked question ID '{q_id}'.",
             )
 
@@ -94,13 +94,13 @@ def _grade_quiz_attempt(note: dict, payload: SaveQuizAttemptRequest) -> dict:
         for opt_id in chosen_ids:
             if opt_id not in valid_option_ids:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail=f"Invalid option ID '{opt_id}' for question '{q_id}'.",
                 )
         deduped = list(dict.fromkeys(chosen_ids))
         if q.type == "single_choice" and len(deduped) > 1:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Single-choice question '{q_id}' accepts at most one option.",
             )
         if deduped:
@@ -112,7 +112,7 @@ def _grade_quiz_attempt(note: dict, payload: SaveQuizAttemptRequest) -> dict:
             continue
         if not clean_answers.get(q_id):
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Cannot check question '{q_id}' without selecting an answer.",
             )
         clean_checked[q_id] = True

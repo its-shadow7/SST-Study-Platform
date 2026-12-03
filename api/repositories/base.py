@@ -54,6 +54,22 @@ class NotesRepository(Protocol):
 
 class CommentsRepository(Protocol):
     def list_for_note(self, note_id: str, sort: str = "top") -> List[dict]: ...
+    def list_for_note_paginated(
+        self,
+        note_id: str,
+        sort: str = "top",
+        limit: int = 20,
+        cursor: Optional[str] = None,
+        reply_preview_limit: int = 5,
+        target_comment_id: Optional[str] = None,
+    ) -> Tuple[List[dict], Optional[str], bool]: ...
+    def list_replies_paginated(
+        self,
+        note_id: str,
+        parent_id: str,
+        limit: int = 20,
+        cursor: Optional[str] = None,
+    ) -> Tuple[List[dict], Optional[str], bool]: ...
     def get_by_id(self, comment_id: str) -> Optional[dict]: ...
     def create(
         self,

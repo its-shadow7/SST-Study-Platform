@@ -9,6 +9,13 @@ from api.core.config import settings
 from api.core.database import in_memory_store, seed_initial_notes
 
 
+def _with_cookies(cookies, headers=None):
+    merged = dict(headers or {})
+    if cookies:
+        merged["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+    return merged
+
+
 @pytest.fixture(autouse=False)
 def dev_mode(monkeypatch):
     """Patch settings so mock tokens are accepted in local development."""
@@ -70,7 +77,7 @@ def test_term_access_catalogue_filtering_by_year_of_study(client):
     cookies = login_resp.cookies
 
     # Fetch notes catalogue
-    cat_resp = client.get("/api/notes", cookies=cookies)
+    cat_resp = client.get("/api/notes", headers=_with_cookies(cookies))
     assert cat_resp.status_code == 200
     notes = cat_resp.json()
 
@@ -111,7 +118,7 @@ def test_term_access_individual_note_403_forbidden(client):
     y1_cookies = y1_login.cookies
 
     # Attempt to access Term 5 note -> 403 FORBIDDEN
-    y1_fetch = client.get("/api/notes/test-t5-advanced-deep-learning", cookies=y1_cookies)
+    y1_fetch = client.get("/api/notes/test-t5-advanced-deep-learning", headers=_with_cookies(y1_cookies))
     assert y1_fetch.status_code == 403
     assert y1_fetch.json()["error"] == "FORBIDDEN"
     assert "beyond your current academic year" in y1_fetch.json()["message"]
@@ -122,7 +129,7 @@ def test_term_access_individual_note_403_forbidden(client):
     y2_cookies = y2_login.cookies
 
     # Accessing Term 5 note succeeds -> 200 OK
-    y2_fetch = client.get("/api/notes/test-t5-advanced-deep-learning", cookies=y2_cookies)
+    y2_fetch = client.get("/api/notes/test-t5-advanced-deep-learning", headers=_with_cookies(y2_cookies))
     assert y2_fetch.status_code == 200
     note_data = y2_fetch.json()
     assert note_data["note_id"] == "test-t5-advanced-deep-learning"
@@ -153,7 +160,7 @@ def test_moderator_bypasses_term_access_limits(client):
     admin_cookies = admin_login.cookies
 
     # Admin accesses Term 12 note -> 200 OK
-    resp = client.get("/api/notes/test-t12-quantum-computing", cookies=admin_cookies)
+    resp = client.get("/api/notes/test-t12-quantum-computing", headers=_with_cookies(admin_cookies))
     assert resp.status_code == 200
     assert resp.json()["note_id"] == "test-t12-quantum-computing"
 
@@ -204,8 +211,7 @@ def test_moderator_note_crud_lifecycle_and_csrf_protection(client):
     fail_student = client.post(
         "/api/notes",
         json=payload,
-        cookies=student_cookies,
-        headers={"x-csrf-token": student_csrf, "origin": "http://localhost:5173"}
+        headers=_with_cookies(student_cookies, {"x-csrf-token": student_csrf, "origin": "http://localhost:5173"}),
     )
     assert fail_student.status_code == 403
 
@@ -218,8 +224,7 @@ def test_moderator_note_crud_lifecycle_and_csrf_protection(client):
     fail_no_csrf = client.post(
         "/api/notes",
         json=payload,
-        cookies=admin_cookies,
-        headers={"origin": "http://localhost:5173"}
+        headers=_with_cookies(admin_cookies, {"origin": "http://localhost:5173"}),
     )
     assert fail_no_csrf.status_code == 403
 
@@ -227,8 +232,7 @@ def test_moderator_note_crud_lifecycle_and_csrf_protection(client):
     create_resp = client.post(
         "/api/notes",
         json=payload,
-        cookies=admin_cookies,
-        headers={"x-csrf-token": admin_csrf, "origin": "http://localhost:5173"}
+        headers=_with_cookies(admin_cookies, {"x-csrf-token": admin_csrf, "origin": "http://localhost:5173"}),
     )
     assert create_resp.status_code == 201
     created_note = create_resp.json()
@@ -240,8 +244,7 @@ def test_moderator_note_crud_lifecycle_and_csrf_protection(client):
     update_resp = client.put(
         "/api/notes/studio-test-lecture-01",
         json=payload,
-        cookies=admin_cookies,
-        headers={"x-csrf-token": admin_csrf, "origin": "http://localhost:5173"}
+        headers=_with_cookies(admin_cookies, {"x-csrf-token": admin_csrf, "origin": "http://localhost:5173"}),
     )
     assert update_resp.status_code == 200
     assert update_resp.json()["topic_title"] == "Operating Systems Virtual Memory & TLB Caches"
@@ -249,13 +252,12 @@ def test_moderator_note_crud_lifecycle_and_csrf_protection(client):
     # 5. Delete Note (DELETE /api/notes/{id})
     del_resp = client.delete(
         "/api/notes/studio-test-lecture-01",
-        cookies=admin_cookies,
-        headers={"x-csrf-token": admin_csrf, "origin": "http://localhost:5173"}
+        headers=_with_cookies(admin_cookies, {"x-csrf-token": admin_csrf, "origin": "http://localhost:5173"}),
     )
     assert del_resp.status_code == 204
 
     # Verify note is deleted
-    get_del = client.get("/api/notes/studio-test-lecture-01", cookies=admin_cookies)
+    get_del = client.get("/api/notes/studio-test-lecture-01", headers=_with_cookies(admin_cookies))
     assert get_del.status_code == 404
 
 
@@ -301,32 +303,29 @@ def test_note_access_enforced_across_quizzes_bookmarks_and_legacy_routes(client)
 
         # Year 1 blocked on Term 5 note & unpublished draft note across all note-scoped routes
         for restricted_id in ("test-t5-quiz-gate", "test-t1-draft-gate"):
-            assert client.get(f"/api/notes/{restricted_id}/quiz/attempt", cookies=y1_cookies).status_code == 403
+            assert client.get(f"/api/notes/{restricted_id}/quiz/attempt", headers=_with_cookies(y1_cookies)).status_code == 403
             assert client.put(
                 f"/api/notes/{restricted_id}/quiz/attempt",
                 json=quiz_payload,
-                cookies=y1_cookies,
-                headers={"x-csrf-token": y1_csrf},
+                headers=_with_cookies(y1_cookies, {"x-csrf-token": y1_csrf}),
             ).status_code == 403
             assert client.delete(
                 f"/api/notes/{restricted_id}/quiz/attempt",
-                cookies=y1_cookies,
-                headers={"x-csrf-token": y1_csrf},
+                headers=_with_cookies(y1_cookies, {"x-csrf-token": y1_csrf}),
             ).status_code == 403
             assert client.put(
                 f"/api/bookmarks/{restricted_id}",
-                cookies=y1_cookies,
-                headers={"x-csrf-token": y1_csrf},
+                headers=_with_cookies(y1_cookies, {"x-csrf-token": y1_csrf}),
             ).status_code == 403
-            assert client.get(f"/data/notes/{restricted_id}.json", cookies=y1_cookies).status_code == 403
+            assert client.get(f"/data/notes/{restricted_id}.json", headers=_with_cookies(y1_cookies)).status_code == 403
 
-        legacy_ids = {n["note_id"] for n in client.get("/data/notes-index.json", cookies=y1_cookies).json()}
+        legacy_ids = {n["note_id"] for n in client.get("/data/notes-index.json", headers=_with_cookies(y1_cookies)).json()}
         assert "test-t5-quiz-gate" not in legacy_ids
         assert "test-t1-draft-gate" not in legacy_ids
 
         # Missing note returns 404
-        assert client.get("/api/notes/nonexistent-quiz-note/quiz/attempt", cookies=y1_cookies).status_code == 404
-        assert client.get("/data/notes/nonexistent-quiz-note.json", cookies=y1_cookies).status_code == 404
+        assert client.get("/api/notes/nonexistent-quiz-note/quiz/attempt", headers=_with_cookies(y1_cookies)).status_code == 404
+        assert client.get("/data/notes/nonexistent-quiz-note.json", headers=_with_cookies(y1_cookies)).status_code == 404
     finally:
         in_memory_store.delete_note("test-t5-quiz-gate")
         in_memory_store.delete_note("test-t1-draft-gate")
@@ -393,8 +392,7 @@ def test_server_side_quiz_grading_and_validation(client):
                 "total_questions": 2,
                 "percentage": 100,
             },
-            cookies=cookies,
-            headers={"x-csrf-token": csrf},
+            headers=_with_cookies(cookies, {"x-csrf-token": csrf}),
         )
         assert tamper_resp.status_code == 200, tamper_resp.text
         tampered = tamper_resp.json()
@@ -407,20 +405,17 @@ def test_server_side_quiz_grading_and_validation(client):
         assert client.put(
             f"/api/notes/{note_id}/quiz/attempt",
             json={"selected_answers": {"q999": ["a"]}, "checked_questions": {}},
-            cookies=cookies,
-            headers={"x-csrf-token": csrf},
+            headers=_with_cookies(cookies, {"x-csrf-token": csrf}),
         ).status_code == 422
         assert client.put(
             f"/api/notes/{note_id}/quiz/attempt",
             json={"selected_answers": {"q1": ["invalid-opt"]}, "checked_questions": {}},
-            cookies=cookies,
-            headers={"x-csrf-token": csrf},
+            headers=_with_cookies(cookies, {"x-csrf-token": csrf}),
         ).status_code == 422
         assert client.put(
             f"/api/notes/{note_id}/quiz/attempt",
             json={"selected_answers": {"q1": ["a", "b"]}, "checked_questions": {}},
-            cookies=cookies,
-            headers={"x-csrf-token": csrf},
+            headers=_with_cookies(cookies, {"x-csrf-token": csrf}),
         ).status_code == 422
 
         # 2b. Checking only 1 right question out of 2 must record questions_attempted=1 (100% accuracy),
@@ -432,15 +427,14 @@ def test_server_side_quiz_grading_and_validation(client):
                 "checked_questions": {"q1": True},
                 "is_completed": False,
             },
-            cookies=cookies,
-            headers={"x-csrf-token": csrf},
+            headers=_with_cookies(cookies, {"x-csrf-token": csrf}),
         )
         assert partial_resp.status_code == 200
         p_data = partial_resp.json()
         assert p_data["score"] == 1
         assert p_data["questions_attempted"] == 1
         assert p_data["questions_available"] == 2
-        partial_stats = client.get("/api/users/me/quiz-stats", cookies=cookies).json()
+        partial_stats = client.get("/api/users/me/quiz-stats", headers=_with_cookies(cookies)).json()
         assert partial_stats["questions_available"] == 2
         assert partial_stats["questions_attempted"] == 1
         assert partial_stats["total_questions_answered"] == 1
@@ -455,8 +449,7 @@ def test_server_side_quiz_grading_and_validation(client):
                 "checked_questions": {"q1": True, "q2": True},
                 "is_completed": True,
             },
-            cookies=cookies,
-            headers={"x-csrf-token": csrf},
+            headers=_with_cookies(cookies, {"x-csrf-token": csrf}),
         )
         assert valid_resp.status_code == 200
         graded = valid_resp.json()
@@ -467,7 +460,7 @@ def test_server_side_quiz_grading_and_validation(client):
         assert graded["percentage"] == 50
         assert graded["is_completed"] is True
 
-        stats = client.get("/api/users/me/quiz-stats", cookies=cookies).json()
+        stats = client.get("/api/users/me/quiz-stats", headers=_with_cookies(cookies)).json()
         assert stats["total_correct"] == 1
         assert stats["questions_correct"] == 1
         assert stats["total_questions_answered"] == 2
@@ -540,7 +533,7 @@ def test_student_note_responses_strip_quiz_answer_keys_and_reveal_feedback_per_c
     try:
         # 1. Both student note endpoints must omit answer keys and explanations completely
         for endpoint in (f"/api/notes/{note_id}", f"/data/notes/{note_id}.json"):
-            resp = client.get(endpoint, cookies=student_cookies)
+            resp = client.get(endpoint, headers=_with_cookies(student_cookies))
             assert resp.status_code == 200
             raw_text = resp.text
             assert "correctOptionIds" not in raw_text
@@ -554,14 +547,14 @@ def test_student_note_responses_strip_quiz_answer_keys_and_reveal_feedback_per_c
 
         # 2. Moderators retain full answer keys on /api/notes/{note_id} (for Note Studio),
         #    while /data/notes/{note_id}.json enforces the student-safe projection.
-        studio_resp = client.get(f"/api/notes/{note_id}", cookies=admin_cookies)
+        studio_resp = client.get(f"/api/notes/{note_id}", headers=_with_cookies(admin_cookies))
         assert studio_resp.status_code == 200
         studio_q1 = studio_resp.json()["quiz"]["questions"][0]
         assert studio_q1["correctOptionIds"] == ["a"]
         assert studio_q1["explanation"] == "SECRET_EXPLANATION_Q1"
         assert studio_q1["options"][0]["is_correct"] is True
 
-        legacy_admin_resp = client.get(f"/data/notes/{note_id}.json", cookies=admin_cookies)
+        legacy_admin_resp = client.get(f"/data/notes/{note_id}.json", headers=_with_cookies(admin_cookies))
         assert legacy_admin_resp.status_code == 200
         assert "correctOptionIds" not in legacy_admin_resp.text
         assert "is_correct" not in legacy_admin_resp.text
@@ -571,8 +564,7 @@ def test_student_note_responses_strip_quiz_answer_keys_and_reveal_feedback_per_c
         probe_resp = client.put(
             f"/api/notes/{note_id}/quiz/attempt",
             json={"selected_answers": {}, "checked_questions": {"q1": True}, "is_completed": False},
-            cookies=student_cookies,
-            headers={"x-csrf-token": student_csrf},
+            headers=_with_cookies(student_cookies, {"x-csrf-token": student_csrf}),
         )
         assert probe_resp.status_code == 422
 
@@ -580,8 +572,7 @@ def test_student_note_responses_strip_quiz_answer_keys_and_reveal_feedback_per_c
         check_q1 = client.put(
             f"/api/notes/{note_id}/quiz/attempt",
             json={"selected_answers": {"q1": ["b"]}, "checked_questions": {"q1": True}, "is_completed": False},
-            cookies=student_cookies,
-            headers={"x-csrf-token": student_csrf},
+            headers=_with_cookies(student_cookies, {"x-csrf-token": student_csrf}),
         )
         assert check_q1.status_code == 200
         fb1 = check_q1.json()["question_feedback"]
@@ -591,7 +582,7 @@ def test_student_note_responses_strip_quiz_answer_keys_and_reveal_feedback_per_c
         assert fb1["q1"]["explanation"] == "SECRET_EXPLANATION_Q1"
         assert "SECRET_EXPLANATION_Q2" not in check_q1.text
 
-        reload_resp = client.get(f"/api/notes/{note_id}/quiz/attempt", cookies=student_cookies)
+        reload_resp = client.get(f"/api/notes/{note_id}/quiz/attempt", headers=_with_cookies(student_cookies))
         assert reload_resp.status_code == 200
         assert set(reload_resp.json()["question_feedback"].keys()) == {"q1"}
         assert "SECRET_EXPLANATION_Q2" not in reload_resp.text
@@ -604,8 +595,7 @@ def test_student_note_responses_strip_quiz_answer_keys_and_reveal_feedback_per_c
                 "checked_questions": {"q1": True, "q2": True},
                 "is_completed": True,
             },
-            cookies=student_cookies,
-            headers={"x-csrf-token": student_csrf},
+            headers=_with_cookies(student_cookies, {"x-csrf-token": student_csrf}),
         )
         assert check_q2.status_code == 200
         fb2 = check_q2.json()["question_feedback"]
@@ -643,8 +633,7 @@ def test_note_term_number_validation_and_consistency(client):
         mismatch = client.post(
             "/api/notes",
             json={**base_payload, "term": "Term 12", "term_number": 1},
-            cookies=admin_cookies,
-            headers={"x-csrf-token": admin_csrf},
+            headers=_with_cookies(admin_cookies, {"x-csrf-token": admin_csrf}),
         )
         assert mismatch.status_code == 422
 
@@ -652,16 +641,14 @@ def test_note_term_number_validation_and_consistency(client):
         zero_term = client.post(
             "/api/notes",
             json={**base_payload, "term": "Term 1", "term_number": 0},
-            cookies=admin_cookies,
-            headers={"x-csrf-token": admin_csrf},
+            headers=_with_cookies(admin_cookies, {"x-csrf-token": admin_csrf}),
         )
         assert zero_term.status_code == 422
 
         neg_term = client.post(
             "/api/notes",
             json={**base_payload, "term": "Term 1", "term_number": -2},
-            cookies=admin_cookies,
-            headers={"x-csrf-token": admin_csrf},
+            headers=_with_cookies(admin_cookies, {"x-csrf-token": admin_csrf}),
         )
         assert neg_term.status_code == 422
 
@@ -669,8 +656,7 @@ def test_note_term_number_validation_and_consistency(client):
         ok_resp = client.post(
             "/api/notes",
             json={**base_payload, "term": "Term 5"},
-            cookies=admin_cookies,
-            headers={"x-csrf-token": admin_csrf},
+            headers=_with_cookies(admin_cookies, {"x-csrf-token": admin_csrf}),
         )
         assert ok_resp.status_code == 201
         assert ok_resp.json()["term_number"] == 5
@@ -847,11 +833,11 @@ def test_mongo_notes_repo_isolated_from_in_memory_store(monkeypatch):
             assert login_resp.status_code == 200
             cookies = login_resp.cookies
 
-            cat_ids = {n["note_id"] for n in api_client.get("/api/notes", cookies=cookies).json()}
+            cat_ids = {n["note_id"] for n in api_client.get("/api/notes", headers=_with_cookies(cookies)).json()}
             assert draft_id not in cat_ids
             assert ghost_id not in cat_ids
-            assert api_client.get(f"/api/notes/{draft_id}", cookies=cookies).status_code == 403
-            assert api_client.get(f"/api/notes/{ghost_id}", cookies=cookies).status_code == 404
+            assert api_client.get(f"/api/notes/{draft_id}", headers=_with_cookies(cookies)).status_code == 403
+            assert api_client.get(f"/api/notes/{ghost_id}", headers=_with_cookies(cookies)).status_code == 404
         finally:
             app.dependency_overrides.pop(get_repositories, None)
     finally:
@@ -922,20 +908,20 @@ def test_quiz_attempt_save_and_reset_rate_limits(client, monkeypatch):
         monkeypatch.setattr(settings, "RATE_LIMIT_QUIZ_RESET_MAX", 1)
 
         payload = {"selected_answers": {"q1": ["a"]}, "checked_questions": {"q1": True}, "is_completed": True}
-        assert client.put(f"/api/notes/{quiz_note_id}/quiz/attempt", json=payload, cookies=cookies, headers={"x-csrf-token": csrf}).status_code == 200
-        assert client.put(f"/api/notes/{quiz_note_id}/quiz/attempt", json=payload, cookies=cookies, headers={"x-csrf-token": csrf}).status_code == 200
-        save_blocked = client.put(f"/api/notes/{quiz_note_id}/quiz/attempt", json=payload, cookies=cookies, headers={"x-csrf-token": csrf})
+        assert client.put(f"/api/notes/{quiz_note_id}/quiz/attempt", json=payload, headers=_with_cookies(cookies, {"x-csrf-token": csrf})).status_code == 200
+        assert client.put(f"/api/notes/{quiz_note_id}/quiz/attempt", json=payload, headers=_with_cookies(cookies, {"x-csrf-token": csrf})).status_code == 200
+        save_blocked = client.put(f"/api/notes/{quiz_note_id}/quiz/attempt", json=payload, headers=_with_cookies(cookies, {"x-csrf-token": csrf}))
         assert save_blocked.status_code == 429
 
-        assert client.delete(f"/api/notes/{quiz_note_id}/quiz/attempt", cookies=cookies, headers={"x-csrf-token": csrf}).status_code == 204
-        reset_blocked = client.delete(f"/api/notes/{quiz_note_id}/quiz/attempt", cookies=cookies, headers={"x-csrf-token": csrf})
+        assert client.delete(f"/api/notes/{quiz_note_id}/quiz/attempt", headers=_with_cookies(cookies, {"x-csrf-token": csrf})).status_code == 204
+        reset_blocked = client.delete(f"/api/notes/{quiz_note_id}/quiz/attempt", headers=_with_cookies(cookies, {"x-csrf-token": csrf}))
         assert reset_blocked.status_code == 429
 
         # Production without Upstash fails closed with 503
         monkeypatch.setattr(settings, "ENVIRONMENT", "production")
         monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "")
         monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "")
-        prod_resp = client.put(f"/api/notes/{quiz_note_id}/quiz/attempt", json=payload, cookies=cookies, headers={"x-csrf-token": csrf})
+        prod_resp = client.put(f"/api/notes/{quiz_note_id}/quiz/attempt", json=payload, headers=_with_cookies(cookies, {"x-csrf-token": csrf}))
         assert prod_resp.status_code == 503
     finally:
         in_memory_store.delete_note(quiz_note_id)
@@ -1007,14 +993,14 @@ def test_metadata_only_note_access_projection_and_authz(client):
         assert login.status_code == 200
         cookies = login.cookies
 
-        assert client.get("/api/notes/cn-t5-l02/comments?sort=top", cookies=cookies).status_code == 200
-        assert client.get("/api/notes/cn-t5-l02/scratchpad", cookies=cookies).status_code == 200
+        assert client.get("/api/notes/cn-t5-l02/comments?sort=top", headers=_with_cookies(cookies)).status_code == 200
+        assert client.get("/api/notes/cn-t5-l02/scratchpad", headers=_with_cookies(cookies)).status_code == 200
         assert calls["full"] == []
         assert calls["meta"] == ["cn-t5-l02", "cn-t5-l02"]
 
-        assert client.get(f"/api/notes/{draft_id}/comments?sort=top", cookies=cookies).status_code == 403
-        assert client.get(f"/api/notes/{locked_id}/scratchpad", cookies=cookies).status_code == 403
-        assert client.get("/api/notes/nonexistent-meta-xyz/comments?sort=top", cookies=cookies).status_code == 404
+        assert client.get(f"/api/notes/{draft_id}/comments?sort=top", headers=_with_cookies(cookies)).status_code == 403
+        assert client.get(f"/api/notes/{locked_id}/scratchpad", headers=_with_cookies(cookies)).status_code == 403
+        assert client.get("/api/notes/nonexistent-meta-xyz/comments?sort=top", headers=_with_cookies(cookies)).status_code == 404
         assert calls["full"] == []
 
         # Verify Mongo repository uses projection omitting sections/quiz
@@ -1122,6 +1108,10 @@ def test_parallel_user_and_note_reads_enforce_authz_boundaries(client):
             comments_calls.append((note_id, sort))
             return self._inner.list_for_note(note_id, sort=sort)
 
+        def list_for_note_paginated(self, note_id: str, sort: str = "top", **kwargs):
+            comments_calls.append((note_id, sort))
+            return self._inner.list_for_note_paginated(note_id, sort=sort, **kwargs)
+
     spy_bundle = replace(
         real_repos,
         users=ConcurrentUsersRepo(real_repos.users),
@@ -1138,11 +1128,11 @@ def test_parallel_user_and_note_reads_enforce_authz_boundaries(client):
         app.dependency_overrides[get_repositories] = lambda: spy_bundle
 
         # Barrier proves users.get_by_sub and notes.get_* run concurrently across threads
-        assert client.get("/api/notes/cn-t5-l02", cookies=cookies).status_code == 200
+        assert client.get("/api/notes/cn-t5-l02", headers=_with_cookies(cookies)).status_code == 200
         barrier.reset()
-        assert client.get("/api/notes/cn-t5-l02/comments?sort=top", cookies=cookies).status_code == 200
+        assert client.get("/api/notes/cn-t5-l02/comments?sort=top", headers=_with_cookies(cookies)).status_code == 200
         barrier.reset()
-        assert client.get("/api/notes/cn-t5-l02/scratchpad", cookies=cookies).status_code == 200
+        assert client.get("/api/notes/cn-t5-l02/scratchpad", headers=_with_cookies(cookies)).status_code == 200
         assert comments_calls == [("cn-t5-l02", "top")]
 
         # Authorization failures must NEVER call comments.list_for_note
@@ -1151,15 +1141,15 @@ def test_parallel_user_and_note_reads_enforce_authz_boundaries(client):
 
         unauth_client = TestClient(app)
         assert unauth_client.get("/api/notes/cn-t5-l02/comments?sort=top").status_code == 401
-        assert client.get(f"/api/notes/{draft_id}/comments?sort=top", cookies=cookies).status_code == 403
-        assert client.get(f"/api/notes/{locked_id}/comments?sort=top", cookies=cookies).status_code == 403
-        assert client.get("/api/notes/does-not-exist-par/comments?sort=top", cookies=cookies).status_code == 404
+        assert client.get(f"/api/notes/{draft_id}/comments?sort=top", headers=_with_cookies(cookies)).status_code == 403
+        assert client.get(f"/api/notes/{locked_id}/comments?sort=top", headers=_with_cookies(cookies)).status_code == 403
+        assert client.get("/api/notes/does-not-exist-par/comments?sort=top", headers=_with_cookies(cookies)).status_code == 404
         assert comments_calls == []
 
         # Deactivated user must receive 401 even when requesting missing or locked note
         in_memory_store.users[uid]["status"] = "inactive"
-        assert client.get("/api/notes/does-not-exist-par", cookies=cookies).status_code == 401
-        assert client.get(f"/api/notes/{locked_id}/comments?sort=top", cookies=cookies).status_code == 401
+        assert client.get("/api/notes/does-not-exist-par", headers=_with_cookies(cookies)).status_code == 401
+        assert client.get(f"/api/notes/{locked_id}/comments?sort=top", headers=_with_cookies(cookies)).status_code == 401
         assert comments_calls == []
     finally:
         app.dependency_overrides.pop(get_repositories, None)

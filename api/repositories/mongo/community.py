@@ -2,10 +2,12 @@
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
+from bson import ObjectId
 from pymongo import ReturnDocument
 
 from api.repositories.collections import Collections
 from api.repositories.mongo.common import _author_lookup_stages, _id_query
+from api.repositories.pagination import decode_comment_cursor, encode_comment_cursor
 
 logger = logging.getLogger("api.repositories.mongo")
 
@@ -36,6 +38,264 @@ class _MongoCommentsRepo:
             *_author_lookup_stages(),
         ]
         return list(self._col.aggregate(pipeline))
+
+    @staticmethod
+    def _raw_cursor_id(raw_id: str) -> Any:
+        try:
+            return ObjectId(raw_id)
+        except Exception:
+            return raw_id
+
+    @staticmethod
+    def _visible_status_filter() -> dict:
+        return {
+            "$or": [
+                {"status": {"$in": ["published", "reported"]}},
+                {"status": {"$exists": False}},
+            ]
+        }
+
+    def _fetch_bounded_replies(
+        self, note_id: str, parent_ids: List[str], per_parent_limit: int
+    ) -> Tuple[List[dict], Dict[str, int], Dict[str, int]]:
+        """
+        Fetches up to `per_parent_limit` direct replies per parent_id and returns
+        (reply_docs_with_authors, total_count_by_parent, loaded_count_by_parent).
+        """
+        if not parent_ids or per_parent_limit <= 0:
+            return [], {}, {}
+
+        pipeline = [
+            {
+                "$match": {
+                    "note_id": note_id,
+                    "parent_id": {"$in": parent_ids},
+                    **self._visible_status_filter(),
+                }
+            },
+            {
+                "$group": {
+                    "_id": "$parent_id",
+                    "total_count": {"$sum": 1},
+                    "items": {
+                        "$topN": {
+                            "n": per_parent_limit,
+                            "sortBy": {"created_at": 1, "_id": 1},
+                            "output": "$$ROOT",
+                        }
+                    },
+                }
+            },
+        ]
+        groups = list(self._col.aggregate(pipeline))
+        total_by_parent: Dict[str, int] = {str(g["_id"]): int(g.get("total_count", 0)) for g in groups}
+        loaded_by_parent: Dict[str, int] = {}
+        item_ids: List[Any] = []
+        for g in groups:
+            pid = str(g["_id"])
+            items = g.get("items") or []
+            loaded_by_parent[pid] = len(items)
+            for item in items:
+                item_ids.append(item["_id"])
+
+        if not item_ids:
+            return [], total_by_parent, loaded_by_parent
+
+        reply_docs = list(
+            self._col.aggregate(
+                [
+                    {"$match": {"_id": {"$in": item_ids}}},
+                    {"$sort": {"created_at": 1, "_id": 1}},
+                    *_author_lookup_stages(),
+                ]
+            )
+        )
+        return reply_docs, total_by_parent, loaded_by_parent
+
+    def _enrich_reply_counts(self, docs: List[dict], loaded_by_parent: Dict[str, int], extra_ids: Optional[List[str]] = None) -> None:
+        """Annotates comments with direct `reply_count` and `has_more_replies` flags."""
+        check_ids = list({d["id"] for d in docs} | set(extra_ids or []))
+        if not check_ids:
+            return
+        counts_rows = list(
+            self._col.aggregate(
+                [
+                    {
+                        "$match": {
+                            "parent_id": {"$in": check_ids},
+                            **self._visible_status_filter(),
+                        }
+                    },
+                    {"$group": {"_id": "$parent_id", "count": {"$sum": 1}}},
+                ]
+            )
+        )
+        counts_map = {str(r["_id"]): int(r.get("count", 0)) for r in counts_rows}
+        for doc in docs:
+            cid = doc["id"]
+            total = counts_map.get(cid, 0)
+            loaded = loaded_by_parent.get(cid, 0)
+            doc["reply_count"] = total
+            doc["has_more_replies"] = total > loaded
+
+    def list_for_note_paginated(
+        self,
+        note_id: str,
+        sort: str = "top",
+        limit: int = 20,
+        cursor: Optional[str] = None,
+        reply_preview_limit: int = 5,
+        target_comment_id: Optional[str] = None,
+    ) -> Tuple[List[dict], Optional[str], bool]:
+        base_match: Dict[str, Any] = {
+            "note_id": note_id,
+            "parent_id": None,
+            **self._visible_status_filter(),
+        }
+        if cursor:
+            c_data = decode_comment_cursor(cursor, sort)
+            c_at = c_data["c"]
+            c_oid = self._raw_cursor_id(c_data["id"])
+            if sort == "top":
+                sc = c_data["sc"]
+                cursor_cond = {
+                    "$or": [
+                        {"score": {"$lt": sc}},
+                        {"score": sc, "created_at": {"$lt": c_at}},
+                        {"score": sc, "created_at": c_at, "_id": {"$lt": c_oid}},
+                    ]
+                }
+            else:
+                cursor_cond = {
+                    "$or": [
+                        {"created_at": {"$lt": c_at}},
+                        {"created_at": c_at, "_id": {"$lt": c_oid}},
+                    ]
+                }
+            match_stage: Dict[str, Any] = {"$and": [base_match, cursor_cond]}
+        else:
+            match_stage = base_match
+
+        sort_stage = (
+            {"$sort": {"score": -1, "created_at": -1, "_id": -1}}
+            if sort == "top"
+            else {"$sort": {"created_at": -1, "_id": -1}}
+        )
+        roots = list(
+            self._col.aggregate(
+                [
+                    {"$match": match_stage},
+                    sort_stage,
+                    {"$limit": limit + 1},
+                    *_author_lookup_stages(),
+                ]
+            )
+        )
+        has_more = len(roots) > limit
+        page_roots = roots[:limit]
+        next_cursor = encode_comment_cursor(sort, page_roots[-1]) if has_more and page_roots else None
+
+        root_ids = [r["id"] for r in page_roots]
+        lvl1_replies, total_map, loaded_map = self._fetch_bounded_replies(
+            note_id, root_ids, reply_preview_limit
+        )
+        lvl1_ids = [r["id"] for r in lvl1_replies]
+        lvl2_replies, total_map_2, loaded_map_2 = self._fetch_bounded_replies(
+            note_id, lvl1_ids, reply_preview_limit
+        )
+        loaded_map.update(loaded_map_2)
+        total_map.update(total_map_2)
+
+        combined: List[dict] = []
+        seen_ids: Set[str] = set()
+        for doc in (*page_roots, *lvl1_replies, *lvl2_replies):
+            if doc["id"] not in seen_ids:
+                seen_ids.add(doc["id"])
+                combined.append(doc)
+
+        # Deep-link support: ensure target comment and its ancestor chain are present on page 1
+        if not cursor and target_comment_id and target_comment_id not in seen_ids:
+            chain_raw: List[dict] = []
+            visited: Set[str] = set()
+            curr_id: Optional[str] = target_comment_id
+            for _ in range(20):
+                if not curr_id or curr_id in seen_ids or curr_id in visited:
+                    break
+                visited.add(curr_id)
+                found = self._col.find_one(_id_query(curr_id))
+                if not found or found.get("note_id") != note_id:
+                    chain_raw.clear()
+                    break
+                st = found.get("status", "published")
+                if st not in ("published", "reported"):
+                    chain_raw.clear()
+                    break
+                chain_raw.append(found)
+                curr_id = found.get("parent_id")
+
+            if chain_raw:
+                chain_oids = [d["_id"] for d in chain_raw]
+                enriched = list(
+                    self._col.aggregate(
+                        [
+                            {"$match": {"_id": {"$in": chain_oids}}},
+                            {"$sort": {"created_at": 1, "_id": 1}},
+                            *_author_lookup_stages(),
+                        ]
+                    )
+                )
+                for doc in enriched:
+                    if doc["id"] not in seen_ids:
+                        seen_ids.add(doc["id"])
+                        combined.append(doc)
+                        pid = doc.get("parent_id")
+                        if pid:
+                            loaded_map[pid] = loaded_map.get(pid, 0) + 1
+
+        self._enrich_reply_counts(combined, loaded_map)
+        return combined, next_cursor, has_more
+
+    def list_replies_paginated(
+        self,
+        note_id: str,
+        parent_id: str,
+        limit: int = 20,
+        cursor: Optional[str] = None,
+    ) -> Tuple[List[dict], Optional[str], bool]:
+        base_match: Dict[str, Any] = {
+            "note_id": note_id,
+            "parent_id": parent_id,
+            **self._visible_status_filter(),
+        }
+        if cursor:
+            c_data = decode_comment_cursor(cursor, "replies")
+            c_at = c_data["c"]
+            c_oid = self._raw_cursor_id(c_data["id"])
+            cursor_cond = {
+                "$or": [
+                    {"created_at": {"$gt": c_at}},
+                    {"created_at": c_at, "_id": {"$gt": c_oid}},
+                ]
+            }
+            match_stage: Dict[str, Any] = {"$and": [base_match, cursor_cond]}
+        else:
+            match_stage = base_match
+
+        rows = list(
+            self._col.aggregate(
+                [
+                    {"$match": match_stage},
+                    {"$sort": {"created_at": 1, "_id": 1}},
+                    {"$limit": limit + 1},
+                    *_author_lookup_stages(),
+                ]
+            )
+        )
+        has_more = len(rows) > limit
+        page = rows[:limit]
+        next_cursor = encode_comment_cursor("replies", page[-1]) if has_more and page else None
+        self._enrich_reply_counts(page, {})
+        return page, next_cursor, has_more
 
     def get_by_id(self, comment_id: str) -> Optional[dict]:
         doc = self._col.find_one(_id_query(comment_id))

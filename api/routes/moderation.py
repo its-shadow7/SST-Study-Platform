@@ -5,9 +5,9 @@ from api.core.dependencies import require_roles
 from api.core.security import validate_csrf
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.comment import (
-    CommentDocument,
     ModerationAuditLogItem,
     ModerationAuditLogResponse,
+    ModerationCommentResponse,
     ModerationQueueResponse,
     ResolveModerationRequest,
     ResolveModerationResponse,
@@ -25,7 +25,7 @@ def get_moderation_queue(
 ):
     """Synchronous handler (threadpool): retrieves comments awaiting moderation."""
     raw_items = repos.comments.list_moderation_queue()
-    comments = [CommentDocument(**item) for item in raw_items]
+    comments = [ModerationCommentResponse(**item) for item in raw_items]
     return ModerationQueueResponse(queue=comments, total=len(comments))
 
 

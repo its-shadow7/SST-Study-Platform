@@ -13,8 +13,7 @@ export function buildCommentTree(
       ...c,
       initialRank: c.initialRank ?? idx,
       score: c.score ?? 0,
-      upvoted_by: c.upvoted_by || [],
-      downvoted_by: c.downvoted_by || [],
+      user_vote: c.user_vote ?? null,
       replies: [],
     });
   });
@@ -65,74 +64,46 @@ export function getRelativeTime(isoString: string): string {
 
 export function applyOptimisticVote(
   comment: Comment,
-  userId: string,
   action: 'upvote' | 'downvote'
 ): Comment {
-  const upSet = new Set(comment.upvoted_by || []);
-  const downSet = new Set(comment.downvoted_by || []);
-  const wasUp = upSet.has(userId);
-  const wasDown = downSet.has(userId);
+  const prevVote = comment.user_vote ?? null;
+  let nextVote: 'upvote' | 'downvote' | null = action;
   let delta = 0;
 
   if (action === 'upvote') {
-    if (wasUp) {
-      upSet.delete(userId);
+    if (prevVote === 'upvote') {
+      nextVote = null;
       delta = -1;
+    } else if (prevVote === 'downvote') {
+      delta = 2;
     } else {
-      if (wasDown) {
-        downSet.delete(userId);
-        delta = 2;
-      } else {
-        delta = 1;
-      }
-      upSet.add(userId);
+      delta = 1;
     }
   } else {
-    if (wasDown) {
-      downSet.delete(userId);
+    if (prevVote === 'downvote') {
+      nextVote = null;
       delta = 1;
+    } else if (prevVote === 'upvote') {
+      delta = -2;
     } else {
-      if (wasUp) {
-        upSet.delete(userId);
-        delta = -2;
-      } else {
-        delta = -1;
-      }
-      downSet.add(userId);
+      delta = -1;
     }
   }
 
   return {
     ...comment,
     score: (comment.score || 0) + delta,
-    upvoted_by: Array.from(upSet),
-    downvoted_by: Array.from(downSet),
+    user_vote: nextVote,
   };
 }
 
 export function reconcileVoteResponse(
   comment: Comment,
-  userId: string,
   res: VoteResponse
 ): Comment {
-  const upSet = new Set(comment.upvoted_by || []);
-  const downSet = new Set(comment.downvoted_by || []);
-
-  if (res.user_vote === 'upvote') {
-    upSet.add(userId);
-    downSet.delete(userId);
-  } else if (res.user_vote === 'downvote') {
-    downSet.add(userId);
-    upSet.delete(userId);
-  } else {
-    upSet.delete(userId);
-    downSet.delete(userId);
-  }
-
   return {
     ...comment,
     score: res.score,
-    upvoted_by: Array.from(upSet),
-    downvoted_by: Array.from(downSet),
+    user_vote: res.user_vote ?? null,
   };
 }
