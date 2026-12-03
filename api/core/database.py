@@ -38,6 +38,7 @@ def ensure_mongo_indexes(db) -> None:
     db[Collections.BOOKMARKS].create_index([("user_id", 1), ("note_id", 1)], unique=True)
     db[Collections.BOOKMARKS].create_index([("user_id", 1), ("created_at", -1)])
     db[Collections.COMMENTS].create_index([("note_id", 1), ("created_at", -1)])
+    db[Collections.COMMENTS].create_index([("note_id", 1), ("score", -1), ("created_at", -1)])
     db[Collections.COMMENTS].create_index([("user_id", 1), ("status", 1), ("created_at", -1)])
     db[Collections.SCRATCHPADS].create_index([("user_id", 1), ("note_id", 1)], unique=True)
     db[Collections.QUIZ_ATTEMPTS].create_index([("user_id", 1), ("note_id", 1)], unique=True)

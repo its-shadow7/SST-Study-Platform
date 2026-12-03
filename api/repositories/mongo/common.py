@@ -15,23 +15,30 @@ def _id_query(raw_id: str) -> Dict[str, Any]:
 
 
 def _author_lookup_stages() -> List[dict]:
-    """Shared MongoDB aggregation stages joining author username, avatar, and role."""
+    """
+    Shared MongoDB aggregation stages joining author username, avatar, and role
+    via an index-backed lookup on `users._id` (supporting both ObjectId and
+    non-ObjectId string user IDs).
+    """
     return [
+        {
+            "$addFields": {
+                "_author_lookup_id": {
+                    "$convert": {
+                        "input": "$user_id",
+                        "to": "objectId",
+                        "onError": "$user_id",
+                        "onNull": None,
+                    }
+                }
+            }
+        },
         {
             "$lookup": {
                 "from": Collections.USERS,
-                "let": {"c_user_id": "$user_id"},
+                "localField": "_author_lookup_id",
+                "foreignField": "_id",
                 "pipeline": [
-                    {
-                        "$match": {
-                            "$expr": {
-                                "$or": [
-                                    {"$eq": [{"$toString": "$_id"}, "$$c_user_id"]},
-                                    {"$eq": ["$_id", "$$c_user_id"]},
-                                ]
-                            }
-                        }
-                    },
                     {"$project": {"_id": 0, "username": 1, "avatar_url": 1, "role": 1}},
                 ],
                 "as": "author",

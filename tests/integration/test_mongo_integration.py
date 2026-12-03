@@ -575,4 +575,84 @@ def test_mongo_profile_comment_and_quiz_aggregations_and_bootstrap(mongo_db):
             in_memory_store.save_note(had_in_mem)
 
 
+def test_mongo_comments_top_sort_index_and_author_lookup_formats(mongo_db):
+    """
+    Verifies sort=top uses note_id_1_score_-1_created_at_-1 IXSCAN (no SORT stage) and
+    the indexed author $lookup resolves ObjectId users, string _id users, and [deleted].
+    """
+    from api.repositories.mongo.common import _author_lookup_stages
+
+    comment_indexes = set(mongo_db[Collections.COMMENTS].index_information().keys())
+    assert "note_id_1_score_-1_created_at_-1" in comment_indexes
+
+    repos = build_mongo_repositories(mongo_db)
+    prefix = f"int-idx-{uuid.uuid4().hex[:6]}"
+    note_id = f"{prefix}-note"
+
+    oid_user = repos.users.upsert_on_login(
+        sub=f"{prefix}_sub_oid",
+        email=f"{prefix}.25bcs01@sst.scaler.com",
+        display_name="OID Author",
+        avatar_url=None,
+        batch_info={"batch_year": 2025, "year_of_study": 2, "max_allowed_term": 8},
+        is_special=False,
+    )
+    str_user_id = f"str_user_{uuid.uuid4().hex[:8]}"
+    mongo_db[Collections.USERS].insert_one({
+        "_id": str_user_id,
+        "google_sub_id": f"{prefix}_sub_str",
+        "email": f"{prefix}.25bcs02@sst.scaler.com",
+        "username": f"{prefix}_str_author",
+        "role": "moderator",
+        "status": "active",
+    })
+
+    c1 = repos.comments.create(note_id, oid_user["user_id"], "OID author low score", None, "published", [])
+    c2 = repos.comments.create(note_id, str_user_id, "String ID author high score", None, "published", [])
+    repos.comments.vote(c2["id"], oid_user["user_id"], "upvote")
+    c3 = repos.comments.create(note_id, "[deleted]", "Anonymized thread anchor", None, "published", [])
+
+    listed = repos.comments.list_for_note(note_id, sort="top")
+    assert [c["id"] for c in listed] == [c2["id"], c3["id"], c1["id"]]
+    assert listed[0]["username"] == f"{prefix}_str_author"
+    assert listed[0]["author_role"] == "moderator"
+    assert listed[1].get("username") is None
+    assert listed[1]["author_role"] == "student"
+    assert listed[2]["username"] == oid_user["username"]
+    assert listed[2]["author_role"] == "student"
+
+    pipeline = [
+        {
+            "$match": {
+                "note_id": note_id,
+                "$or": [
+                    {"status": {"$in": ["published", "reported"]}},
+                    {"status": {"$exists": False}},
+                ],
+            }
+        },
+        {"$sort": {"score": -1, "created_at": -1}},
+        *_author_lookup_stages(),
+    ]
+    exp = mongo_db.command(
+        "explain",
+        {"aggregate": Collections.COMMENTS, "pipeline": pipeline, "cursor": {}},
+        verbosity="executionStats",
+    )
+    winning_plan = exp["stages"][0]["$cursor"]["queryPlanner"]["winningPlan"]
+
+    def _collect_stages(node):
+        names = [node["stage"]] if "stage" in node else []
+        if "inputStage" in node:
+            names.extend(_collect_stages(node["inputStage"]))
+        for sub in node.get("inputStages", []):
+            names.extend(_collect_stages(sub))
+        return names
+
+    stage_names = _collect_stages(winning_plan)
+    assert "SORT" not in stage_names
+    assert "IXSCAN" in stage_names
+
+
+
 
