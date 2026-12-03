@@ -653,6 +653,26 @@ def test_mongo_comments_top_sort_index_and_author_lookup_formats(mongo_db):
     assert "SORT" not in stage_names
     assert "IXSCAN" in stage_names
 
+    # Verify public projection computes viewer user_vote without exposing internal voter/report arrays
+    from api.schemas.comment import ModerationCommentResponse, to_public_comment
+
+    repos.comments.report(c1["id"], str_user_id, "Mongo privacy check", threshold=5, window_hours=2)
+    mongo_listed = repos.comments.list_for_note(note_id, sort="top")
+    raw_c2 = next(c for c in mongo_listed if c["id"] == c2["id"])
+    raw_c1 = next(c for c in mongo_listed if c["id"] == c1["id"])
+
+    pub_for_oid_user = to_public_comment(raw_c2, oid_user["user_id"]).model_dump()
+    assert pub_for_oid_user["user_vote"] == "upvote"
+    for private_key in ("upvoted_by", "downvoted_by", "reported_by", "report_history", "moderation_reasons"):
+        assert private_key not in pub_for_oid_user
+
+    pub_for_other_user = to_public_comment(raw_c2, str_user_id).model_dump()
+    assert pub_for_other_user["user_vote"] is None
+
+    mod_view = ModerationCommentResponse(**raw_c1).model_dump()
+    assert str_user_id in mod_view["reported_by"]
+    assert "Mongo privacy check" in mod_view["moderation_reasons"]
+
 
 
 

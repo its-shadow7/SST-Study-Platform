@@ -24,11 +24,11 @@ import {
 import { useAuth } from '@/context/AuthContext';
 import { api, ApiError } from '@/services/apiClient';
 import { RoleBadge } from '@/components/RoleBadge';
-import { Comment } from '@/types/comment';
+import { ModerationComment } from '@/types/comment';
 import { ModerationAuditLogItem, ModerationAuditLogResponse } from '@/types/note';
 
 interface ModerationQueueResponse {
-  queue: Comment[];
+  queue: ModerationComment[];
   total: number;
 }
 
@@ -36,7 +36,7 @@ export const ModerationPage: React.FC = () => {
   const { user } = useAuth();
   const navigate = useNavigate();
   const [mainTab, setMainTab] = useState<'queue' | 'audit'>('queue');
-  const [queue, setQueue] = useState<Comment[]>([]);
+  const [queue, setQueue] = useState<ModerationComment[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [filter, setFilter] = useState<'all' | 'reported' | 'quarantined'>('all');

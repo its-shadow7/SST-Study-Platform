@@ -783,9 +783,12 @@ def test_delete_account_cleans_private_data_and_anonymizes_threads(dev_client):
         assert by_id[parent_c["id"]]["user_id"] == "[deleted]"
         assert by_id[parent_c["id"]]["username"] is None
 
-        # Alice scrubbed from Bob's vote & report tracking
-        assert id_a not in by_id[bob_root["id"]]["upvoted_by"]
-        assert id_a not in by_id[bob_root["id"]]["reported_by"]
+        # Public comments response omits private voter/reporter arrays while Bob's score reflects scrubbing
+        assert "upvoted_by" not in by_id[bob_root["id"]]
+        assert "reported_by" not in by_id[bob_root["id"]]
+        stored_bob = in_memory_store.comments[bob_root["id"]]
+        assert id_a not in stored_bob["upvoted_by"]
+        assert id_a not in stored_bob["reported_by"]
 
         # Audit log identity & snippet scrubbed
         matching_logs = [l for l in in_memory_store.audit_logs if l.get("comment_id") == leaf_c["id"]]

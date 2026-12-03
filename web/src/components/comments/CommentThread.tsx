@@ -50,8 +50,8 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
   const isDeleted = comment.content === '[Deleted]';
   const isHighlighted = Boolean(highlightedCommentId && highlightedCommentId === comment.id);
 
-  const isUpvoted = Boolean(currentUserId && (comment.upvoted_by || []).includes(currentUserId));
-  const isDownvoted = Boolean(currentUserId && (comment.downvoted_by || []).includes(currentUserId));
+  const isUpvoted = comment.user_vote === 'upvote';
+  const isDownvoted = comment.user_vote === 'downvote';
 
   const handleSendReply = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -182,11 +182,7 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
               <AlertTriangle className="w-4 h-4 text-rose-500 dark:text-rose-400 shrink-0 mt-0.5" />
               <div className="space-y-0.5">
                 <p className="font-semibold text-rose-800 dark:text-rose-200">
-                  Comment quarantined for{' '}
-                  {comment.moderation_reasons && comment.moderation_reasons.length > 0
-                    ? comment.moderation_reasons.join(', ')
-                    : 'community guidelines'}{' '}
-                  and repeated offence may lead to ban.
+                  Comment held for moderation review against community guidelines.
                 </p>
                 <p className="text-[11px] text-rose-600/80 dark:text-rose-300/70">
                   This comment is currently held in the moderation queue and hidden from other students.

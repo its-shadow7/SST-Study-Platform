@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from typing import Any, Optional, List, Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from api.schemas.auth import sanitize_stored_avatar_url
 
 class CreateCommentRequest(BaseModel):
@@ -39,8 +39,79 @@ class CommentDocument(BaseModel):
     def _safe_avatar_url(cls, value: Any) -> Optional[str]:
         return sanitize_stored_avatar_url(value)
 
+
+class PublicCommentResponse(BaseModel):
+    """Student-facing comment response omitting voter lists, reporters, and moderation reasons."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = Field(..., description="Stringified MongoDB ObjectId")
+    note_id: str = Field(..., description="Identifier of the lecture note")
+    user_id: str = Field(..., description="Stringified author ID for ownership controls")
+    content: str = Field(..., max_length=1000, description="Sanitized comment content")
+    parent_id: Optional[str] = Field(None, description="Parent comment ID for threaded replies")
+    score: int = Field(0, description="Aggregate vote score (upvotes minus downvotes)")
+    user_vote: Optional[Literal["upvote", "downvote"]] = Field(
+        None, description="Current viewer's vote ('upvote', 'downvote', or None)"
+    )
+    status: Literal["published", "quarantined", "reported", "deleted"] = Field(
+        "published", description="Public comment lifecycle status"
+    )
+    reply_count: int = Field(0, description="Direct replies count under this comment")
+    has_more_replies: bool = Field(
+        False, description="True if more replies exist beyond the preview slice"
+    )
+    created_at: str = Field(..., description="ISO 8601 creation timestamp")
+    updated_at: str = Field(..., description="ISO 8601 update timestamp")
+    username: Optional[str] = Field(None, description="Author's public handle joined from Users")
+    avatar_url: Optional[str] = Field(None, description="Author's avatar URL joined from Users")
+    author_role: Optional[Literal["student", "moderator", "admin"]] = Field(
+        "student", description="Author's role joined from Users"
+    )
+
+    @field_validator("avatar_url", mode="before")
+    @classmethod
+    def _safe_avatar_url(cls, value: Any) -> Optional[str]:
+        return sanitize_stored_avatar_url(value)
+
+
+class ModerationCommentResponse(CommentDocument):
+    """Moderator/admin-only comment schema retaining internal vote, report, and moderation metadata."""
+
+
+def compute_viewer_vote(
+    doc: dict, viewer_user_id: Optional[str]
+) -> Optional[Literal["upvote", "downvote"]]:
+    """Resolves the active viewer's vote state from stored voter lists."""
+    if not viewer_user_id:
+        return None
+    if viewer_user_id in (doc.get("upvoted_by") or []):
+        return "upvote"
+    if viewer_user_id in (doc.get("downvoted_by") or []):
+        return "downvote"
+    return None
+
+
+def to_public_comment(doc: dict, viewer_user_id: Optional[str]) -> PublicCommentResponse:
+    """Projects an internal comment document into a student-safe PublicCommentResponse."""
+    safe = {
+        k: v
+        for k, v in doc.items()
+        if k
+        not in (
+            "upvoted_by",
+            "downvoted_by",
+            "reported_by",
+            "report_history",
+            "moderation_reasons",
+        )
+    }
+    safe["user_vote"] = compute_viewer_vote(doc, viewer_user_id)
+    return PublicCommentResponse(**safe)
+
+
 class CommentListResponse(BaseModel):
-    comments: List[CommentDocument]
+    comments: List[PublicCommentResponse]
     total: int
 
 class DeleteCommentResponse(BaseModel):
@@ -64,7 +135,7 @@ class ResolveModerationResponse(BaseModel):
     id: str
 
 class ModerationQueueResponse(BaseModel):
-    queue: List[CommentDocument]
+    queue: List[ModerationCommentResponse]
     total: int
 
 class ModerationAuditLogItem(BaseModel):

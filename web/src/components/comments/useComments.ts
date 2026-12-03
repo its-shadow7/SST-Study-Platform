@@ -105,8 +105,7 @@ export function useComments(noteId: string) {
       content: trimmed,
       parent_id: parentId || null,
       score: 0,
-      upvoted_by: [],
-      downvoted_by: [],
+      user_vote: null,
       created_at: nowIso,
       updated_at: nowIso,
       username: user.username,
@@ -124,16 +123,10 @@ export function useComments(noteId: string) {
       );
 
       if (created.status === 'quarantined') {
-        const reasonsStr =
-          created.moderation_reasons && created.moderation_reasons.length > 0
-            ? created.moderation_reasons.join(', ')
-            : 'community safety';
-        const warningMsg = `comment quarantined for reason (${reasonsStr}) and repeated offence may lead to ban`;
+        const warningMsg =
+          'Your comment was held for moderation review before public display.';
         setQuarantineWarning(warningMsg);
-        toast.error(
-          `Comment quarantined for reason (${reasonsStr}) and repeated offence may lead to ban.`,
-          { duration: 10000 }
-        );
+        toast.error(warningMsg, { duration: 8000 });
       } else {
         setQuarantineWarning(null);
       }
@@ -164,7 +157,7 @@ export function useComments(noteId: string) {
 
     const rollbackComments = [...flatComments];
     setFlatComments((prev) =>
-      prev.map((c) => (c.id === commentId ? applyOptimisticVote(c, user.user_id, action) : c))
+      prev.map((c) => (c.id === commentId ? applyOptimisticVote(c, action) : c))
     );
 
     try {
@@ -173,7 +166,7 @@ export function useComments(noteId: string) {
         { action }
       );
       setFlatComments((prev) =>
-        prev.map((c) => (c.id === commentId ? reconcileVoteResponse(c, user.user_id, res) : c))
+        prev.map((c) => (c.id === commentId ? reconcileVoteResponse(c, res) : c))
       );
     } catch (err: any) {
       setFlatComments(rollbackComments);
@@ -213,15 +206,7 @@ export function useComments(noteId: string) {
 
   const markCommentReported = (reportedId: string) => {
     setFlatComments((prev) =>
-      prev.map((c) =>
-        c.id === reportedId
-          ? {
-              ...c,
-              status: 'reported',
-              reported_by: [...(c.reported_by || []), user?.user_id || ''],
-            }
-          : c
-      )
+      prev.map((c) => (c.id === reportedId ? { ...c, status: 'reported' } : c))
     );
   };
 

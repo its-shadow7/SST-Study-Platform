@@ -7,17 +7,24 @@ export interface Comment {
   content: string;
   parent_id?: string | null;
   score: number;
-  upvoted_by: string[];
-  downvoted_by: string[];
+  user_vote?: 'upvote' | 'downvote' | null;
   status?: 'published' | 'quarantined' | 'reported' | 'deleted';
-  moderation_reasons?: string[];
-  reported_by?: string[];
+  reply_count?: number;
+  has_more_replies?: boolean;
   created_at: string;
   updated_at: string;
   username?: string | null;
   avatar_url?: string | null;
   author_role?: UserRole | null;
   initialRank?: number;
+}
+
+export interface ModerationComment extends Comment {
+  upvoted_by?: string[];
+  downvoted_by?: string[];
+  moderation_reasons?: string[];
+  reported_by?: string[];
+  report_history?: Array<Record<string, any>>;
 }
 
 export interface ThreadedComment extends Comment {
@@ -27,6 +34,8 @@ export interface ThreadedComment extends Comment {
 export interface CommentListResponse {
   comments: Comment[];
   total: number;
+  next_cursor?: string | null;
+  has_more?: boolean;
 }
 
 export interface VoteResponse {

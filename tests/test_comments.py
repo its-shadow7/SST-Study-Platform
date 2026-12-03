@@ -395,12 +395,14 @@ def test_content_moderation_flags_violation(monkeypatch):
         json={"content": "Flagged content evaluated by AI"},
         headers={"x-csrf-token": csrf}
     )
-    # AI flagged content is saved as quarantined with moderation reasons
+    # AI flagged content is saved as quarantined; public POST response must omit moderation_reasons
     assert res_flagged.status_code == 201
     flagged_data = res_flagged.json()
     assert flagged_data["status"] == "quarantined"
-    assert "hate" in flagged_data["moderation_reasons"]
-    assert "self-harm" in flagged_data["moderation_reasons"]
+    assert "moderation_reasons" not in flagged_data
+    stored_flagged = in_memory_store.get_comment_by_id(flagged_data["id"])
+    assert "hate" in stored_flagged["moderation_reasons"]
+    assert "self-harm" in stored_flagged["moderation_reasons"]
 
     # Quarantined comments should NOT appear in the public list
     public_res = client.get(f"/api/notes/{note_id}/comments")
@@ -447,7 +449,9 @@ def test_content_moderation_flags_violation(monkeypatch):
     assert res_spam.status_code == 201
     spam_data = res_spam.json()
     assert spam_data["status"] == "quarantined"
-    assert any("spam" in r for r in spam_data["moderation_reasons"])
+    assert "moderation_reasons" not in spam_data
+    stored_spam = in_memory_store.get_comment_by_id(spam_data["id"])
+    assert any("spam" in r for r in stored_spam["moderation_reasons"])
 
 
 def test_comment_reporting_pipeline():
@@ -506,9 +510,13 @@ def test_comment_reporting_pipeline():
     assert len(matching) == 1
     target = matching[0]
     assert target["status"] == "reported"
-    assert bob_id in target["reported_by"]
-    assert charlie_id in target["reported_by"]
-    assert target["reported_by"].count(bob_id) == 1
+    assert "reported_by" not in target
+    assert "report_history" not in target
+    assert "moderation_reasons" not in target
+    stored = in_memory_store.get_comment_by_id(comment_id)
+    assert bob_id in stored["reported_by"]
+    assert charlie_id in stored["reported_by"]
+    assert stored["reported_by"].count(bob_id) == 1
 
 
 def test_moderation_queue_rbac_and_resolution():
@@ -667,12 +675,15 @@ def test_delete_account_recalculates_comment_scores():
     by_id = {c["id"]: c for c in comments}
 
     assert by_id[c_up]["score"] == 0
-    assert by_id[c_up]["upvoted_by"] == []
     assert by_id[c_down]["score"] == 0
-    assert by_id[c_down]["downvoted_by"] == []
     assert by_id[c_multi]["score"] == 0
-    assert len(by_id[c_multi]["upvoted_by"]) == 1
-    assert len(by_id[c_multi]["downvoted_by"]) == 1
+    for item in by_id.values():
+        assert "upvoted_by" not in item
+        assert "downvoted_by" not in item
+    assert in_memory_store.get_comment_by_id(c_up)["upvoted_by"] == []
+    assert in_memory_store.get_comment_by_id(c_down)["downvoted_by"] == []
+    assert len(in_memory_store.get_comment_by_id(c_multi)["upvoted_by"]) == 1
+    assert len(in_memory_store.get_comment_by_id(c_multi)["downvoted_by"]) == 1
 
 
 def test_comment_vote_and_report_rate_limits(monkeypatch):
@@ -891,6 +902,77 @@ def test_mongo_comment_report_quarantine_promotion_is_concurrency_safe():
     assert docs["c-race-1"]["status"] == "quarantined"
     assert set(docs["c-race-1"]["reported_by"]) == {"u1", "u2", "u3", "u4", "u5"}
     assert sum(1 for _, newly in results if newly) == 1
+
+
+def test_public_comment_privacy_and_moderation_isolation():
+    """
+    Verifies all student-facing comment endpoints omit internal voter lists, reporter
+    lists, report_history, and moderation_reasons while returning per-viewer user_vote,
+    and ensures moderation queue access stays strictly restricted to moderators/admins.
+    """
+    suffix = uuid.uuid4().hex[:6]
+    alice_client = TestClient(app)
+    alice_csrf, alice_id = _login(alice_client, f"priv_alice.{suffix}.25bcs111@sst.scaler.com")
+    bob_client = TestClient(app)
+    bob_csrf, bob_id = _login(bob_client, f"priv_bob.{suffix}.25bcs112@sst.scaler.com")
+    mod_client = TestClient(app)
+    _, mod_id = _login(mod_client, f"priv_mod.{suffix}.25bcs113@sst.scaler.com")
+    in_memory_store.users[mod_id]["role"] = "moderator"
+
+    note_id = _new_test_note()
+    created_pub = alice_client.post(
+        f"/api/notes/{note_id}/comments",
+        json={"content": "Privacy check public comment"},
+        headers={"x-csrf-token": alice_csrf},
+    )
+    assert created_pub.status_code == 201
+    pub_json = created_pub.json()
+    for private_key in ("upvoted_by", "downvoted_by", "reported_by", "report_history", "moderation_reasons"):
+        assert private_key not in pub_json
+    assert pub_json["user_vote"] is None
+
+    # Alice upvotes and Bob reports the comment
+    cid = pub_json["id"]
+    assert alice_client.post(f"/api/comments/{cid}/vote", json={"action": "upvote"}, headers={"x-csrf-token": alice_csrf}).json()["user_vote"] == "upvote"
+    assert bob_client.post(f"/api/comments/{cid}/report", json={"reason": "Privacy test flag"}, headers={"x-csrf-token": bob_csrf}).status_code == 200
+
+    # Alice sees her own user_vote == "upvote" and no private arrays
+    alice_list = alice_client.get(f"/api/notes/{note_id}/comments").json()["comments"]
+    alice_item = next(c for c in alice_list if c["id"] == cid)
+    assert alice_item["user_vote"] == "upvote"
+    for private_key in ("upvoted_by", "downvoted_by", "reported_by", "report_history", "moderation_reasons"):
+        assert private_key not in alice_item
+
+    # Bob sees user_vote == None (Alice's vote is never exposed) and no report metadata
+    bob_list = bob_client.get(f"/api/notes/{note_id}/comments").json()["comments"]
+    bob_item = next(c for c in bob_list if c["id"] == cid)
+    assert bob_item["user_vote"] is None
+    for private_key in ("upvoted_by", "downvoted_by", "reported_by", "report_history", "moderation_reasons"):
+        assert private_key not in bob_item
+
+    # Quarantined post response also hides moderation_reasons from the student
+    quarantined_post = alice_client.post(
+        f"/api/notes/{note_id}/comments",
+        json={"content": "Claim free bitcoin airdrop at http://crypto.xyz now!"},
+        headers={"x-csrf-token": alice_csrf},
+    )
+    assert quarantined_post.status_code == 201
+    assert quarantined_post.json()["status"] == "quarantined"
+    assert "moderation_reasons" not in quarantined_post.json()
+
+    # Ordinary student cannot access moderation queue
+    assert alice_client.get("/api/moderation/queue").status_code == 403
+    assert bob_client.get("/api/moderation/queue").status_code == 403
+
+    # Authorized moderator receives full ModerationCommentResponse details
+    mod_queue = mod_client.get("/api/moderation/queue")
+    assert mod_queue.status_code == 200
+    queue_by_id = {q["id"]: q for q in mod_queue.json()["queue"]}
+    assert alice_id in queue_by_id[cid]["upvoted_by"]
+    assert bob_id in queue_by_id[cid]["reported_by"]
+    assert "Privacy test flag" in queue_by_id[cid]["moderation_reasons"]
+    assert len(queue_by_id[cid]["report_history"]) == 1
+
 
 
 

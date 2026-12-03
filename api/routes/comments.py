@@ -15,14 +15,15 @@ from api.core.security import validate_csrf
 from api.core.timing import measure_stage
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.comment import (
-    CommentDocument,
     CommentListResponse,
     CreateCommentRequest,
     DeleteCommentResponse,
+    PublicCommentResponse,
     ReportCommentRequest,
     ReportCommentResponse,
     VoteCommentRequest,
     VoteCommentResponse,
+    to_public_comment,
 )
 
 logger = logging.getLogger("api.routes.comments")
@@ -70,13 +71,14 @@ def get_comments_for_note(
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     """Synchronous handler (threadpool): checks authz via concurrent user+note meta reads first."""
-    _, note = authenticate_and_require_note_access(
+    user, note = authenticate_and_require_note_access(
         request, note_id, repos, metadata_only=True
     )
     with measure_stage("db"):
         raw_comments = repos.comments.list_for_note(note["note_id"], sort=sort)
+    viewer_id = user.get("user_id")
     with measure_stage("ser"):
-        comments = [CommentDocument(**c) for c in raw_comments]
+        comments = [to_public_comment(c, viewer_id) for c in raw_comments]
         return CommentListResponse(comments=comments, total=len(comments))
 
 
@@ -137,7 +139,7 @@ def _persist_comment_and_notify(
 
 @router.post(
     "/api/notes/{note_id}/comments",
-    response_model=CommentDocument,
+    response_model=PublicCommentResponse,
     status_code=status.HTTP_201_CREATED,
 )
 async def create_comment(
@@ -180,18 +182,17 @@ async def create_comment(
     )
     comment_id = created["id"]
 
-    return CommentDocument(
+    return PublicCommentResponse(
         id=comment_id,
         note_id=clean_note_id,
         user_id=user_id,
         content=cleaned_content,
         parent_id=clean_parent_id,
         score=0,
-        upvoted_by=[],
-        downvoted_by=[],
+        user_vote=None,
         status=comment_status,
-        moderation_reasons=flagged_reasons,
-        reported_by=[],
+        reply_count=0,
+        has_more_replies=False,
         created_at=created["created_at"],
         updated_at=created["updated_at"],
         username=user.get("username"),
