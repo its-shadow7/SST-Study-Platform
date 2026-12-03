@@ -1,6 +1,6 @@
 import base64
 import os
-from typing import List, Optional
+from typing import List, Literal, Optional
 from urllib.parse import urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
@@ -14,6 +14,18 @@ def _env_bool(key: str, default: bool = False) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() in ("true", "1", "yes")
+
+
+def _env_opt_bool(key: str) -> Optional[bool]:
+    raw = os.getenv(key)
+    if raw is None or not raw.strip():
+        return None
+    val = raw.strip().lower()
+    if val in ("true", "1", "yes"):
+        return True
+    if val in ("false", "0", "no"):
+        return False
+    return None
 
 
 def _env_int(key: str, default: int) -> int:
@@ -63,6 +75,10 @@ class Settings(BaseModel):
 
     # OpenAI Moderation
     OPENAI_API_KEY: str = Field(default="")
+    OPENAI_MODERATION_ENABLED: Optional[bool] = Field(default=None)
+    MODERATION_UNAVAILABLE_POLICY: Literal["quarantine", "allow_heuristics_only"] = Field(
+        default="quarantine"
+    )
 
     # Rate Limiting Thresholds
     RATE_LIMIT_NONCE_MAX: int = Field(default=60, ge=1)
@@ -194,6 +210,8 @@ class Settings(BaseModel):
             UPSTASH_REDIS_REST_URL=_env_str("UPSTASH_REDIS_REST_URL", ""),
             UPSTASH_REDIS_REST_TOKEN=_env_str("UPSTASH_REDIS_REST_TOKEN", ""),
             OPENAI_API_KEY=_env_str("OPENAI_API_KEY", ""),
+            OPENAI_MODERATION_ENABLED=_env_opt_bool("OPENAI_MODERATION_ENABLED"),
+            MODERATION_UNAVAILABLE_POLICY=_env_str("MODERATION_UNAVAILABLE_POLICY", "quarantine"),
             RATE_LIMIT_NONCE_MAX=_env_int("RATE_LIMIT_NONCE_MAX", 60),
             RATE_LIMIT_NONCE_WINDOW=_env_int("RATE_LIMIT_NONCE_WINDOW", 60),
             RATE_LIMIT_LOGIN_MAX=_env_int("RATE_LIMIT_LOGIN_MAX", 15),

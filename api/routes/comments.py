@@ -166,8 +166,9 @@ async def create_comment(
             detail="Comment content cannot be empty after sanitization.",
         )
 
-    flagged_reasons = await check_content_safety(cleaned_content)
-    comment_status = "quarantined" if flagged_reasons else "published"
+    evaluation = await default_moderation_pipeline.evaluate_detailed(cleaned_content)
+    flagged_reasons = evaluation.reasons
+    comment_status = "quarantined" if evaluation.should_quarantine else "published"
     clean_parent_id = payload.parent_id.strip() if payload.parent_id else None
 
     created = await run_in_threadpool(
