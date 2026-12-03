@@ -6,7 +6,7 @@
 
 Academic Study Portal for **Scaler School of Technology (SST)** · **React 19 + FastAPI + MongoDB Atlas**
 
-[**Live Flow**](#one-study-session-live) · [**Product Tour**](#product-tour) · [**Modules**](#five-integrated-modules-one-curriculum-model) · [**Curriculum**](#current-curriculum--fixtures) · [**Architecture**](#system-architecture) · [**Security**](#zero-trust-authentication--term-gating) · [**API**](#data-model--rest-api-reference) · [**Quick Start**](#quick-start--configuration)
+[**Live Flow**](#one-study-session-live) · [**Product Tour**](#product-tour) · [**Modules**](#five-integrated-modules-one-curriculum-model) · [**Curriculum**](#current-curriculum--fixtures) · [**Architecture**](#system-architecture) · [**Security**](#rs256-authentication--term-gating) · [**API**](#data-model--rest-api-reference) · [**Quick Start**](#quick-start--configuration)
 
 </div>
 
@@ -29,7 +29,7 @@ Instead of scattering lecture notes, formulas, code snippets, and practice probl
   <img src="docs/readme/study-flow.svg" alt="Animated walkthrough of a student study session: signing in with an @sst.scaler.com email unlocks Terms 1-8 for Year 2, reading Markdown and KaTeX notes with an auto-saving personal scratchpad, checking a server-graded Topic Quiz answer, and posting to a safety-screened discussion thread." width="100%" />
 </p>
 
-Every student action passes through server-side access verification: notes beyond a student's academic year or marked as `draft` are blocked (`403 Forbidden`), quiz answer keys are stripped from note payloads until checked, and every state-changing request is verified with RS256 JWTs, double-submit CSRF tokens, and sliding-window rate limits.
+Every student action passes through server-side access verification: notes beyond a student's academic year or marked as `draft` are blocked (`403 Forbidden`), quiz answer keys are stripped from note payloads until checked, and every state-changing request is verified with RS256 JWTs, session-bound synchronizer CSRF tokens, and sliding-window rate limits.
 
 ---
 
@@ -71,14 +71,14 @@ All screenshots below were captured directly from the live **SST Study Platform*
 | **Curriculum Hub** | [`/terms`](web/src/pages/TermsPage.tsx), [`/bookmarks`](web/src/pages/BookmarksPage.tsx) | [`api/routes/notes.py`](api/routes/notes.py), [`api/routes/auth.py`](api/routes/auth.py) — Dynamic 16-term grid, year/unlocked filters, sorting, optimistic bookmarking, and `Ctrl+K` spotlight search ([`SearchModal.tsx`](web/src/components/SearchModal.tsx)). |
 | **3-Panel Reader & Scratchpad** | [`/term/:termId/:subjectCode/:noteId`](web/src/pages/ReaderPage.tsx), [`/read/:noteId`](web/src/components/NoteRedirector.tsx) | [`api/routes/notes.py`](api/routes/notes.py), [`api/routes/scratchpad.py`](api/routes/scratchpad.py) — Subject accordion, Zen Mode, Markdown + GFM + KaTeX + Prism highlighting, `IntersectionObserver` TOC, and private 30k-char scratchpad with `1s` debounced auto-save and `30/min` rate limit. |
 | **Topic Quiz Engine** | [`?tab=quiz`](web/src/components/QuizSection.tsx) | [`api/routes/quizzes.py`](api/routes/quizzes.py) — Strips `correctOptionIds`, `is_correct`, and `explanation` from student note reads (`StudentNoteResponse`); validates IDs and grades attempts server-side (`422` on tampering); tracks global quiz mastery stats. |
-| **Discussions, Moderation & Alerts** | [`CommentSection.tsx`](web/src/components/CommentSection.tsx), [`/moderation`](web/src/pages/ModerationPage.tsx), [`NotificationsDropdown.tsx`](web/src/components/NotificationsDropdown.tsx) | [`api/routes/comments.py`](api/routes/comments.py), [`api/routes/moderation.py`](api/routes/moderation.py), [`api/routes/notifications.py`](api/routes/notifications.py) — Nested replies, 3-state voting, XSS sanitization, pluggable spam heuristics + optional OpenAI Moderation, velocity auto-quarantine (`5` reports / `2h`), audit logs, and reply/status notifications. |
+| **Discussions, Moderation & Alerts** | [`CommentSection.tsx`](web/src/components/CommentSection.tsx), [`/moderation`](web/src/pages/ModerationPage.tsx), [`NotificationsDropdown.tsx`](web/src/components/NotificationsDropdown.tsx) | [`api/routes/comments.py`](api/routes/comments.py), [`api/routes/moderation.py`](api/routes/moderation.py), [`api/routes/notifications.py`](api/routes/notifications.py) — Cursor-paginated threads & bounded replies, viewer-scoped `PublicCommentResponse` (`user_vote`), `ModerationCommentResponse` for staff, XSS sanitization, spam heuristics + optional OpenAI Moderation (`OPENAI_MODERATION_ENABLED`, `MODERATION_UNAVAILABLE_POLICY` = `quarantine` \| `allow_heuristics_only`), velocity auto-quarantine (`5` reports / `2h`), audit logs, and alerts. |
 | **Note Studio & Profiles** | [`/studio`](web/src/pages/NoteStudioPage.tsx), [`/profile/:username`](web/src/pages/ProfilePage.tsx), [`/settings`](web/src/pages/SettingsPage.tsx) | [`api/routes/notes.py`](api/routes/notes.py), [`api/routes/auth.py`](api/routes/auth.py) — Split Markdown/LaTeX/Quiz editor, draft/publish lifecycle, JSON import/export, theme switcher (`Light` / `Dark` / `System`), reputation badges, and cascade account deletion with thread anonymization. |
 
 ---
 
 ## Current Curriculum & Fixtures
 
-Courses are grouped dynamically from validated **Schema v1** [`NoteDocument`](api/schemas/note.py) records using `term`, `term_number`, `subject_code`, and `approval_status` (`"approved"` or `"draft"`). On startup, [`seed_initial_notes()`](api/core/seeder.py) loads **31 lecture note JSON fixtures** from [`content/fixtures/`](content/fixtures/) into `InMemoryStore` and performs non-destructive `$setOnInsert` upserts into MongoDB Atlas:
+Courses are grouped dynamically from validated **Schema v1** [`NoteDocument`](api/schemas/note.py) records using `term`, `term_number`, `subject_code`, and `approval_status` (`"approved"` or `"draft"`). In local development, [`seed_in_memory_notes()`](api/core/seeder.py) loads **31 lecture note JSON fixtures** from [`content/fixtures/`](content/fixtures/) into `InMemoryStore`, while MongoDB Atlas indexes and fixtures are bootstrapped explicitly via `npm run bootstrap` / `python scripts/seed_db.py`:
 
 | Term | Subject Code | Lectures Seeded | Practice Quiz Questions | Topics Covered |
 | :--- | :--- | :---: | :---: | :--- |
@@ -94,9 +94,9 @@ Courses are grouped dynamically from validated **Schema v1** [`NoteDocument`](ap
 
 The backend enforces four core architectural invariants:
 1. **Repository Protocol Abstraction ([`api/repositories/base.py`](api/repositories/base.py)):** Route handlers never query PyMongo or `InMemoryStore` directly—all data access passes through `RepositoryBundle` (backed by [`api/repositories/mongo/`](api/repositories/mongo/) in production or [`api/repositories/memory.py`](api/repositories/memory.py) for local dev/testing).
-2. **Fail-Closed Production Invariants ([`api/core/config.py`](api/core/config.py), [`api/index.py`](api/index.py)):** In production (`ENVIRONMENT=production` or `VERCEL_ENV=production`), startup aborts (`RuntimeError`) if RSA-2048 keys, `MONGODB_URI`, `UPSTASH_REDIS_REST_*`, `GOOGLE_CLIENT_ID`, `COOKIE_SECURE=true`, `ALLOW_DEV_MOCK_LOGIN=false`, or a non-localhost `https://` `APP_ORIGIN` are missing or invalid, and [`get_db_or_fail()`](api/core/database.py) returns HTTP `503` instead of falling back to memory.
+2. **Fail-Closed Production Invariants & Readiness ([`api/core/config.py`](api/core/config.py), [`api/index.py`](api/index.py), [`api/core/seeder.py`](api/core/seeder.py)):** In production (`ENVIRONMENT=production` or `VERCEL_ENV=production`), startup aborts (`RuntimeError`) if RSA-2048 keys, `MONGODB_URI`, `UPSTASH_REDIS_REST_*`, `GOOGLE_CLIENT_ID`, `COOKIE_SECURE=true`, `ALLOW_DEV_MOCK_LOGIN=false`, or a non-localhost `https://` `APP_ORIGIN` are missing or invalid, and [`get_db_or_fail()`](api/core/database.py) returns HTTP `503` instead of falling back to memory. [`scripts/seed_db.py`](scripts/seed_db.py) fails loudly on empty/invalid fixtures, and `/api/health/ready` checks `mongodb`, `redis`, and approved `catalogue` presence (`503` if any is degraded/empty).
 3. **Single-Authority Access & Grading Gates:** [`require_note_access()`](api/core/dependencies.py) enforces note existence (`404`), term eligibility (`403`), and publication status (`403`) uniformly across notes, comments, quizzes, scratchpads, bookmarks, and `/data/*` legacy shims, while [`_grade_quiz_attempt()`](api/routes/quizzes.py) computes all scores server-side.
-4. **Stored XSS Prevention:** [`MarkdownViewer.tsx`](web/src/components/MarkdownViewer.tsx) disables raw HTML (`skipHtml={true}`) with `rehype-sanitize`, and [`sanitize_comment_content()`](api/routes/comments.py) strips tags and dangerous URI schemes before persistence.
+4. **Stored XSS Prevention:** [`MarkdownViewer.tsx`](web/src/components/MarkdownViewer.tsx) disables raw HTML (`skipHtml={true}`) with `rehype-sanitize`, [`sanitize_comment_content()`](api/routes/comments.py) strips null bytes while preserving Markdown/code, and [`commentSanitize.ts`](web/src/components/comments/commentSanitize.ts) enforces `rehype-sanitize` (without `rehypeRaw`) and safe URL protocols on render.
 
 ### End-to-End Request & Persistence Flow
 
@@ -121,7 +121,7 @@ flowchart TD
 
     RepoFactory -->|"MONGODB_URI Active"| Mongo[("MongoDB Atlas (11 Collections)")]
     RepoFactory -->|"Local Dev / Tests"| Memory[("Thread-Safe InMemoryStore")]
-    Routers -->|"Optional Content Safety"| Safety["CompositeModerationPipeline (Spam Heuristics + OpenAI)"]
+    Routers -->|"Optional Content Safety"| Safety["CompositeModerationPipeline (checked / disabled / unavailable)"]
     AuthGate -.->|"JWKS Token Verify"| Google["Google OAuth 2.0 (GIS)"]
 ```
 
@@ -129,7 +129,7 @@ flowchart TD
 
 ---
 
-## Zero-Trust Authentication & Term Gating
+## RS256 Authentication & Term Gating
 
 <p align="center">
   <img src="docs/readme/security.svg" alt="Animated two-lane diagram: Lane 1 shows Google OAuth nonce verification, RS256 kid JWT minting, and SHA-256 refresh token rotation; Lane 2 shows batch year regex parsing into term access bounds and StudentNoteResponse stripping quiz answer keys." width="100%" />
@@ -185,7 +185,7 @@ sequenceDiagram
 | `bookmarks` | Compound unique `(user_id, note_id)`, sorted by `(user_id, created_at)` |
 | `scratchpads` | Compound unique `(user_id, note_id)`; private Markdown notes up to `30,000` chars |
 | `quiz_attempts` | Compound unique `(user_id, note_id)`; server-graded `selected_answers`, `checked_questions`, `score`, `percentage` |
-| `comments` | Indexed on `(note_id, created_at)` & `user_id`; nested `parent_id`, `upvoted_by`/`downvoted_by`, `report_history`, `status` |
+| `comments` | Compound cursor indexes `(note_id, parent_id, score, created_at, _id)` & `(note_id, parent_id, created_at, _id)`, plus `user_id`; nested `parent_id`, internal `upvoted_by`/`downvoted_by`, `report_history`, `status` (redacted from public student reads) |
 | `moderation_logs` | Audit trail for note CRUD, manual `approved`/`deleted` resolutions, and `auto_quarantined` events |
 | `notifications` | User inbox for comment `reply`, `comment_status`, and `report_resolved` events |
 | `nonces` & `csrf_tokens` | Single-use login nonces (`300s` TTL) and session-bound CSRF tokens (`expires_at` TTL) |
@@ -198,7 +198,7 @@ Protected routes accept the `access_token` `HttpOnly` cookie or `Authorization: 
 
 | Router / Area | Method & Path | Auth / Role | Rate Limit | Purpose |
 | :--- | :--- | :--- | :---: | :--- |
-| **System** | `GET /api/health` · `GET /api/curriculum/config` | Public | — | Health check & curriculum bounds (`total_terms`, `terms_per_year`, `allowed_domain`) |
+| **System** | `GET /api/health` · `GET /api/health/ready` · `GET /api/curriculum/config` | Public | — | Liveness check, deep readiness (`mongodb`, `redis`, `catalogue`), & curriculum bounds |
 | **Auth** | `GET /api/auth/nonce` · `POST /api/auth/google` | Public | `60/m` · `15/m` | Single-use login nonce & Google OAuth / dev-mock SSO |
 | **Session** | `POST /api/auth/refresh` · `POST /api/auth/logout` | Cookie | `30/m` · — | Atomic refresh token rotation & session revocation (CSRF on logout) |
 | **Users** | `GET / PATCH / DELETE /api/users/me` | Student+ | — | Fetch/edit profile, or cascade-delete account & anonymize threaded replies |
@@ -208,9 +208,9 @@ Protected routes accept the `access_token` `HttpOnly` cookie or `Authorization: 
 | **Studio** | `POST /api/notes` · `PUT / DELETE /api/notes/{note_id}` | Moderator/Admin | — | Create, upsert, publish/draft, and delete lecture notes (audit logged) |
 | **Quizzes** | `GET / PUT / DELETE /api/notes/{note_id}/quiz/attempt` | Student+ | — | Load progress, submit answers for server-side grading, or reset attempt |
 | **Scratchpad** | `GET /api/scratchpads/summary` · `GET / PUT /api/notes/{note_id}/scratchpad` | Student+ | `—` · `30/m` | List notes with scratchpads and auto-save private Markdown (`<= 30,000` chars) |
-| **Comments** | `GET / POST /api/notes/{note_id}/comments` | Student+ | `—` · `10/m` | List threaded comments (`top`/`newest`), post sanitized replies, run safety pipeline |
+| **Comments** | `GET / POST /api/notes/{note_id}/comments` · `GET /api/comments/{id}/replies` | Student+ | `—` · `10/m` | Cursor-paginated comments (`limit`, `cursor`, `comment_id`, `next_cursor`, `has_more`) & bounded replies returning `PublicCommentResponse` (`user_vote`, zero voter/moderation leaks) |
 | **Interactions** | `POST /api/comments/{id}/vote` · `DELETE /api/comments/{id}` · `POST /api/comments/{id}/report` | Student+ | — | 3-state vote, delete/redact thread parent, or report (auto-quarantine at `5` reports / `2h`) |
-| **Moderation** | `GET /api/moderation/queue` · `POST /api/moderation/queue/{id}/resolve` · `GET /api/moderation/audit-log` | Moderator/Admin | — | Review flagged queue, approve or delete/redact, and view audit logs |
+| **Moderation** | `GET /api/moderation/queue` · `POST /api/moderation/queue/{id}/resolve` · `GET /api/moderation/audit-log` | Moderator/Admin | — | `ModerationCommentResponse` flagged queue (with `report_history` & `moderation_reasons`), approve or delete/redact, and audit logs |
 | **Alerts** | `GET /api/notifications` · `PATCH /api/notifications/{id}/read` · `POST /api/notifications/mark-all-read` | Student+ | — | Retrieve latest 20 notifications with unread count and mark read |
 | **Legacy Shims** | `GET /data/notes-index.json` · `GET /data/notes/{note_id}.json` | Student+ | — | Term-gated, student-safe compatibility routes |
 
@@ -241,12 +241,13 @@ SST-Study-Platform/
 ├── scripts/
 │   ├── dev.js                   # Launches Uvicorn (:8000) & Vite (:5173) concurrently
 │   ├── generate_keys.py         # Generates Base64 RSA-2048 keypair for RS256 JWTs
-│   ├── seed_db.py               # Validates fixtures & seeds MongoDB Atlas (--force to overwrite)
+│   ├── seed_db.py               # Validates fixtures (fails loudly on empty/invalid), creates indexes & seeds MongoDB Atlas
+│   ├── smoke_prod.py            # Manual read-only production HTTP smoke check script
 │   ├── set_role.py              # CLI to list users or set student / moderator / admin role
 │   └── clean_db.py              # Database cleanup helper preserving SPECIAL_EMAILS
-├── tests/                       # 67 unit/API Pytest specs (InMemory) + 3 MongoDB 7 integration tests
-├── web/                         # React 19 + TypeScript + Vite + Tailwind + KaTeX + Vitest (17 UI tests)
-├── .github/workflows/ci.yml     # GitHub Actions CI: ruff, fixture validation, Pytest, MongoDB 7 integration, tsc, Vitest & Vite build
+├── tests/                       # 100 unit/API Pytest specs (InMemory) + 9 MongoDB 7 + 4 Redis 7 integration tests
+├── web/                         # React 19 + TypeScript + Vite + Tailwind + KaTeX + Vitest (21 unit tests + 9 Playwright E2E)
+├── .github/workflows/           # ci.yml (PR/push CI) & production-smoke.yml (manual workflow_dispatch read-only probe)
 ├── .env.example
 ├── package.json
 └── vercel.json
@@ -295,6 +296,7 @@ npm run dev
 ### 3. Database Seeding & Role CLI
 
 ```bash
+npm run bootstrap                                         # Ensure MongoDB indexes & seed content/fixtures/
 npm run seed                                              # Seed content/fixtures/ into MongoDB (--force to overwrite)
 python scripts/set_role.py --list                         # List registered users and roles
 python scripts/set_role.py user@sst.scaler.com moderator  # Promote a user to moderator or admin
@@ -305,21 +307,28 @@ npm run clean:db                                          # Clean test records w
 
 ## Automated Testing, CI & Deployment
 
-GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs backend lint + fixture schema checks, 67 backend Pytest specs, 3 live MongoDB 7 container integration tests, TypeScript checks, 17 Vitest component tests, and the Vite production build on every push and pull request to `main`:
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs backend lint + fixture schema checks, **100** backend unit/API Pytest specs, **9** live MongoDB 7 integration tests, **4** live Redis 7 Lua & nonce integration tests, TypeScript checks, **21** Vitest tests, **9** Playwright Chromium E2E tests, and the Vite production build on every push and pull request to `main`. A separate manual workflow ([`.github/workflows/production-smoke.yml`](.github/workflows/production-smoke.yml)) executes [`scripts/smoke_prod.py`](scripts/smoke_prod.py) on demand for read-only live verification:
 
 ```bash
 # Backend unit & API tests (InMemoryStore by default)
 pytest tests/ --ignore=tests/integration -v
 
-# Live MongoDB integration tests (requires running MongoDB instance)
-RUN_LIVE_DB_TESTS=1 MONGODB_URI="mongodb://127.0.0.1:27017" pytest tests/integration -v
+# Live MongoDB & Redis integration tests (requires running MongoDB / Redis instances)
+RUN_LIVE_DB_TESTS=1 MONGODB_URI="mongodb://127.0.0.1:27017" pytest tests/integration/test_mongo_integration.py -v
+RUN_LIVE_DB_TESTS=1 REDIS_URL="redis://127.0.0.1:6379/0" pytest tests/integration/test_redis_integration.py -v
 
 # Frontend type-check, Vitest suite & production bundle
 npm --prefix web test
 npm --prefix web run build
+
+# Browser E2E suite (Playwright + Chromium)
+cd web && npx playwright test
+
+# Manual read-only production smoke check
+SMOKE_BASE_URL="https://your-deployment.vercel.app" python scripts/smoke_prod.py
 ```
 
-For production on **Vercel** ([`vercel.json`](vercel.json)), configure all required production variables (`ENVIRONMENT=production`, `ALLOW_DEV_MOCK_LOGIN=false`, `COOKIE_SECURE=true`, HTTPS `APP_ORIGIN`, `JWT_*`, `MONGODB_URI`, `UPSTASH_REDIS_REST_*`, and `GOOGLE_CLIENT_ID` / `VITE_GOOGLE_CLIENT_ID`) in the Vercel Dashboard and deploy from `main` or via `npx vercel --prod`.
+For production on **Vercel** ([`vercel.json`](vercel.json)), configure all required production variables (`ENVIRONMENT=production`, `ALLOW_DEV_MOCK_LOGIN=false`, `COOKIE_SECURE=true`, HTTPS `APP_ORIGIN`, `JWT_*`, `MONGODB_URI`, `UPSTASH_REDIS_REST_*`, `GOOGLE_CLIENT_ID` / `VITE_GOOGLE_CLIENT_ID`, and moderation policy `OPENAI_MODERATION_ENABLED` / `MODERATION_UNAVAILABLE_POLICY`) in the Vercel Dashboard, run `python scripts/seed_db.py` (or `npm run bootstrap`) to apply database indexes and fixtures, and deploy from `main`.
 
 ### Further Reading
 - **Onboarding Guide:** [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md)

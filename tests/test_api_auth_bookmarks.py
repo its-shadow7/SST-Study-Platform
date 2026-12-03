@@ -22,6 +22,13 @@ from api.core.security import decode_access_jwt
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _with_cookies(cookies, headers=None):
+    merged = dict(headers or {})
+    if cookies:
+        merged["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+    return merged
+
+
 def _make_dev_client():
     """
     Return a TestClient whose app instance sees GOOGLE_CLIENT_ID == ""
@@ -172,8 +179,7 @@ def test_special_email_profile_setup_completion(dev_client):
     patch_resp = dev_client.patch(
         "/api/users/me",
         json=update_payload,
-        headers={"x-csrf-token": csrf_token},
-        cookies=cookies
+        headers=_with_cookies(cookies, {"x-csrf-token": csrf_token}),
     )
     assert patch_resp.status_code == 200, patch_resp.json()
     updated = patch_resp.json()
@@ -184,7 +190,7 @@ def test_special_email_profile_setup_completion(dev_client):
     assert updated["needs_profile_setup"] is False
 
     # Verify subsequent GET /api/users/me retains the completed profile state
-    me_resp = dev_client.get("/api/users/me", cookies=cookies)
+    me_resp = dev_client.get("/api/users/me", headers=_with_cookies(cookies))
     assert me_resp.status_code == 200
     me_data = me_resp.json()
     assert me_data["display_name"] == "Prof. Alan Turing"
@@ -221,15 +227,14 @@ def test_authenticated_user_profile_and_bookmarks(dev_client):
     cookies = login_resp.cookies
 
     # 2. GET /api/users/me
-    me_resp = dev_client.get("/api/users/me", cookies=cookies)
+    me_resp = dev_client.get("/api/users/me", headers=_with_cookies(cookies))
     assert me_resp.status_code == 200
     assert me_resp.json()["email"] == "testuser@sst.scaler.com"
 
     # 3. Add Bookmark — use a real note ID from the manifest
     bm_resp = dev_client.put(
         "/api/bookmarks/cn-lecture-01-introduction",
-        cookies=cookies,
-        headers={"x-csrf-token": csrf_token, "origin": "http://localhost:5173"}
+        headers=_with_cookies(cookies, {"x-csrf-token": csrf_token, "origin": "http://localhost:5173"}),
     )
     assert bm_resp.status_code in [200, 201], bm_resp.json()
     assert bm_resp.json()["status"] == "created"
@@ -237,13 +242,12 @@ def test_authenticated_user_profile_and_bookmarks(dev_client):
     # 4. Idempotent duplicate bookmark
     bm_dup_resp = dev_client.put(
         "/api/bookmarks/cn-lecture-01-introduction",
-        cookies=cookies,
-        headers={"x-csrf-token": csrf_token, "origin": "http://localhost:5173"}
+        headers=_with_cookies(cookies, {"x-csrf-token": csrf_token, "origin": "http://localhost:5173"}),
     )
     assert bm_dup_resp.json()["status"] == "already_bookmarked"
 
     # 5. List bookmarks
-    list_resp = dev_client.get("/api/bookmarks", cookies=cookies)
+    list_resp = dev_client.get("/api/bookmarks", headers=_with_cookies(cookies))
     assert list_resp.status_code == 200
     bms = list_resp.json()["bookmarks"]
     assert len(bms) == 1
@@ -252,13 +256,12 @@ def test_authenticated_user_profile_and_bookmarks(dev_client):
     # 6. Delete Bookmark
     del_bm_resp = dev_client.delete(
         "/api/bookmarks/cn-lecture-01-introduction",
-        cookies=cookies,
-        headers={"x-csrf-token": csrf_token, "origin": "http://localhost:5173"}
+        headers=_with_cookies(cookies, {"x-csrf-token": csrf_token, "origin": "http://localhost:5173"}),
     )
     assert del_bm_resp.status_code == 204
 
     # 7. Verify bookmark is deleted
-    list_after_resp = dev_client.get("/api/bookmarks", cookies=cookies)
+    list_after_resp = dev_client.get("/api/bookmarks", headers=_with_cookies(cookies))
     assert len(list_after_resp.json()["bookmarks"]) == 0
 
 
@@ -274,8 +277,7 @@ def test_bookmark_invalid_note_id_rejected(dev_client):
 
     resp = dev_client.put(
         "/api/bookmarks/totally-fake-note-xyz-999",
-        cookies=cookies,
-        headers={"x-csrf-token": csrf_token, "origin": "http://localhost:5173"}
+        headers=_with_cookies(cookies, {"x-csrf-token": csrf_token, "origin": "http://localhost:5173"}),
     )
     assert resp.status_code == 404
     assert resp.json()["error"] == "NOT_FOUND"
@@ -295,8 +297,7 @@ def test_session_refresh_and_logout(dev_client):
     # Refresh — no CSRF check on this endpoint by design
     ref_resp = dev_client.post(
         "/api/auth/refresh",
-        cookies=cookies,
-        headers={"origin": "http://localhost:5173"}
+        headers=_with_cookies(cookies, {"origin": "http://localhost:5173"}),
     )
     assert ref_resp.status_code == 200, ref_resp.json()
     assert "access_token" in ref_resp.cookies
@@ -307,8 +308,7 @@ def test_session_refresh_and_logout(dev_client):
     # Logout — must use the CSRF token issued by refresh
     logout_resp = dev_client.post(
         "/api/auth/logout",
-        cookies=new_cookies,
-        headers={"x-csrf-token": new_csrf, "origin": "http://localhost:5173"}
+        headers=_with_cookies(new_cookies, {"x-csrf-token": new_csrf, "origin": "http://localhost:5173"}),
     )
     assert logout_resp.status_code == 204
     # Logout must send cookie-expiry headers
@@ -332,8 +332,7 @@ def test_csrf_unknown_token_rejected(dev_client):
 
     resp = dev_client.put(
         "/api/bookmarks/cn-lecture-01-introduction",
-        cookies=cookies,
-        headers={"x-csrf-token": "aaabbbcccdddeeefffggghhh", "origin": "http://localhost:5173"}
+        headers=_with_cookies(cookies, {"x-csrf-token": "aaabbbcccdddeeefffggghhh", "origin": "http://localhost:5173"}),
     )
     assert resp.status_code == 403
     assert resp.json()["error"] == "FORBIDDEN"
@@ -366,14 +365,14 @@ def test_authenticated_note_access_allowed(dev_client):
     cookies = login_resp.cookies
 
     # Access protected notes index
-    idx_resp = dev_client.get("/data/notes-index.json", cookies=cookies)
+    idx_resp = dev_client.get("/data/notes-index.json", headers=_with_cookies(cookies))
     assert idx_resp.status_code == 200
     notes_list = idx_resp.json()
     assert isinstance(notes_list, list)
     assert len(notes_list) >= 1
 
     # Access protected individual note
-    note_resp = dev_client.get("/data/notes/cn-lecture-01-introduction.json", cookies=cookies)
+    note_resp = dev_client.get("/data/notes/cn-lecture-01-introduction.json", headers=_with_cookies(cookies))
     assert note_resp.status_code == 200
     note_data = note_resp.json()
     assert note_data["note_id"] == "cn-lecture-01-introduction"
@@ -513,8 +512,7 @@ def test_csrf_token_cross_user_rejection(dev_client):
     attack_resp = dev_client.patch(
         "/api/users/me",
         json={"bio": "Unauthorized profile modification attempt"},
-        headers={"x-csrf-token": csrf_token_a},
-        cookies=cookies_b
+        headers=_with_cookies(cookies_b, {"x-csrf-token": csrf_token_a}),
     )
     assert attack_resp.status_code == 403
     err_body = attack_resp.json()
@@ -646,8 +644,7 @@ def test_concurrent_refresh_rotation_is_atomic(dev_client):
         worker_client = TestClient(app)
         return worker_client.post(
             "/api/auth/refresh",
-            cookies={"refresh_token": initial_refresh},
-            headers={"origin": "http://localhost:5173"},
+            headers={"Cookie": f"refresh_token={initial_refresh}", "origin": "http://localhost:5173"},
         )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -667,8 +664,7 @@ def test_concurrent_refresh_rotation_is_atomic(dev_client):
     # Winner's rotated refresh token works cleanly
     follow_up = dev_client.post(
         "/api/auth/refresh",
-        cookies={"refresh_token": winner.cookies["refresh_token"]},
-        headers={"origin": "http://localhost:5173"},
+        headers={"Cookie": f"refresh_token={winner.cookies['refresh_token']}", "origin": "http://localhost:5173"},
     )
     assert follow_up.status_code == 200
 
@@ -999,7 +995,7 @@ def test_auth_async_rate_limiter_invoked_once_and_propagates_429_and_503(dev_cli
 
     monkeypatch.setattr(auth_routes, "check_rate_limit_async", raise_429)
     call_count = 0
-    r429 = dev_client.post("/api/auth/refresh", cookies={"refresh_token": "tok_123"})
+    r429 = dev_client.post("/api/auth/refresh", headers={"Cookie": "refresh_token=tok_123"})
     assert r429.status_code == 429
     assert r429.json()["error"] == "TOO_MANY_REQUESTS"
     assert call_count == 1

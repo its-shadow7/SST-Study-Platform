@@ -233,7 +233,7 @@ async def create_comment(
     cleaned_content = sanitize_comment_content(payload.content)
     if not cleaned_content:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Comment content cannot be empty after sanitization.",
         )
 
@@ -383,7 +383,7 @@ def _report_comment_sync(
     reason = raw_reason.strip()
     if not reason:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Report reason cannot be empty.",
         )
 

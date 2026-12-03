@@ -199,7 +199,7 @@ def test_production_get_db_or_fail_never_falls_back_to_memory(monkeypatch):
 
     token = create_access_jwt(sub="prod_check_sub", email="student.25bcs100@sst.scaler.com")
     client = TestClient(app)
-    resp = client.get("/api/notes", cookies={"access_token": token})
+    resp = client.get("/api/notes", headers={"Cookie": f"access_token={token}"})
     assert resp.status_code == 503
     assert resp.json()["error"] == "SERVICE_UNAVAILABLE"
 
