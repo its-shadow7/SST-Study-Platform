@@ -24,6 +24,7 @@ from api.core.dependencies import (
     get_user_max_allowed_term,
     require_note_access,
 )
+from api.core.timing import reset_request_timer, start_request_timer
 from api.core.upstash import is_upstash_configured, post_upstash_command_async
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.note import StudentNoteResponse
@@ -156,10 +157,15 @@ def _get_or_create_request_id(request: Request) -> str:
 @app.middleware("http")
 async def request_context_logging_middleware(request: Request, call_next):
     req_id = _get_or_create_request_id(request)
+    timer, timer_token = start_request_timer()
     start = time.perf_counter()
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    finally:
+        reset_request_timer(timer_token)
     duration_ms = round((time.perf_counter() - start) * 1000, 2)
     response.headers["X-Request-ID"] = req_id
+    response.headers["Server-Timing"] = timer.format_server_timing(duration_ms)
     logger.info(
         json.dumps(
             {
@@ -169,6 +175,7 @@ async def request_context_logging_middleware(request: Request, call_next):
                 "path": request.url.path,
                 "status_code": response.status_code,
                 "duration_ms": duration_ms,
+                "timings": timer.to_log_dict(duration_ms),
             }
         )
     )

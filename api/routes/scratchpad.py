@@ -5,6 +5,7 @@ from fastapi.concurrency import run_in_threadpool
 from api.core.dependencies import get_current_student, require_note_access
 from api.core.rate_limiter import enforce_rate_limit
 from api.core.security import validate_csrf
+from api.core.timing import measure_stage
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.scratchpad import (
     ScratchpadResponse,
@@ -47,7 +48,8 @@ def get_scratchpad(
     note = require_note_access(note_id, user, repos)
     clean_note_id = note["note_id"]
     user_id = user["user_id"]
-    doc = repos.scratchpads.get(user_id, clean_note_id)
+    with measure_stage("db"):
+        doc = repos.scratchpads.get(user_id, clean_note_id)
     if not doc:
         return ScratchpadResponse(
             id=None,

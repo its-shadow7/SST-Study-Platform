@@ -11,6 +11,7 @@ from api.core.dependencies import (
     require_note_access,
 )
 from api.core.security import validate_csrf
+from api.core.timing import measure_stage
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.note import NoteDocument, NoteIndexItem, NoteUpsertRequest, serialize_note_for_user
 
@@ -45,7 +46,8 @@ def get_note_by_id(
 ):
     """Synchronous handler (threadpool): fetches note with term/draft/quiz projection."""
     doc = require_note_access(note_id, user, repos)
-    return serialize_note_for_user(doc, user)
+    with measure_stage("ser"):
+        return serialize_note_for_user(doc, user)
 
 
 @router.post("", response_model=NoteDocument, status_code=status.HTTP_201_CREATED)

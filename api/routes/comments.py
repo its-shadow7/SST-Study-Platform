@@ -8,6 +8,7 @@ from api.core.dependencies import get_current_student, require_note_access
 from api.core.moderation_providers import check_spam_heuristics, default_moderation_pipeline
 from api.core.rate_limiter import enforce_rate_limit
 from api.core.security import validate_csrf
+from api.core.timing import measure_stage
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.comment import (
     CommentDocument,
@@ -66,9 +67,11 @@ def get_comments_for_note(
 ):
     """Synchronous handler (threadpool): lists comments for an accessible note."""
     note = require_note_access(note_id, user, repos)
-    raw_comments = repos.comments.list_for_note(note["note_id"], sort=sort)
-    comments = [CommentDocument(**c) for c in raw_comments]
-    return CommentListResponse(comments=comments, total=len(comments))
+    with measure_stage("db"):
+        raw_comments = repos.comments.list_for_note(note["note_id"], sort=sort)
+    with measure_stage("ser"):
+        comments = [CommentDocument(**c) for c in raw_comments]
+        return CommentListResponse(comments=comments, total=len(comments))
 
 
 def _validate_comment_request(
