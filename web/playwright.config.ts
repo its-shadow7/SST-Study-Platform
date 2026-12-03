@@ -49,6 +49,7 @@ export default defineConfig({
       env: {
         ENVIRONMENT: 'development',
         ALLOW_DEV_MOCK_LOGIN: 'true',
+        SPECIAL_EMAILS: 'special-admin@example.invalid',
         MONGODB_URI: ' ',
         UPSTASH_REDIS_REST_URL: ' ',
         UPSTASH_REDIS_REST_TOKEN: ' ',
