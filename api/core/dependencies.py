@@ -6,20 +6,86 @@ Concurrency model:
   are synchronous (`def`) because they perform synchronous PyMongo lookups via
   `get_repositories()`. FastAPI automatically executes synchronous dependencies
   in its AnyIO worker threadpool rather than blocking the asyncio event loop.
-- `require_note_access` is synchronous (`def`) and executes directly inside `def`
-  route handlers (threadpool) or via `run_in_threadpool` from `async def` handlers.
+- `require_note_access` and `authenticate_and_require_note_access` are synchronous
+  (`def`) and execute directly inside `def` route handlers (threadpool) or via
+  `run_in_threadpool` from `async def` handlers.
 """
+from concurrent.futures import ThreadPoolExecutor, wait
+import inspect
 import logging
+import time
+from typing import Optional, Tuple
 from fastapi import HTTPException, Request, status
 
 from api.core.config import settings
 from api.core.database import get_db_or_fail
 from api.core.security import decode_access_jwt, extract_batch_info, is_special_email
-from api.core.timing import measure_stage
+from api.core.timing import get_request_timer, measure_stage
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.note import extract_term_number
 
 logger = logging.getLogger("api.core.dependencies")
+
+_DB_READ_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="db-read")
+
+
+def _extract_and_verify_jwt_sub(request: Request) -> str:
+    """Extracts cookie/Bearer JWT and validates signature/claims before any DB query."""
+    access_token = request.cookies.get("access_token")
+    if not access_token:
+        auth_hdr = request.headers.get("authorization")
+        if auth_hdr and auth_hdr.startswith("Bearer "):
+            access_token = auth_hdr.split(" ")[1]
+
+    if not access_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required: No access token provided.",
+        )
+
+    claims = decode_access_jwt(access_token)
+    return claims.get("sub")
+
+
+def _authorize_user_doc(user: Optional[dict]) -> dict:
+    """Validates active user record and normalizes role (special emails -> admin)."""
+    if not user or user.get("status") != "active":
+        raise HTTPException(status_code=401, detail="User account is inactive or not found.")
+
+    if is_special_email(user.get("email")):
+        user["role"] = "admin"
+    else:
+        user["role"] = user.get("role") or "student"
+    return user
+
+
+def _authorize_note_doc(doc: Optional[dict], clean_id: str, user: dict) -> dict:
+    """Enforces existence (404), term progression (403), and publication (403) rules."""
+    if not doc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Lecture note '{clean_id}' not found.",
+        )
+
+    is_elevated = user.get("role") in ("moderator", "admin")
+    max_term = get_user_max_allowed_term(user)
+    term_num = doc.get("term_number") or extract_term_number(doc.get("term", ""))
+    approval_status = doc.get("approval_status", "approved")
+
+    if not is_elevated and term_num > max_term:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Access denied: Term {term_num} notes are beyond your current academic year (up to Term {max_term}).",
+        )
+
+    if not is_elevated and approval_status != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Access denied: Lecture note '{doc.get('note_id', clean_id)}' is currently unpublished.",
+        )
+
+    doc["term_number"] = term_num
+    return doc
 
 
 def get_current_student(request: Request) -> dict:
@@ -30,32 +96,11 @@ def get_current_student(request: Request) -> dict:
     Returns active user document with user_id mapped to stringified _id.
     """
     with measure_stage("auth"):
-        access_token = request.cookies.get("access_token")
-        if not access_token:
-            auth_hdr = request.headers.get("authorization")
-            if auth_hdr and auth_hdr.startswith("Bearer "):
-                access_token = auth_hdr.split(" ")[1]
-
-        if not access_token:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication required: No access token provided.",
-            )
-
-        claims = decode_access_jwt(access_token)
-        sub = claims.get("sub")
-
+        sub = _extract_and_verify_jwt_sub(request)
         repos = get_repositories()
         with measure_stage("db"):
             user = repos.users.get_by_sub(sub)
-        if not user or user.get("status") != "active":
-            raise HTTPException(status_code=401, detail="User account is inactive or not found.")
-
-        if is_special_email(user.get("email")):
-            user["role"] = "admin"
-        else:
-            user["role"] = user.get("role") or "student"
-        return user
+        return _authorize_user_doc(user)
 
 
 def require_roles(allowed_roles: list[str]):
@@ -112,37 +157,70 @@ def require_note_access(
     When `metadata_only=True`, fetches only the minimal authorization metadata fields.
     """
     clean_id = (note_id or "").strip()
-    is_elevated = user.get("role") in ("moderator", "admin")
-    max_term = get_user_max_allowed_term(user)
     loader = repos.notes.get_access_meta if metadata_only else repos.notes.get_by_id
 
     with measure_stage("db"):
         doc = loader(clean_id)
         if not doc and clean_id.lower() != clean_id:
             doc = loader(clean_id.lower())
-    if not doc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Lecture note '{clean_id}' not found.",
-        )
+    return _authorize_note_doc(doc, clean_id, user)
 
-    term_num = doc.get("term_number") or extract_term_number(doc.get("term", ""))
-    approval_status = doc.get("approval_status", "approved")
 
-    if not is_elevated and term_num > max_term:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Access denied: Term {term_num} notes are beyond your current academic year (up to Term {max_term}).",
-        )
+def authenticate_and_require_note_access(
+    request: Request,
+    note_id: str,
+    repos: RepositoryBundle,
+    *,
+    metadata_only: bool = False,
+) -> Tuple[dict, dict]:
+    """
+    Verifies the RS256 JWT synchronously, then executes independent `users.get_by_sub`
+    and `notes.get_*` lookups concurrently before enforcing 401 -> 404 -> 403 checks.
+    Honors FastAPI `get_current_student` dependency overrides when set in tests.
+    """
+    app_obj = getattr(request, "app", None)
+    overrides = getattr(app_obj, "dependency_overrides", {}) or {}
+    override = overrides.get(get_current_student)
+    if override is not None:
+        with measure_stage("auth"):
+            sig = inspect.signature(override)
+            user = override(request) if len(sig.parameters) > 0 else override()
+        doc = require_note_access(note_id, user, repos, metadata_only=metadata_only)
+        return user, doc
 
-    if not is_elevated and approval_status != "approved":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Access denied: Lecture note '{doc.get('note_id', clean_id)}' is currently unpublished.",
-        )
+    timer = get_request_timer()
+    clean_id = (note_id or "").strip()
+    loader = repos.notes.get_access_meta if metadata_only else repos.notes.get_by_id
+    auth_start = time.perf_counter()
+    auth_recorded = False
 
-    doc["term_number"] = term_num
-    return doc
+    try:
+        sub = _extract_and_verify_jwt_sub(request)
+
+        db_start = time.perf_counter()
+        user_fut = _DB_READ_EXECUTOR.submit(repos.users.get_by_sub, sub)
+        note_fut = _DB_READ_EXECUTOR.submit(loader, clean_id)
+        try:
+            wait((user_fut, note_fut))
+            user_raw = user_fut.result()
+            doc = note_fut.result()
+        finally:
+            if timer is not None:
+                timer.add("db", (time.perf_counter() - db_start) * 1000.0)
+
+        user = _authorize_user_doc(user_raw)
+        if timer is not None:
+            timer.add("auth", (time.perf_counter() - auth_start) * 1000.0)
+            auth_recorded = True
+
+        if not doc and clean_id.lower() != clean_id:
+            with measure_stage("db"):
+                doc = loader(clean_id.lower())
+        doc = _authorize_note_doc(doc, clean_id, user)
+        return user, doc
+    finally:
+        if not auth_recorded and timer is not None:
+            timer.add("auth", (time.perf_counter() - auth_start) * 1000.0)
 
 
 __all__ = [
@@ -152,4 +230,5 @@ __all__ = [
     "require_moderator",
     "get_user_max_allowed_term",
     "require_note_access",
+    "authenticate_and_require_note_access",
 ]

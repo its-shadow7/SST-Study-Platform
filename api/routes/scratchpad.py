@@ -2,7 +2,11 @@ import logging
 from fastapi import APIRouter, Depends, Request
 from fastapi.concurrency import run_in_threadpool
 
-from api.core.dependencies import get_current_student, require_note_access
+from api.core.dependencies import (
+    authenticate_and_require_note_access,
+    get_current_student,
+    require_note_access,
+)
 from api.core.rate_limiter import enforce_rate_limit
 from api.core.security import validate_csrf
 from api.core.timing import measure_stage
@@ -41,11 +45,13 @@ def get_scratchpad_summary(
 @router.get("/api/notes/{note_id}/scratchpad", response_model=ScratchpadResponse)
 def get_scratchpad(
     note_id: str,
-    user: dict = Depends(get_current_student),
+    request: Request,
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Synchronous handler (threadpool): fetches scratchpad for a note."""
-    note = require_note_access(note_id, user, repos, metadata_only=True)
+    """Synchronous handler (threadpool): checks authz via concurrent user+note meta reads first."""
+    user, note = authenticate_and_require_note_access(
+        request, note_id, repos, metadata_only=True
+    )
     clean_note_id = note["note_id"]
     user_id = user["user_id"]
     with measure_stage("db"):

@@ -943,6 +943,7 @@ def test_quiz_attempt_save_and_reset_rate_limits(client, monkeypatch):
 
 def test_metadata_only_note_access_projection_and_authz(client):
     """Comments & scratchpad access gates use metadata-only lookup while enforcing 404/403."""
+    from fastapi.testclient import TestClient
     from api.core.database import ensure_in_memory_seeded
     from api.index import app
     from api.repositories import get_repositories
@@ -1034,4 +1035,135 @@ def test_metadata_only_note_access_projection_and_authz(client):
         app.dependency_overrides.pop(get_repositories, None)
         in_memory_store.delete_note(draft_id)
         in_memory_store.delete_note(locked_id)
+
+
+def test_parallel_user_and_note_reads_enforce_authz_boundaries(client):
+    """
+    User and note lookups execute concurrently while strictly enforcing 401 -> 404 -> 403
+    ordering and never fetching comments when authentication or note access fails.
+    """
+    from dataclasses import replace
+    import threading
+    from fastapi.testclient import TestClient
+    from api.core.database import ensure_in_memory_seeded
+    from api.index import app
+    from api.repositories import get_repositories
+
+    ensure_in_memory_seeded(in_memory_store)
+    draft_id = "test-par-draft-t1"
+    locked_id = "test-par-locked-t12"
+    in_memory_store.save_note({
+        "schema_version": 1,
+        "note_id": draft_id,
+        "term": "Term 1",
+        "term_number": 1,
+        "subject_code": "CS",
+        "topic_title": "Parallel Draft Note",
+        "summary": "Draft summary",
+        "sections": [],
+        "approval_status": "draft",
+        "last_updated": "2026-10-27T00:00:00Z",
+    })
+    in_memory_store.save_note({
+        "schema_version": 1,
+        "note_id": locked_id,
+        "term": "Term 12",
+        "term_number": 12,
+        "subject_code": "CS",
+        "topic_title": "Parallel Locked Note",
+        "summary": "Locked summary",
+        "sections": [],
+        "approval_status": "approved",
+        "last_updated": "2026-10-27T00:00:00Z",
+    })
+
+    real_repos = get_repositories()
+    barrier = threading.Barrier(2, timeout=2.0)
+    use_barrier = {"enabled": True}
+    comments_calls = []
+
+    class ConcurrentUsersRepo:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def get_by_sub(self, google_sub: str):
+            if use_barrier["enabled"]:
+                barrier.wait()
+            return self._inner.get_by_sub(google_sub)
+
+    class ConcurrentNotesRepo:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def get_by_id(self, note_id: str):
+            if use_barrier["enabled"]:
+                barrier.wait()
+            return self._inner.get_by_id(note_id)
+
+        def get_access_meta(self, note_id: str):
+            if use_barrier["enabled"]:
+                barrier.wait()
+            return self._inner.get_access_meta(note_id)
+
+    class SpyCommentsRepo:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def list_for_note(self, note_id: str, sort: str = "top"):
+            comments_calls.append((note_id, sort))
+            return self._inner.list_for_note(note_id, sort=sort)
+
+    spy_bundle = replace(
+        real_repos,
+        users=ConcurrentUsersRepo(real_repos.users),
+        notes=ConcurrentNotesRepo(real_repos.notes),
+        comments=SpyCommentsRepo(real_repos.comments),
+    )
+
+    try:
+        login = client.post("/api/auth/google", json={"id_token": "mock:paruser.25bcs666@sst.scaler.com"})
+        assert login.status_code == 200
+        cookies = login.cookies
+        uid = login.json()["user"]["user_id"]
+
+        app.dependency_overrides[get_repositories] = lambda: spy_bundle
+
+        # Barrier proves users.get_by_sub and notes.get_* run concurrently across threads
+        assert client.get("/api/notes/cn-t5-l02", cookies=cookies).status_code == 200
+        barrier.reset()
+        assert client.get("/api/notes/cn-t5-l02/comments?sort=top", cookies=cookies).status_code == 200
+        barrier.reset()
+        assert client.get("/api/notes/cn-t5-l02/scratchpad", cookies=cookies).status_code == 200
+        assert comments_calls == [("cn-t5-l02", "top")]
+
+        # Authorization failures must NEVER call comments.list_for_note
+        use_barrier["enabled"] = False
+        comments_calls.clear()
+
+        unauth_client = TestClient(app)
+        assert unauth_client.get("/api/notes/cn-t5-l02/comments?sort=top").status_code == 401
+        assert client.get(f"/api/notes/{draft_id}/comments?sort=top", cookies=cookies).status_code == 403
+        assert client.get(f"/api/notes/{locked_id}/comments?sort=top", cookies=cookies).status_code == 403
+        assert client.get("/api/notes/does-not-exist-par/comments?sort=top", cookies=cookies).status_code == 404
+        assert comments_calls == []
+
+        # Deactivated user must receive 401 even when requesting missing or locked note
+        in_memory_store.users[uid]["status"] = "inactive"
+        assert client.get("/api/notes/does-not-exist-par", cookies=cookies).status_code == 401
+        assert client.get(f"/api/notes/{locked_id}/comments?sort=top", cookies=cookies).status_code == 401
+        assert comments_calls == []
+    finally:
+        app.dependency_overrides.pop(get_repositories, None)
+        in_memory_store.delete_note(draft_id)
+        in_memory_store.delete_note(locked_id)
+
 

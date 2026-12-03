@@ -5,10 +5,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from api.core.config import settings
 from api.core.dependencies import (
+    authenticate_and_require_note_access,
     get_current_student,
     get_user_max_allowed_term,
     require_moderator,
-    require_note_access,
 )
 from api.core.security import validate_csrf
 from api.core.timing import measure_stage
@@ -41,11 +41,13 @@ def list_notes(
 @router.get("/{note_id}")
 def get_note_by_id(
     note_id: str,
-    user: dict = Depends(get_current_student),
+    request: Request,
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Synchronous handler (threadpool): fetches note with term/draft/quiz projection."""
-    doc = require_note_access(note_id, user, repos)
+    """Synchronous handler (threadpool): fetches user + note concurrently with projection."""
+    user, doc = authenticate_and_require_note_access(
+        request, note_id, repos, metadata_only=False
+    )
     with measure_stage("ser"):
         return serialize_note_for_user(doc, user)
 

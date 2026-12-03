@@ -4,7 +4,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
 
 from api.core.config import settings
-from api.core.dependencies import get_current_student, require_note_access
+from api.core.dependencies import (
+    authenticate_and_require_note_access,
+    get_current_student,
+    require_note_access,
+)
 from api.core.moderation_providers import check_spam_heuristics, default_moderation_pipeline
 from api.core.rate_limiter import enforce_rate_limit
 from api.core.security import validate_csrf
@@ -61,12 +65,14 @@ check_openai_moderation = check_content_safety
 @router.get("/api/notes/{note_id}/comments", response_model=CommentListResponse)
 def get_comments_for_note(
     note_id: str,
+    request: Request,
     sort: str = Query("top", pattern="^(newest|top)$"),
-    user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Synchronous handler (threadpool): lists comments for an accessible note."""
-    note = require_note_access(note_id, user, repos, metadata_only=True)
+    """Synchronous handler (threadpool): checks authz via concurrent user+note meta reads first."""
+    _, note = authenticate_and_require_note_access(
+        request, note_id, repos, metadata_only=True
+    )
     with measure_stage("db"):
         raw_comments = repos.comments.list_for_note(note["note_id"], sort=sort)
     with measure_stage("ser"):
