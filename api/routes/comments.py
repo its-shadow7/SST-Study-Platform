@@ -68,18 +68,89 @@ def get_comments_for_note(
     note_id: str,
     request: Request,
     sort: str = Query("top", pattern="^(newest|top)$"),
+    limit: int = Query(20, ge=1, le=50),
+    cursor: Optional[str] = Query(None),
+    comment_id: Optional[str] = Query(None),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Synchronous handler (threadpool): checks authz via concurrent user+note meta reads first."""
+    """Synchronous handler (threadpool): returns paginated root threads + bounded reply previews."""
     user, note = authenticate_and_require_note_access(
         request, note_id, repos, metadata_only=True
     )
-    with measure_stage("db"):
-        raw_comments = repos.comments.list_for_note(note["note_id"], sort=sort)
+    clean_target = comment_id.strip() if comment_id and comment_id.strip() else None
+    try:
+        with measure_stage("db"):
+            raw_comments, next_cursor, has_more = repos.comments.list_for_note_paginated(
+                note["note_id"],
+                sort=sort,
+                limit=limit,
+                cursor=cursor,
+                target_comment_id=clean_target,
+            )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
     viewer_id = user.get("user_id")
     with measure_stage("ser"):
         comments = [to_public_comment(c, viewer_id) for c in raw_comments]
-        return CommentListResponse(comments=comments, total=len(comments))
+        return CommentListResponse(
+            comments=comments,
+            total=len(comments),
+            next_cursor=next_cursor,
+            has_more=has_more,
+        )
+
+
+@router.get(
+    "/api/notes/{note_id}/comments/{parent_id}/replies",
+    response_model=CommentListResponse,
+)
+def get_comment_replies(
+    note_id: str,
+    parent_id: str,
+    request: Request,
+    limit: int = Query(20, ge=1, le=50),
+    cursor: Optional[str] = Query(None),
+    repos: RepositoryBundle = Depends(get_repositories),
+):
+    """Synchronous handler (threadpool): loads cursor-paginated direct replies for a parent comment."""
+    user, note = authenticate_and_require_note_access(
+        request, note_id, repos, metadata_only=True
+    )
+    clean_parent_id = parent_id.strip()
+    parent = repos.comments.get_by_id(clean_parent_id)
+    if not parent or parent.get("note_id") != note["note_id"]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Parent comment '{clean_parent_id}' not found.",
+        )
+
+    try:
+        with measure_stage("db"):
+            raw_replies, next_cursor, has_more = repos.comments.list_replies_paginated(
+                note["note_id"],
+                parent_id=clean_parent_id,
+                limit=limit,
+                cursor=cursor,
+            )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    viewer_id = user.get("user_id")
+    with measure_stage("ser"):
+        comments = [to_public_comment(c, viewer_id) for c in raw_replies]
+        return CommentListResponse(
+            comments=comments,
+            total=len(comments),
+            next_cursor=next_cursor,
+            has_more=has_more,
+        )
 
 
 def _validate_comment_request(

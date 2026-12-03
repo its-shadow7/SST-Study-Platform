@@ -1122,6 +1122,10 @@ def test_parallel_user_and_note_reads_enforce_authz_boundaries(client):
             comments_calls.append((note_id, sort))
             return self._inner.list_for_note(note_id, sort=sort)
 
+        def list_for_note_paginated(self, note_id: str, sort: str = "top", **kwargs):
+            comments_calls.append((note_id, sort))
+            return self._inner.list_for_note_paginated(note_id, sort=sort, **kwargs)
+
     spy_bundle = replace(
         real_repos,
         users=ConcurrentUsersRepo(real_repos.users),

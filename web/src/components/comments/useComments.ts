@@ -14,6 +14,12 @@ export function useComments(noteId: string) {
   const [flatComments, setFlatComments] = useState<Comment[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [sortMode, setSortMode] = useState<'top' | 'newest'>('top');
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState<boolean>(false);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [replyCursors, setReplyCursors] = useState<Record<string, string | null>>({});
+  const [loadingRepliesFor, setLoadingRepliesFor] = useState<Record<string, boolean>>({});
   const [quarantineWarning, setQuarantineWarning] = useState<string | null>(null);
   const [highlightedCommentId, setHighlightedCommentId] = useState<string | null>(null);
 
@@ -57,14 +63,28 @@ export function useComments(noteId: string) {
     if (!noteId) return;
     try {
       setLoading(true);
+      setNextCursor(null);
+      setHasMore(false);
+      setLoadMoreError(null);
+      setReplyCursors({});
+      const query = new URLSearchParams({
+        sort: sortMode,
+        limit: '20',
+      });
+      if (targetCommentId) {
+        query.set('comment_id', targetCommentId);
+      }
       const res = await api.get<CommentListResponse>(
-        `/api/notes/${encodeURIComponent(noteId)}/comments?sort=${sortMode}`
+        `/api/notes/${encodeURIComponent(noteId)}/comments?${query.toString()}`
       );
       const commentsWithRank = (res.comments || []).map((c, index) => ({
         ...c,
         initialRank: c.initialRank ?? index,
       }));
       setFlatComments(commentsWithRank);
+      const resolvedCursor = res.next_cursor ?? null;
+      setNextCursor(resolvedCursor);
+      setHasMore(Boolean(res.has_more && resolvedCursor));
     } catch (err: any) {
       if (err?.status !== 401) {
         toast.error(err.message || 'Unable to load comments.');
@@ -72,7 +92,86 @@ export function useComments(noteId: string) {
     } finally {
       setLoading(false);
     }
-  }, [noteId, sortMode]);
+  }, [noteId, sortMode, targetCommentId]);
+
+  const loadMore = useCallback(async () => {
+    if (!noteId || !hasMore || !nextCursor || loadingMore) return;
+    try {
+      setLoadingMore(true);
+      setLoadMoreError(null);
+      const query = new URLSearchParams({
+        sort: sortMode,
+        limit: '20',
+        cursor: nextCursor,
+      });
+      const res = await api.get<CommentListResponse>(
+        `/api/notes/${encodeURIComponent(noteId)}/comments?${query.toString()}`
+      );
+      setFlatComments((prev) => {
+        const seen = new Set(prev.map((c) => c.id));
+        const baseRank = prev.length;
+        const fresh = (res.comments || [])
+          .filter((c) => !seen.has(c.id))
+          .map((c, idx) => ({
+            ...c,
+            initialRank: c.initialRank ?? baseRank + idx,
+          }));
+        return [...prev, ...fresh];
+      });
+      const resolvedCursor = res.next_cursor ?? null;
+      setNextCursor(resolvedCursor);
+      setHasMore(Boolean(res.has_more && resolvedCursor));
+    } catch (err: any) {
+      const msg = err?.message || 'Unable to load more comments.';
+      setLoadMoreError(msg);
+      toast.error(msg);
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [noteId, hasMore, nextCursor, loadingMore, sortMode]);
+
+  const loadMoreReplies = useCallback(
+    async (parentId: string) => {
+      if (!noteId || !parentId || loadingRepliesFor[parentId]) return;
+      try {
+        setLoadingRepliesFor((prev) => ({ ...prev, [parentId]: true }));
+        const query = new URLSearchParams({ limit: '20' });
+        const existingCursor = replyCursors[parentId];
+        if (existingCursor) {
+          query.set('cursor', existingCursor);
+        }
+        const res = await api.get<CommentListResponse>(
+          `/api/notes/${encodeURIComponent(noteId)}/comments/${encodeURIComponent(
+            parentId
+          )}/replies?${query.toString()}`
+        );
+        const stillHasMore = Boolean(res.has_more && res.next_cursor);
+        setReplyCursors((prev) => ({
+          ...prev,
+          [parentId]: res.next_cursor ?? null,
+        }));
+        setFlatComments((prev) => {
+          const seen = new Set(prev.map((c) => c.id));
+          const updatedParent = prev.map((c) =>
+            c.id === parentId ? { ...c, has_more_replies: stillHasMore } : c
+          );
+          const baseRank = updatedParent.length;
+          const fresh = (res.comments || [])
+            .filter((c) => !seen.has(c.id))
+            .map((c, idx) => ({
+              ...c,
+              initialRank: c.initialRank ?? baseRank + idx,
+            }));
+          return [...updatedParent, ...fresh];
+        });
+      } catch (err: any) {
+        toast.error(err?.message || 'Unable to load replies.');
+      } finally {
+        setLoadingRepliesFor((prev) => ({ ...prev, [parentId]: false }));
+      }
+    },
+    [noteId, loadingRepliesFor, replyCursors]
+  );
 
   useEffect(() => {
     void fetchComments();
@@ -217,6 +316,12 @@ export function useComments(noteId: string) {
     loading,
     sortMode,
     setSortMode,
+    hasMore,
+    loadingMore,
+    loadMoreError,
+    loadMore,
+    loadMoreReplies,
+    loadingRepliesFor,
     quarantineWarning,
     setQuarantineWarning,
     highlightedCommentId,

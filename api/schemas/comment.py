@@ -113,6 +113,8 @@ def to_public_comment(doc: dict, viewer_user_id: Optional[str]) -> PublicComment
 class CommentListResponse(BaseModel):
     comments: List[PublicCommentResponse]
     total: int
+    next_cursor: Optional[str] = None
+    has_more: bool = False
 
 class DeleteCommentResponse(BaseModel):
     status: str

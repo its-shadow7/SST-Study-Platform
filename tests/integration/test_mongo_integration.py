@@ -674,5 +674,155 @@ def test_mongo_comments_top_sort_index_and_author_lookup_formats(mongo_db):
     assert "Mongo privacy check" in mod_view["moderation_reasons"]
 
 
+def test_mongo_comments_cursor_pagination_and_explain(mongo_db):
+    """
+    Verifies MongoDB keyset comment pagination across multiple pages, bounded reply previews,
+    paginated /replies, deep-link ancestor inclusion, invalid cursor rejection, and IXSCAN plan.
+    """
+    comment_indexes = set(mongo_db[Collections.COMMENTS].index_information().keys())
+    assert "note_id_1_parent_id_1_score_-1_created_at_-1__id_-1" in comment_indexes
+    assert "note_id_1_parent_id_1_created_at_-1__id_-1" in comment_indexes
+
+    repos = build_mongo_repositories(mongo_db)
+    prefix = f"int-page-{uuid.uuid4().hex[:6]}"
+    note_id = f"{prefix}-note"
+
+    user = repos.users.upsert_on_login(
+        sub=f"{prefix}_sub",
+        email=f"{prefix}.25bcs50@sst.scaler.com",
+        display_name="Mongo Pager",
+        avatar_url=None,
+        batch_info={"batch_year": 2025, "year_of_study": 2, "max_allowed_term": 8},
+        is_special=False,
+    )
+    uid = user["user_id"]
+
+    roots = []
+    for i in range(6):
+        c = repos.comments.create(note_id, uid, f"Mongo Root {i}", None, "published", [])
+        from bson import ObjectId
+        score_val = 5 if i in (1, 2) else (10 if i == 5 else 0)
+        mongo_db[Collections.COMMENTS].update_one(
+            {"_id": ObjectId(c["id"])},
+            {"$set": {"created_at": f"2026-10-01T00:0{i}:00+00:00", "score": score_val}},
+        )
+        roots.append(c["id"])
+
+    # Walk pages for sort="top" (limit=2 -> 3 pages)
+    top_ids = []
+    cur = None
+    while True:
+        page, cur, has_more = repos.comments.list_for_note_paginated(
+            note_id, sort="top", limit=2, cursor=cur
+        )
+        top_ids.extend(c["id"] for c in page if not c.get("parent_id"))
+        if not has_more:
+            assert cur is None
+            break
+        assert cur is not None
+
+    assert len(top_ids) == 6
+    assert len(set(top_ids)) == 6
+    assert top_ids[0] == roots[5]
+    assert top_ids[1] == roots[2]
+    assert top_ids[2] == roots[1]
+
+    # Walk pages for sort="newest"
+    newest_ids = []
+    cur = None
+    while True:
+        page, cur, has_more = repos.comments.list_for_note_paginated(
+            note_id, sort="newest", limit=4, cursor=cur
+        )
+        newest_ids.extend(c["id"] for c in page if not c.get("parent_id"))
+        if not has_more:
+            break
+    assert newest_ids == list(reversed(roots))
+
+    # Mismatched/malformed cursor raises ValueError
+    with pytest.raises(ValueError):
+        repos.comments.list_for_note_paginated(note_id, sort="top", cursor="bad-cursor")
+
+    # Bounded reply preview (8 replies under top root, preview limit=5) + /replies pagination
+    reply_ids = []
+    for j in range(8):
+        r = repos.comments.create(note_id, uid, f"Mongo Reply {j}", roots[5], "published", [])
+        from bson import ObjectId
+        mongo_db[Collections.COMMENTS].update_one(
+            {"_id": ObjectId(r["id"])},
+            {"$set": {"created_at": f"2026-10-01T01:0{j}:00+00:00"}},
+        )
+        reply_ids.append(r["id"])
+
+    p1, _, _ = repos.comments.list_for_note_paginated(note_id, sort="top", limit=2, reply_preview_limit=5)
+    root_top = next(c for c in p1 if c["id"] == roots[5])
+    assert root_top["reply_count"] == 8
+    assert root_top["has_more_replies"] is True
+    assert len([c for c in p1 if c.get("parent_id") == roots[5]]) == 5
+
+    rp1, rcur, rmore = repos.comments.list_replies_paginated(note_id, roots[5], limit=5)
+    assert len(rp1) == 5 and rmore is True and rcur is not None
+    rp2, rcur2, rmore2 = repos.comments.list_replies_paginated(note_id, roots[5], limit=5, cursor=rcur)
+    assert len(rp2) == 3 and rmore2 is False and rcur2 is None
+    assert [c["id"] for c in rp1 + rp2] == reply_ids
+
+    # Deep-link target_comment_id under older root (roots[0]) included on page 1
+    deep = repos.comments.create(note_id, uid, "Mongo deep reply", roots[0], "published", [])
+    deep_page, _, _ = repos.comments.list_for_note_paginated(
+        note_id, sort="top", limit=2, target_comment_id=deep["id"]
+    )
+    deep_ids = [c["id"] for c in deep_page]
+    assert roots[0] in deep_ids
+    assert deep["id"] in deep_ids
+    assert len(deep_ids) == len(set(deep_ids))
+
+    # Verify MongoDB query planner uses IXSCAN (no SORT stage) for root pagination queries
+    for sort_mode, sort_spec in (
+        ("top", {"score": -1, "created_at": -1, "_id": -1}),
+        ("newest", {"created_at": -1, "_id": -1}),
+    ):
+        exp = mongo_db.command(
+            "explain",
+            {
+                "aggregate": Collections.COMMENTS,
+                "pipeline": [
+                    {
+                        "$match": {
+                            "note_id": note_id,
+                            "parent_id": None,
+                            "$or": [
+                                {"status": {"$in": ["published", "reported"]}},
+                                {"status": {"$exists": False}},
+                            ],
+                        }
+                    },
+                    {"$sort": sort_spec},
+                    {"$limit": 21},
+                ],
+                "cursor": {},
+            },
+            verbosity="executionStats",
+        )
+        qp = (
+            exp["stages"][0]["$cursor"]["queryPlanner"]
+            if "stages" in exp
+            else exp["queryPlanner"]
+        )
+        wp = qp["winningPlan"]
+
+        def _stages(node):
+            out = [node["stage"]] if "stage" in node else []
+            if "inputStage" in node:
+                out.extend(_stages(node["inputStage"]))
+            for sub in node.get("inputStages", []):
+                out.extend(_stages(sub))
+            return out
+
+        names = _stages(wp)
+        assert "SORT" not in names, f"Unexpected SORT stage for {sort_mode}: {wp}"
+        assert "IXSCAN" in names
+
+
+
 
 

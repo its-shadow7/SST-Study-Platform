@@ -479,4 +479,89 @@ describe('Frontend Component Acceptance Suite', () => {
     expect(anchors.some((a) => (a.getAttribute('href') || '').startsWith('javascript:'))).toBe(false);
     expect(anchors.some((a) => (a.getAttribute('href') || '').startsWith('data:'))).toBe(false);
   });
+
+  // 10. Cursor Pagination Load More & Error Preservation Test
+  it('appends paginated comment pages without duplicates and retains comments on error', async () => {
+    const { CommentSection } = await import('@/components/CommentSection');
+    const now = new Date().toISOString();
+    const getSpy = vi
+      .spyOn(api, 'get')
+      .mockResolvedValueOnce({
+        comments: [
+          {
+            id: 'c-page1',
+            note_id: 'cn-lecture-01-introduction',
+            user_id: 'user_1',
+            content: 'First page comment',
+            created_at: now,
+            updated_at: now,
+            username: 'alice',
+            avatar_url: null,
+            score: 10,
+            user_vote: null,
+            parent_id: null,
+          },
+        ],
+        total: 1,
+        next_cursor: 'cursor-1',
+        has_more: true,
+      })
+      .mockRejectedValueOnce(new Error('Network glitch on page 2'))
+      .mockResolvedValueOnce({
+        comments: [
+          {
+            id: 'c-page1',
+            note_id: 'cn-lecture-01-introduction',
+            user_id: 'user_1',
+            content: 'First page comment',
+            created_at: now,
+            updated_at: now,
+            username: 'alice',
+            avatar_url: null,
+            score: 10,
+            user_vote: null,
+            parent_id: null,
+          },
+          {
+            id: 'c-page2',
+            note_id: 'cn-lecture-01-introduction',
+            user_id: 'user_2',
+            content: 'Second page comment',
+            created_at: now,
+            updated_at: now,
+            username: 'bob',
+            avatar_url: null,
+            score: 5,
+            user_vote: null,
+            parent_id: null,
+          },
+        ],
+        total: 2,
+        next_cursor: null,
+        has_more: false,
+      });
+
+    render(<CommentSection noteId="cn-lecture-01-introduction" />);
+
+    await waitFor(() => {
+      expect(screen.getByText('First page comment')).toBeDefined();
+    });
+
+    const loadMoreBtn = screen.getByRole('button', { name: /Load more comments/i });
+    fireEvent.click(loadMoreBtn);
+
+    // Failed page 2 preserves existing comment and offers Retry
+    await waitFor(() => {
+      expect(screen.getByText('First page comment')).toBeDefined();
+      expect(screen.getByRole('button', { name: /Retry/i })).toBeDefined();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Second page comment')).toBeDefined();
+    });
+    expect(screen.getAllByText('First page comment')).toHaveLength(1);
+    expect(getSpy).toHaveBeenCalledTimes(3);
+  });
 });

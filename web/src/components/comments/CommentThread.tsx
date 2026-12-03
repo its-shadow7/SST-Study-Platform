@@ -26,6 +26,8 @@ interface CommentThreadProps {
   onReply: (content: string, parentId?: string | null) => Promise<void>;
   onDelete: (commentId: string) => void;
   onReport: (commentId: string) => void;
+  onLoadMoreReplies?: (parentId: string) => Promise<void>;
+  loadingRepliesFor?: Record<string, boolean>;
   getRelativeTime: (isoString: string) => string;
   onViewProfile?: (username: string) => void;
   highlightedCommentId?: string | null;
@@ -38,6 +40,8 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
   onReply,
   onDelete,
   onReport,
+  onLoadMoreReplies,
+  loadingRepliesFor,
   getRelativeTime,
   onViewProfile,
   highlightedCommentId,
@@ -331,11 +335,34 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
               onReply={onReply}
               onDelete={onDelete}
               onReport={onReport}
+              onLoadMoreReplies={onLoadMoreReplies}
+              loadingRepliesFor={loadingRepliesFor}
               getRelativeTime={getRelativeTime}
               onViewProfile={onViewProfile}
               highlightedCommentId={highlightedCommentId}
             />
           ))}
+        </div>
+      )}
+
+      {comment.has_more_replies && onLoadMoreReplies && (
+        <div className="ml-6 md:ml-8 pl-3 md:pl-4">
+          <button
+            type="button"
+            onClick={() => void onLoadMoreReplies(comment.id)}
+            disabled={Boolean(loadingRepliesFor?.[comment.id])}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-50"
+          >
+            {loadingRepliesFor?.[comment.id] && <Loader2 className="w-3 h-3 animate-spin" />}
+            <span>
+              {loadingRepliesFor?.[comment.id]
+                ? 'Loading replies...'
+                : `Load more replies (${Math.max(
+                    1,
+                    (comment.reply_count || 0) - (comment.replies?.length || 0)
+                  )} remaining)`}
+            </span>
+          </button>
         </div>
       )}
     </div>
