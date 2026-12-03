@@ -17,13 +17,14 @@ FIXTURES_DIR = PROJECT_ROOT / "content" / "fixtures"
 _seed_lock = threading.Lock()
 
 
-def load_fixture_notes() -> List[dict]:
+def load_fixture_notes(fixtures_dir: Optional[Path] = None) -> List[dict]:
     """Reads and normalizes all JSON lecture note fixtures under content/fixtures/."""
-    if not FIXTURES_DIR.exists():
-        logger.warning("Fixtures directory %s does not exist.", FIXTURES_DIR)
+    target_dir = fixtures_dir or FIXTURES_DIR
+    if not target_dir.exists():
+        logger.warning("Fixtures directory %s does not exist.", target_dir)
         return []
 
-    fixture_files = sorted(FIXTURES_DIR.glob("**/*.json"))
+    fixture_files = sorted(target_dir.glob("**/*.json"))
     if not fixture_files:
         logger.warning("No JSON fixtures found to seed.")
         return []
@@ -76,15 +77,20 @@ def ensure_in_memory_seeded(store: Optional[InMemoryStore] = None) -> int:
         return seed_in_memory_notes(target_store)
 
 
-def seed_mongo_notes(db, force_overwrite: bool = False) -> int:
+def seed_mongo_notes(
+    db, force_overwrite: bool = False, *, fixtures_dir: Optional[Path] = None
+) -> int:
     """
     Seeds normalized fixture notes exclusively into MongoDB Atlas without mutating
     the process-local InMemoryStore. Preserves existing MongoDB edits by default
     via $setOnInsert unless force_overwrite=True.
+    Raises RuntimeError if no fixtures exist or post-seed catalogue verification fails.
     """
-    notes = load_fixture_notes()
+    notes = load_fixture_notes(fixtures_dir=fixtures_dir)
     if not notes:
-        return 0
+        raise RuntimeError(
+            "Bootstrap aborted: no valid lecture note fixtures found to seed into MongoDB."
+        )
 
     from pymongo import UpdateOne
 
@@ -96,16 +102,18 @@ def seed_mongo_notes(db, force_overwrite: bool = False) -> int:
         )
         for note_data in notes
     ]
-    try:
-        res = db[Collections.NOTES].bulk_write(operations, ordered=False)
-        logger.info(
-            "[Seeder] MongoDB notes seeded: %d processed (%d inserted, %d modified).",
-            len(operations),
-            res.upserted_count,
-            res.modified_count,
+    res = db[Collections.NOTES].bulk_write(operations, ordered=False)
+    logger.info(
+        "[Seeder] MongoDB notes seeded: %d processed (%d inserted, %d modified).",
+        len(operations),
+        res.upserted_count,
+        res.modified_count,
+    )
+    has_approved = db[Collections.NOTES].find_one({"approval_status": "approved"}, {"_id": 1})
+    if not has_approved:
+        raise RuntimeError(
+            "Post-bootstrap verification failed: no approved notes exist in MongoDB notes collection."
         )
-    except Exception as exc:
-        logger.error("[Seeder] MongoDB notes bulk_write failed: %s", exc)
     return len(notes)
 
 

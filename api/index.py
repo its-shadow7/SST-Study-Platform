@@ -12,11 +12,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from api.core.collections import Collections
 from api.core.config import settings
 from api.core.database import (
     ensure_in_memory_seeded,
     ensure_mongo_indexes,
     get_mongo_db,
+    in_memory_store,
     seed_initial_notes,
 )
 from api.core.dependencies import (
@@ -272,26 +274,47 @@ async def health_check():
     }
 
 
-def _check_mongo_readiness() -> tuple[bool, str]:
-    """Synchronous MongoDB ping executed in the worker threadpool."""
+def _check_mongo_readiness() -> tuple[bool, str, bool, str]:
+    """
+    Synchronous MongoDB ping + lightweight approved-catalogue check executed in the worker threadpool.
+    Returns (mongo_ok, mongo_status, catalogue_ok, catalogue_status).
+    """
     db = get_mongo_db()
     if db is None:
-        return False, "unavailable"
+        return False, "unavailable", False, "unavailable"
     try:
         db.command("ping")
-        return True, "ok"
     except Exception:
-        return False, "error"
+        return False, "error", False, "unavailable"
+    try:
+        has_catalogue = db[Collections.NOTES].find_one(
+            {"approval_status": "approved"}, {"_id": 1}
+        ) is not None
+        return True, "ok", has_catalogue, ("ok" if has_catalogue else "empty")
+    except Exception:
+        return True, "ok", False, "error"
 
 
 @app.get("/api/health/ready")
 async def readiness_check():
-    """Deep readiness probe checking MongoDB (threadpool) and Redis (async) connectivity."""
+    """Deep readiness probe checking MongoDB, Redis, and approved lecture catalogue presence."""
     has_mongo = bool((settings.MONGODB_URI or "").strip())
     mongo_status = "in_memory"
     mongo_ok = True
+    catalogue_status = "in_memory"
+    catalogue_ok = True
+
     if settings.is_production or has_mongo:
-        mongo_ok, mongo_status = await run_in_threadpool(_check_mongo_readiness)
+        mongo_ok, mongo_status, catalogue_ok, catalogue_status = await run_in_threadpool(
+            _check_mongo_readiness
+        )
+    else:
+        await run_in_threadpool(ensure_in_memory_seeded)
+        catalogue_ok = any(
+            n.get("approval_status", "approved") == "approved"
+            for n in in_memory_store.notes.values()
+        )
+        catalogue_status = "ok" if catalogue_ok else "empty"
 
     redis_status = "in_memory"
     redis_ok = True
@@ -311,16 +334,18 @@ async def readiness_check():
                 redis_ok = False
                 redis_status = "unavailable"
 
+    all_ready = mongo_ok and redis_ok and catalogue_ok
     payload = {
-        "status": "ready" if (mongo_ok and redis_ok) else "degraded",
+        "status": "ready" if all_ready else "degraded",
         "service": "sst-study-platform",
         "checks": {
             "mongodb": mongo_status,
             "redis": redis_status,
+            "catalogue": catalogue_status,
         },
         "time": datetime.now(timezone.utc).isoformat(),
     }
-    if not (mongo_ok and redis_ok):
+    if not all_ready:
         return JSONResponse(status_code=503, content=payload)
     return payload
 
