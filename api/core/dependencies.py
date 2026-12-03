@@ -99,19 +99,27 @@ def get_user_max_allowed_term(user: dict) -> int:
     return settings.TERMS_PER_YEAR
 
 
-def require_note_access(note_id: str, user: dict, repos: RepositoryBundle) -> dict:
+def require_note_access(
+    note_id: str,
+    user: dict,
+    repos: RepositoryBundle,
+    *,
+    metadata_only: bool = False,
+) -> dict:
     """
     Verifies that a note exists and that the authenticated user is allowed to access it
     based on academic term progression and publication approval status.
+    When `metadata_only=True`, fetches only the minimal authorization metadata fields.
     """
     clean_id = (note_id or "").strip()
     is_elevated = user.get("role") in ("moderator", "admin")
     max_term = get_user_max_allowed_term(user)
+    loader = repos.notes.get_access_meta if metadata_only else repos.notes.get_by_id
 
     with measure_stage("db"):
-        doc = repos.notes.get_by_id(clean_id)
+        doc = loader(clean_id)
         if not doc and clean_id.lower() != clean_id:
-            doc = repos.notes.get_by_id(clean_id.lower())
+            doc = loader(clean_id.lower())
     if not doc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

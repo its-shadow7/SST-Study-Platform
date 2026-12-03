@@ -941,3 +941,97 @@ def test_quiz_attempt_save_and_reset_rate_limits(client, monkeypatch):
         in_memory_store.delete_note(quiz_note_id)
 
 
+def test_metadata_only_note_access_projection_and_authz(client):
+    """Comments & scratchpad access gates use metadata-only lookup while enforcing 404/403."""
+    from api.core.database import ensure_in_memory_seeded
+    from api.index import app
+    from api.repositories import get_repositories
+
+    ensure_in_memory_seeded(in_memory_store)
+    draft_id = "test-meta-draft-t1"
+    locked_id = "test-meta-locked-t12"
+    in_memory_store.save_note({
+        "schema_version": 1,
+        "note_id": draft_id,
+        "term": "Term 1",
+        "term_number": 1,
+        "subject_code": "CS",
+        "topic_title": "Meta Draft Note",
+        "summary": "Draft summary",
+        "sections": [{"section_id": "s1", "heading": "H", "body": "Heavy body", "citations": []}],
+        "approval_status": "draft",
+        "last_updated": "2026-10-27T00:00:00Z",
+    })
+    in_memory_store.save_note({
+        "schema_version": 1,
+        "note_id": locked_id,
+        "term": "Term 12",
+        "term_number": 12,
+        "subject_code": "CS",
+        "topic_title": "Meta Locked Note",
+        "summary": "Locked summary",
+        "sections": [{"section_id": "s1", "heading": "H", "body": "Heavy body", "citations": []}],
+        "approval_status": "approved",
+        "last_updated": "2026-10-27T00:00:00Z",
+    })
+
+    calls = {"full": [], "meta": []}
+    real_repos = get_repositories()
+
+    class SpyNotesRepo:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def get_by_id(self, note_id: str):
+            calls["full"].append(note_id)
+            return self._inner.get_by_id(note_id)
+
+        def get_access_meta(self, note_id: str):
+            calls["meta"].append(note_id)
+            meta = self._inner.get_access_meta(note_id)
+            if meta is not None:
+                assert "sections" not in meta
+                assert "quiz" not in meta
+            return meta
+
+    from dataclasses import replace
+    spy_bundle = replace(real_repos, notes=SpyNotesRepo(real_repos.notes))
+    app.dependency_overrides[get_repositories] = lambda: spy_bundle
+
+    try:
+        login = client.post("/api/auth/google", json={"id_token": "mock:metauser.25bcs555@sst.scaler.com"})
+        assert login.status_code == 200
+        cookies = login.cookies
+
+        assert client.get("/api/notes/cn-t5-l02/comments?sort=top", cookies=cookies).status_code == 200
+        assert client.get("/api/notes/cn-t5-l02/scratchpad", cookies=cookies).status_code == 200
+        assert calls["full"] == []
+        assert calls["meta"] == ["cn-t5-l02", "cn-t5-l02"]
+
+        assert client.get(f"/api/notes/{draft_id}/comments?sort=top", cookies=cookies).status_code == 403
+        assert client.get(f"/api/notes/{locked_id}/scratchpad", cookies=cookies).status_code == 403
+        assert client.get("/api/notes/nonexistent-meta-xyz/comments?sort=top", cookies=cookies).status_code == 404
+        assert calls["full"] == []
+
+        # Verify Mongo repository uses projection omitting sections/quiz
+        from api.repositories.mongo.content import _MongoNotesRepo
+        captured = {}
+
+        class FakeCol:
+            def find_one(self, query, projection=None):
+                captured["query"] = query
+                captured["projection"] = projection
+                return {"note_id": "cn-t5-l02", "term": "Term 5", "term_number": 5, "approval_status": "approved"}
+
+        mongo_repo = _MongoNotesRepo({"notes": FakeCol()})
+        res = mongo_repo.get_access_meta("cn-t5-l02")
+        assert res["note_id"] == "cn-t5-l02"
+        assert captured["projection"] == {"_id": 0, "note_id": 1, "term": 1, "term_number": 1, "approval_status": 1}
+    finally:
+        app.dependency_overrides.pop(get_repositories, None)
+        in_memory_store.delete_note(draft_id)
+        in_memory_store.delete_note(locked_id)
+

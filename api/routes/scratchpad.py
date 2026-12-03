@@ -45,7 +45,7 @@ def get_scratchpad(
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     """Synchronous handler (threadpool): fetches scratchpad for a note."""
-    note = require_note_access(note_id, user, repos)
+    note = require_note_access(note_id, user, repos, metadata_only=True)
     clean_note_id = note["note_id"]
     user_id = user["user_id"]
     with measure_stage("db"):
@@ -81,7 +81,7 @@ async def save_scratchpad(
     """
     def _validate_and_load():
         validate_csrf(request, expected_sub=user.get("google_sub_id"))
-        return require_note_access(note_id, user, repos)
+        return require_note_access(note_id, user, repos, metadata_only=True)
 
     note = await run_in_threadpool(_validate_and_load)
     clean_note_id = note["note_id"]

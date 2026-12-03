@@ -500,7 +500,7 @@ def add_bookmark(
 ):
     """Synchronous handler (threadpool): bookmarks an accessible lecture note."""
     validate_csrf(request, expected_sub=user.get("google_sub_id"))
-    note = require_note_access(note_id, user, repos)
+    note = require_note_access(note_id, user, repos, metadata_only=True)
     clean_note_id = note["note_id"]
 
     created = repos.bookmarks.add(user["user_id"], clean_note_id)

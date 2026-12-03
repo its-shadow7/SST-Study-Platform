@@ -66,7 +66,7 @@ def get_comments_for_note(
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     """Synchronous handler (threadpool): lists comments for an accessible note."""
-    note = require_note_access(note_id, user, repos)
+    note = require_note_access(note_id, user, repos, metadata_only=True)
     with measure_stage("db"):
         raw_comments = repos.comments.list_for_note(note["note_id"], sort=sort)
     with measure_stage("ser"):
@@ -81,7 +81,7 @@ def _validate_comment_request(
     repos: RepositoryBundle,
 ) -> dict:
     validate_csrf(request, expected_sub=user.get("google_sub_id"))
-    return require_note_access(note_id, user, repos)
+    return require_note_access(note_id, user, repos, metadata_only=True)
 
 
 def _persist_comment_and_notify(
@@ -208,7 +208,7 @@ def _vote_comment_sync(
             detail=f"Comment '{clean_id}' not found.",
         )
     if target.get("note_id"):
-        require_note_access(target["note_id"], user, repos)
+        require_note_access(target["note_id"], user, repos, metadata_only=True)
 
     res = repos.comments.vote(clean_id, user["user_id"], action)
     if res is None:
@@ -266,7 +266,7 @@ def delete_comment(
             detail=f"Comment '{clean_id}' not found.",
         )
     if not is_privileged and target.get("note_id"):
-        require_note_access(target["note_id"], user, repos)
+        require_note_access(target["note_id"], user, repos, metadata_only=True)
 
     try:
         del_status = repos.comments.delete(clean_id, user["user_id"], is_privileged=is_privileged)
@@ -299,7 +299,7 @@ def _report_comment_sync(
             detail=f"Comment '{clean_id}' not found.",
         )
     if target.get("note_id"):
-        require_note_access(target["note_id"], user, repos)
+        require_note_access(target["note_id"], user, repos, metadata_only=True)
 
     reason = raw_reason.strip()
     if not reason:

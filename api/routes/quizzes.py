@@ -217,7 +217,7 @@ def _reset_quiz_attempt_sync(
     repos: RepositoryBundle,
 ) -> None:
     """Synchronous quiz attempt reset executed in threadpool."""
-    note = require_note_access(note_id, user, repos)
+    note = require_note_access(note_id, user, repos, metadata_only=True)
     repos.quizzes.delete_attempt(user["user_id"], note["note_id"])
 
 

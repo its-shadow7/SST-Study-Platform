@@ -107,6 +107,20 @@ class _InMemoryNotesRepo:
         doc = self._store.get_note(note_id)
         return dict(doc) if doc else None
 
+    def get_access_meta(self, note_id: str) -> Optional[dict]:
+        doc = self._store.get_note(note_id)
+        if not doc:
+            return None
+        meta = {
+            "note_id": doc.get("note_id", note_id),
+            "approval_status": doc.get("approval_status", "approved"),
+        }
+        if "term" in doc:
+            meta["term"] = doc["term"]
+        if "term_number" in doc:
+            meta["term_number"] = doc["term_number"]
+        return meta
+
     def exists(self, note_id: str) -> bool:
         return self._store.get_note(note_id) is not None
 
