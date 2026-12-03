@@ -179,25 +179,9 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     bio?: string | null;
     needs_profile_setup?: boolean;
   }): Promise<User> => {
-    try {
-      const updatedUser = await api.patch<User>('/api/users/me', updates);
-      setUser(updatedUser);
-      return updatedUser;
-    } catch (err: any) {
-      if (import.meta.env.DEV && (!err.status || err.status >= 500) && user) {
-        const fallbackUser: User = {
-          ...user,
-          ...updates,
-          display_name: updates.display_name ?? user.display_name,
-          username: updates.username ?? user.username,
-          active_term: updates.active_term ?? user.active_term,
-          needs_profile_setup: updates.needs_profile_setup !== undefined ? updates.needs_profile_setup : user.needs_profile_setup,
-        };
-        setUser(fallbackUser);
-        return fallbackUser;
-      }
-      throw err;
-    }
+    const updatedUser = await api.patch<User>('/api/users/me', updates);
+    setUser(updatedUser);
+    return updatedUser;
   };
 
   return (
