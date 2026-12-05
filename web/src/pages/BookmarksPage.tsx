@@ -33,7 +33,7 @@ export const BookmarksPage: React.FC<BookmarksPageProps> = ({ notesIndex }) => {
   };
 
   return (
-    <div className="min-h-[calc(100vh-3.5rem)] bg-slate-50 dark:bg-[#09090b] text-zinc-800 dark:text-zinc-200 py-10 px-4 sm:px-8 max-w-5xl mx-auto transition-colors">
+    <div className="min-h-[calc(100vh-3.5rem)] bg-slate-50 dark:bg-[#09090b] text-zinc-800 dark:text-zinc-200 py-5 px-3 sm:px-5 max-w-7xl mx-auto transition-colors">
       {/* Header */}
       <div className="mb-8 border-b border-zinc-200 dark:border-white/[0.08] pb-6 flex items-center justify-between">
         <div>

@@ -28,9 +28,10 @@ class InMemoryStore:
         self.sessions: Dict[str, dict] = {}
         self.bookmarks: Dict[str, dict] = {}       # key: f"{user_id}:{note_id}"
         self.comments: Dict[str, dict] = {}        # key: comment_id
-        self.scratchpads: Dict[str, dict] = {}     # key: f"{user_id}:{note_id}"
         self.audit_logs: List[dict] = []
         self.notifications: Dict[str, dict] = {}
+        self.annotations: Dict[str, dict] = {}
+        self.annotation_collections: Dict[str, dict] = {}
         self.quiz_attempts: Dict[str, dict] = {}   # key: f"{user_id}:{note_id}"
         self.notes: Dict[str, dict] = {}           # key: note_id
         self._fixtures_seeded: bool = False
@@ -70,6 +71,8 @@ class InMemoryStore:
                 "key_takeaways": note.get("key_takeaways", []),
                 "last_updated": note.get("last_updated", ""),
                 "approval_status": status,
+                "content_format": note.get("content_format", "legacy_json"),
+                "html_package": note.get("html_package"),
             }
             results.append(lightweight)
 
@@ -209,9 +212,12 @@ class InMemoryStore:
         with self._session_lock:
             self.sessions = {k: v for k, v in self.sessions.items() if v.get("user_id") != user_id}
         self.bookmarks = {k: v for k, v in self.bookmarks.items() if not k.startswith(f"{user_id}:")}
-        self.scratchpads = {k: v for k, v in self.scratchpads.items() if not k.startswith(f"{user_id}:")}
         self.quiz_attempts = {k: v for k, v in self.quiz_attempts.items() if not k.startswith(f"{user_id}:")}
         self.notifications = {k: v for k, v in self.notifications.items() if v.get("user_id") != user_id}
+        self.annotations = {k: v for k, v in self.annotations.items() if v.get("user_id") != user_id}
+        self.annotation_collections = {
+            k: v for k, v in self.annotation_collections.items() if v.get("user_id") != user_id
+        }
 
         # Scrub voter/reporter tracking references from all surviving comments and recompute scores
         with self._comment_lock:
@@ -719,7 +725,7 @@ class InMemoryStore:
         return self.audit_logs[:limit]
 
     # ---------------------------------------------------------------------------
-    # Notifications, Scratchpads & Quizzes
+    # Notifications & Quizzes
     # ---------------------------------------------------------------------------
     def add_notification(
         self,
@@ -765,31 +771,6 @@ class InMemoryStore:
                 n["read"] = True
                 count += 1
         return count
-
-    def get_scratchpad(self, user_id: str, note_id: str) -> Optional[dict]:
-        key = f"{user_id}:{note_id}"
-        return self.scratchpads.get(key)
-
-    def save_scratchpad(self, user_id: str, note_id: str, content: str) -> dict:
-        key = f"{user_id}:{note_id}"
-        now_dt = datetime.now(timezone.utc)
-        doc = {
-            "id": f"scratch_{uuid.uuid4().hex[:12]}",
-            "user_id": user_id,
-            "note_id": note_id,
-            "content": content,
-            "updated_at": now_dt
-        }
-        self.scratchpads[key] = doc
-        return doc
-
-    def get_scratchpad_summary(self, user_id: str) -> List[str]:
-        prefix = f"{user_id}:"
-        note_ids = []
-        for k, v in self.scratchpads.items():
-            if k.startswith(prefix) and v.get("content", "").strip():
-                note_ids.append(v["note_id"])
-        return note_ids
 
     def get_quiz_attempt(self, user_id: str, note_id: str) -> Optional[dict]:
         key = f"{user_id}:{note_id}"

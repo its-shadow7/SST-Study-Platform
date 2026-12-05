@@ -8,23 +8,24 @@ export default {
   theme: {
     extend: {
       colors: {
-        background: '#09090b', // oled-slate true foundation
-        foreground: '#e4e4e7', // text-zinc-200 off-white
+        canvas: 'var(--bg-canvas)',
+        background: 'var(--bg-canvas)',
+        foreground: 'var(--text-primary)',
         muted: {
-          DEFAULT: '#18181b', // zinc-900
-          foreground: '#a1a1aa', // text-zinc-400
+          DEFAULT: 'var(--bg-subtle)',
+          foreground: 'var(--text-muted)',
         },
         surface: {
-          DEFAULT: '#0f0f12',
-          subtle: '#141418',
-          border: 'rgba(255, 255, 255, 0.08)',
-          hover: 'rgba(255, 255, 255, 0.05)',
-          active: 'rgba(255, 255, 255, 0.10)',
+          DEFAULT: 'var(--bg-surface)',
+          subtle: 'var(--bg-subtle)',
+          border: 'var(--border-subtle)',
+          hover: 'var(--bg-hover)',
+          active: 'var(--border-strong)',
         },
         accent: {
-          DEFAULT: '#3b82f6',
-          hover: '#2563eb',
-          subtle: 'rgba(59, 130, 246, 0.12)',
+          DEFAULT: 'var(--accent-primary)',
+          hover: 'var(--accent-hover)',
+          subtle: 'var(--accent-subtle)',
         },
         brand: {
           50: '#f0f9ff',

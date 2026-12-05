@@ -96,6 +96,28 @@ class NoteQuiz(_NoteQuizBase):
     questions: List[QuizQuestion] = Field(default_factory=list, description="Quiz questions")
 
 
+class HtmlPackageVersion(BaseModel):
+    version: int = Field(..., ge=1)
+    checksum: str = Field(...)
+    storage_prefix: str = Field(...)
+    entry_file: str = Field("index.html")
+    bridge_protocol_version: int = Field(1, ge=1)
+    status: Literal["published", "archived"] = Field("published")
+    created_at: str = Field(...)
+    created_by: str = Field("")
+
+
+class HtmlPackageMetadata(BaseModel):
+    current_version: int = Field(..., ge=1)
+    storage_prefix: str = Field(...)
+    entry_file: str = Field("index.html")
+    content_checksum: str = Field(...)
+    bridge_protocol_version: int = Field(1, ge=1)
+    published_at: Optional[str] = Field(None)
+    published_by: Optional[str] = Field(None)
+    versions: List[HtmlPackageVersion] = Field(default_factory=list)
+
+
 def _normalize_note_payload(data: Any) -> Any:
     if not isinstance(data, dict):
         return data
@@ -103,6 +125,8 @@ def _normalize_note_payload(data: Any) -> Any:
     term = normalized.get("term", "")
     if "term_number" not in normalized or normalized.get("term_number") is None:
         normalized["term_number"] = extract_term_number(term)
+    if not normalized.get("content_format"):
+        normalized["content_format"] = "legacy_json"
 
     raw_quiz = normalized.get("quiz")
     if isinstance(raw_quiz, list):
@@ -130,6 +154,8 @@ class _NoteBodyBase(BaseModel):
     sections: List[NoteSection] = Field(default_factory=list, description="Lecture sections")
     last_updated: str = Field(..., description="ISO 8601 update timestamp")
     approval_status: Literal["draft", "approved"] = Field("approved", description="Publication status")
+    content_format: Literal["legacy_json", "html_package"] = Field("legacy_json")
+    html_package: Optional[HtmlPackageMetadata] = Field(default=None)
 
     @model_validator(mode="before")
     @classmethod
@@ -170,6 +196,8 @@ class NoteIndexItem(BaseModel):
     key_takeaways: List[str] = Field(default_factory=list)
     last_updated: str = Field(..., description="ISO 8601 update timestamp")
     approval_status: Literal["draft", "approved"] = Field("approved")
+    content_format: Literal["legacy_json", "html_package"] = Field("legacy_json")
+    html_package: Optional[HtmlPackageMetadata] = Field(default=None)
 
     @model_validator(mode="before")
     @classmethod
@@ -178,6 +206,8 @@ class NoteIndexItem(BaseModel):
             normalized = dict(data)
             if "term_number" not in normalized or normalized.get("term_number") is None:
                 normalized["term_number"] = extract_term_number(normalized.get("term", ""))
+            if not normalized.get("content_format"):
+                normalized["content_format"] = "legacy_json"
             return normalized
         return data
 

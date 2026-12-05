@@ -113,6 +113,19 @@ class Settings(BaseModel):
     ENABLE_SERVER_TIMING: Optional[bool] = Field(default=None)
     SERVER_TIMING_DEBUG_TOKEN: str = Field(default="")
 
+    # HTML Lecture Storage & Protected Content Delivery
+    LECTURE_STORAGE_BACKEND: Literal["local", "s3", "worker_assets"] = Field(default="local")
+    LECTURE_STORAGE_LOCAL_DIR: str = Field(default=".local_storage/lectures")
+    LECTURE_WORKER_ASSETS_DIR: str = Field(default="infra/cloudflare-worker/public")
+    LECTURE_S3_ENDPOINT: str = Field(default="")
+    LECTURE_S3_BUCKET: str = Field(default="")
+    LECTURE_S3_ACCESS_KEY_ID: str = Field(default="")
+    LECTURE_S3_SECRET_ACCESS_KEY: str = Field(default="")
+    LECTURE_S3_REGION: str = Field(default="auto")
+    CONTENT_ORIGIN: str = Field(default="http://127.0.0.1:8001")
+    CONTENT_CAPABILITY_SECRET: str = Field(default="")
+    CONTENT_CAPABILITY_TTL_SECONDS: int = Field(default=900, ge=30)
+
     @property
     def max_academic_years(self) -> int:
         return max(1, self.TOTAL_TERMS // self.TERMS_PER_YEAR)
@@ -190,6 +203,34 @@ class Settings(BaseModel):
             or origin_host in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
         ):
             missing.append("APP_ORIGIN (must be a non-localhost https:// origin in production)")
+
+        if self.LECTURE_STORAGE_BACKEND == "local":
+            missing.append("LECTURE_STORAGE_BACKEND (must be 'worker_assets' or 's3' in production)")
+        elif self.LECTURE_STORAGE_BACKEND == "s3":
+            if (
+                not self.LECTURE_S3_ENDPOINT.strip()
+                or not self.LECTURE_S3_BUCKET.strip()
+                or not self.LECTURE_S3_ACCESS_KEY_ID.strip()
+                or not self.LECTURE_S3_SECRET_ACCESS_KEY.strip()
+            ):
+                missing.append("LECTURE_S3_* (required only when LECTURE_STORAGE_BACKEND=s3)")
+
+        if len((self.CONTENT_CAPABILITY_SECRET or "").strip()) < 32:
+            missing.append("CONTENT_CAPABILITY_SECRET (min 32 chars)")
+
+        c_origin = (self.CONTENT_ORIGIN or "").strip()
+        parsed_c = urlparse(c_origin)
+        c_host = (parsed_c.hostname or "").lower()
+        app_key = (parsed_origin.scheme.lower(), origin_host, parsed_origin.port)
+        c_key = (parsed_c.scheme.lower(), c_host, parsed_c.port)
+        if (
+            not c_origin
+            or parsed_c.scheme != "https"
+            or not c_host
+            or c_host in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
+            or c_key == app_key
+        ):
+            missing.append("CONTENT_ORIGIN (must be a separate non-localhost https:// origin from APP_ORIGIN)")
         return missing
 
     @classmethod
@@ -241,6 +282,17 @@ class Settings(BaseModel):
             COOKIE_SAMESITE="strict",
             ENABLE_SERVER_TIMING=_env_opt_bool("ENABLE_SERVER_TIMING"),
             SERVER_TIMING_DEBUG_TOKEN=_env_str("SERVER_TIMING_DEBUG_TOKEN", ""),
+            LECTURE_STORAGE_BACKEND=_env_str("LECTURE_STORAGE_BACKEND", "local"),  # type: ignore[arg-type]
+            LECTURE_STORAGE_LOCAL_DIR=_env_str("LECTURE_STORAGE_LOCAL_DIR", ".local_storage/lectures"),
+            LECTURE_WORKER_ASSETS_DIR=_env_str("LECTURE_WORKER_ASSETS_DIR", "infra/cloudflare-worker/public"),
+            LECTURE_S3_ENDPOINT=_env_str("LECTURE_S3_ENDPOINT", ""),
+            LECTURE_S3_BUCKET=_env_str("LECTURE_S3_BUCKET", ""),
+            LECTURE_S3_ACCESS_KEY_ID=_env_str("LECTURE_S3_ACCESS_KEY_ID", ""),
+            LECTURE_S3_SECRET_ACCESS_KEY=_env_str("LECTURE_S3_SECRET_ACCESS_KEY", ""),
+            LECTURE_S3_REGION=_env_str("LECTURE_S3_REGION", "auto"),
+            CONTENT_ORIGIN=_env_str("CONTENT_ORIGIN", "http://127.0.0.1:8001"),
+            CONTENT_CAPABILITY_SECRET=_env_str("CONTENT_CAPABILITY_SECRET", ""),
+            CONTENT_CAPABILITY_TTL_SECONDS=_env_int("CONTENT_CAPABILITY_TTL_SECONDS", 900),
         )
 
 

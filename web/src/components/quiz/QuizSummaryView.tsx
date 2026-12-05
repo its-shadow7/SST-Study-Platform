@@ -11,6 +11,7 @@ interface QuizSummaryViewProps {
   finalScore: number;
   totalQuestions: number;
   onReviewQuestions: () => void;
+  onRetryIncorrect?: () => void;
   onOpenResetModal: () => void;
   onSwitchToNotes?: () => void;
   resetModal: React.ReactNode;
@@ -23,6 +24,7 @@ export const QuizSummaryView: React.FC<QuizSummaryViewProps> = ({
   finalScore,
   totalQuestions,
   onReviewQuestions,
+  onRetryIncorrect,
   onOpenResetModal,
   onSwitchToNotes,
   resetModal,
@@ -71,6 +73,15 @@ export const QuizSummaryView: React.FC<QuizSummaryViewProps> = ({
             <span>Review Questions</span>
             <ChevronRight className="w-4 h-4" />
           </button>
+          {onRetryIncorrect && finalScore < totalQuestions && (
+            <button
+              onClick={onRetryIncorrect}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-amber-500/15 border border-amber-500/30 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 font-semibold text-xs transition-colors"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>Retry Incorrect ({totalQuestions - finalScore})</span>
+            </button>
+          )}
           <button
             onClick={onOpenResetModal}
             className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-white/5 hover:bg-zinc-100 dark:hover:bg-white/10 text-zinc-800 dark:text-zinc-200 font-semibold text-xs transition-colors shadow-sm dark:shadow-none"

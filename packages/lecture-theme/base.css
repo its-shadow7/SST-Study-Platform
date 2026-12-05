@@ -1,0 +1,375 @@
+* {
+  box-sizing: border-box;
+}
+
+html {
+  background: transparent;
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 16px;
+  line-height: 1.75;
+  -webkit-font-smoothing: antialiased;
+}
+
+main {
+  max-width: 880px;
+  margin: 0 auto;
+  padding: 16px 20px 56px;
+}
+
+.lecture-header {
+  padding-bottom: 20px;
+  margin-bottom: 28px;
+  border-bottom: 1px solid var(--line);
+}
+
+h1,
+h2,
+h3 {
+  font-family: inherit;
+  line-height: 1.3;
+  margin: 0;
+}
+
+h1 {
+  font-size: clamp(24px, 3vw, 30px);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.lede {
+  font-size: 15.5px;
+  color: var(--ink2);
+  margin: 8px 0 0;
+}
+
+section + section {
+  margin-top: 40px;
+}
+
+h2 {
+  font-size: 20px;
+  font-weight: 650;
+  margin: 0 0 14px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.sec-num {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.sec-num::after {
+  content: ".";
+}
+
+h3 {
+  font-size: 16.5px;
+  font-weight: 600;
+  margin-top: 22px;
+  margin-bottom: 6px;
+  color: var(--ink);
+}
+
+p {
+  margin: 10px 0;
+  color: var(--ink);
+}
+
+ul,
+ol {
+  margin: 10px 0;
+  padding-left: 22px;
+}
+
+li {
+  margin: 5px 0;
+}
+
+/* Flat Table of Contents (Agenda) */
+.agenda {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 12px 16px;
+  margin-top: 16px;
+}
+
+.agenda-label {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.agenda-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 20px;
+}
+
+.agenda-list li {
+  margin: 0;
+}
+
+.agenda-list a {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  color: var(--blue);
+  text-decoration: none;
+  font-size: 14px;
+  padding: 2px 0;
+}
+
+.agenda-list a:hover {
+  text-decoration: underline;
+}
+
+.agenda-list span {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+@media (max-width: 640px) {
+  .agenda-list {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Simple left-border Note / Callout */
+.callout {
+  margin: 14px 0;
+  padding: 10px 14px;
+  border-left: 3px solid var(--blue);
+  background: var(--panel);
+  border-radius: 0 4px 4px 0;
+}
+
+.callout.warn {
+  border-left-color: var(--orange);
+}
+
+.callout.warn .callout-title {
+  color: var(--orange);
+}
+
+.callout.tip {
+  border-left-color: var(--aqua);
+}
+
+.callout.tip .callout-title {
+  color: var(--aqua);
+}
+
+.callout-title {
+  margin: 0 0 4px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--blue);
+}
+
+.callout p:last-child {
+  margin-bottom: 0;
+}
+
+/* Crisp bordered tables */
+.tablewrap {
+  overflow-x: auto;
+  margin: 14px 0;
+}
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+  min-width: 520px;
+  font-size: 14px;
+  border: 1px solid var(--line);
+}
+
+th,
+td {
+  text-align: left;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  vertical-align: top;
+}
+
+th {
+  font-weight: 600;
+  background: var(--panel);
+  color: var(--ink);
+}
+
+/* Clean flat code blocks */
+.code-card {
+  background: var(--code-bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow: hidden;
+  margin: 14px 0;
+}
+
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.code-copy {
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+
+.code-card pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 12px 14px;
+}
+
+pre {
+  background: var(--code-bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-size: 13.5px;
+  line-height: 1.6;
+  margin: 14px 0;
+}
+
+.tok-kw {
+  color: var(--tok-kw);
+  font-weight: 500;
+}
+
+.tok-bi {
+  color: var(--tok-bi);
+}
+
+.tok-fn {
+  color: var(--tok-fn);
+  font-weight: 500;
+}
+
+.tok-str {
+  color: var(--tok-str);
+}
+
+.tok-num {
+  color: var(--tok-num);
+}
+
+.tok-com {
+  color: var(--tok-com);
+  font-style: italic;
+}
+
+code {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.9em;
+}
+
+p code,
+li code,
+td code {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  padding: 0 4px;
+  border-radius: 3px;
+}
+
+.citations {
+  margin-top: 12px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* Clean static educational figures */
+figure.diagram {
+  margin: 16px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+}
+
+figure.diagram svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+figure.diagram figcaption {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  color: var(--ink2);
+}
+
+/* Bridge highlight marks */
+mark.sst-highlight {
+  color: inherit;
+  border-radius: 2px;
+  padding: 1px 2px;
+  cursor: pointer;
+}
+
+mark.sst-highlight[data-sst-hl-color="yellow"],
+mark.sst-highlight[data-sst-color="yellow"] {
+  background: rgba(250, 204, 21, 0.34);
+}
+
+mark.sst-highlight[data-sst-hl-color="blue"],
+mark.sst-highlight[data-sst-color="blue"] {
+  background: rgba(59, 130, 246, 0.28);
+}
+
+mark.sst-highlight[data-sst-hl-color="green"],
+mark.sst-highlight[data-sst-color="green"] {
+  background: rgba(34, 197, 94, 0.28);
+}
+
+mark.sst-highlight[data-sst-hl-color="pink"],
+mark.sst-highlight[data-sst-color="pink"] {
+  background: rgba(236, 72, 153, 0.28);
+}
+
+mark.sst-highlight[data-sst-has-note="true"] {
+  border-bottom: 1.5px dotted var(--ink2);
+  padding-bottom: 0.5px;
+}
+
+mark.sst-highlight.sst-highlight-flash {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}

@@ -11,6 +11,7 @@ interface QuizProgressHeaderProps {
   liveAccuracy: number;
   selectedAnswers: Record<string, string[]>;
   checkedQuestions: Record<string, boolean>;
+  flaggedQuestions?: Record<string, boolean>;
   isQuestionCorrect: (qId: string) => boolean;
   onSelectQuestion: (idx: number) => void;
   onOpenResetModal: () => void;
@@ -26,6 +27,7 @@ export const QuizProgressHeader: React.FC<QuizProgressHeaderProps> = ({
   liveAccuracy,
   selectedAnswers,
   checkedQuestions,
+  flaggedQuestions = {},
   isQuestionCorrect,
   onSelectQuestion,
   onOpenResetModal,
@@ -111,9 +113,15 @@ export const QuizProgressHeader: React.FC<QuizProgressHeaderProps> = ({
               key={q.id}
               onClick={() => onSelectQuestion(idx)}
               aria-label={`Jump to question ${idx + 1}`}
-              className={`w-7 h-7 text-xs rounded-lg border flex items-center justify-center transition-all ${dotColor} ${ringStyle}`}
+              className={`relative w-7 h-7 text-xs rounded-lg border flex items-center justify-center transition-all ${dotColor} ${ringStyle}`}
             >
               {idx + 1}
+              {flaggedQuestions[q.id] && (
+                <span
+                  aria-label={`Question ${idx + 1} flagged`}
+                  className="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-amber-500 ring-1 ring-white dark:ring-[#09090b]"
+                />
+              )}
             </button>
           );
         })}

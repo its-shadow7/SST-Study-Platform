@@ -3,25 +3,15 @@ import { useNavigate } from 'react-router-dom';
 import { NoteIndexItem } from '@/types/note';
 import { useAuth } from '@/context/AuthContext';
 import { useCurriculumConfig } from '@/services/curriculumService';
-import {
-  Layers,
-  ArrowRight,
-  Lock,
-  GraduationCap,
-  Sparkles,
-  ArrowUpDown,
-  Filter,
-  CheckCircle2,
-  Check
-} from 'lucide-react';
+import { Badge, Card } from '@/shared/ui';
+import { ArrowRight, GraduationCap, Layers, Lock, Search } from 'lucide-react';
 import { toast } from 'sonner';
 
 interface TermsPageProps {
   notes: NoteIndexItem[];
 }
 
-type OrderMode = 'standard' | 'current-year-first' | 'unlocked-first' | 'reverse';
-type YearFilter = 'all' | 'unlocked' | 1 | 2 | 3 | 4;
+type AvailabilityFilter = 'all' | 'available' | 'locked';
 
 export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
   const navigate = useNavigate();
@@ -34,16 +24,16 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
   const batchYear = user?.batch_year;
   const totalYears = Math.max(1, Math.ceil(totalTerms / termsPerYear));
 
-  const [orderMode, setOrderMode] = useState<OrderMode>('standard');
-  const [selectedFilter, setSelectedFilter] = useState<YearFilter>('all');
+  const [availability, setAvailability] = useState<AvailabilityFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
 
-  // Compute all curriculum terms dynamically from config
   const allTerms = useMemo(() => {
     return Array.from({ length: totalTerms }, (_, i) => {
       const termNumber = i + 1;
       const termName = `Term ${termNumber}`;
       const termNotes = notes.filter((n) => n.term.toLowerCase() === termName.toLowerCase());
       const subjects = Array.from(new Set(termNotes.map((n) => n.subject_code)));
+      const hasHtml = termNotes.some((n) => n.content_format === 'html_package');
       const isLocked = termNumber > maxAllowedTerm;
       const yearNumber = Math.ceil(termNumber / termsPerYear);
       const termInYear = ((termNumber - 1) % termsPerYear) + 1;
@@ -58,51 +48,46 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
         termInYear,
         notesCount: termNotes.length,
         subjects,
+        hasHtml,
         isLocked,
         isCurrentYear,
         isActiveTerm,
+        termNotes,
         firstNote: termNotes[0] || null,
       };
     });
   }, [notes, maxAllowedTerm, yearOfStudy, user?.active_term, totalTerms, termsPerYear]);
 
-  // Apply filters and dynamic ordering
-  const displayedTerms = useMemo(() => {
-    // 1. Filtering
-    let result = [...allTerms];
-    if (selectedFilter === 'unlocked') {
-      result = result.filter((t) => !t.isLocked);
-    } else if (typeof selectedFilter === 'number') {
-      result = result.filter((t) => t.yearNumber === selectedFilter);
-    }
+  const filteredTerms = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return allTerms.filter((term) => {
+      if (availability === 'available' && term.isLocked) return false;
+      if (availability === 'locked' && !term.isLocked) return false;
+      if (!q) return true;
+      return (
+        term.name.toLowerCase().includes(q) ||
+        term.subjects.some((s) => s.toLowerCase().includes(q)) ||
+        term.termNotes.some((n) => n.topic_title.toLowerCase().includes(q))
+      );
+    });
+  }, [allTerms, availability, searchQuery]);
 
-    // 2. Ordering
-    if (orderMode === 'current-year-first') {
-      result.sort((a, b) => {
-        if (a.isCurrentYear && !b.isCurrentYear) return -1;
-        if (!a.isCurrentYear && b.isCurrentYear) return 1;
-        return a.id - b.id;
-      });
-    } else if (orderMode === 'unlocked-first') {
-      result.sort((a, b) => {
-        if (!a.isLocked && b.isLocked) return -1;
-        if (a.isLocked && !b.isLocked) return 1;
-        return a.id - b.id;
-      });
-    } else if (orderMode === 'reverse') {
-      result.sort((a, b) => b.id - a.id);
-    } else {
-      result.sort((a, b) => a.id - b.id);
-    }
-
-    return result;
-  }, [allTerms, selectedFilter, orderMode]);
+  const termsByYear = useMemo(() => {
+    const groups = new Map<number, typeof filteredTerms>();
+    filteredTerms.forEach((term) => {
+      const existing = groups.get(term.yearNumber) || [];
+      existing.push(term);
+      groups.set(term.yearNumber, existing);
+    });
+    return Array.from(groups.entries()).sort((a, b) => a[0] - b[0]);
+  }, [filteredTerms]);
 
   const handleSelectTerm = (term: (typeof allTerms)[0]) => {
     if (term.isLocked) {
       toast.error(
-        `Term ${term.id} is locked. As a Year ${yearOfStudy} student${batchYear ? ` (Batch '` + String(batchYear).slice(2) + `)` : ''
-        }, you only have access to Terms 1–${maxAllowedTerm} (current & previous years).`
+        `Term ${term.id} is locked. As a Year ${yearOfStudy} student${
+          batchYear ? ` (Batch '${String(batchYear).slice(2)})` : ''
+        }, you have access to Terms 1–${maxAllowedTerm}.`
       );
       return;
     }
@@ -117,235 +102,169 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
   };
 
   return (
-    <div className="min-h-[calc(100vh-3.5rem)] bg-slate-50 dark:bg-[#09090b] text-zinc-800 dark:text-zinc-200 py-8 sm:py-10 px-4 sm:px-6 lg:px-8 max-w-[1440px] mx-auto transition-colors">
-      {/* Page Header */}
-      <div className="mb-8 border-b border-zinc-200 dark:border-white/[0.08] pb-6 flex flex-col md:flex-row md:items-end justify-between gap-6">
-        <div>
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full border border-blue-500/20 bg-blue-500/10 text-xs font-medium text-blue-600 dark:text-blue-400 mb-3">
-            <Layers className="w-3.5 h-3.5" />
-            <span>Curriculum Hub</span>
-          </div>
-          <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-zinc-900 dark:text-zinc-100">
-            Academic Terms
+    <div className="max-w-7xl mx-auto w-full px-3 sm:px-5 py-4 space-y-5">
+      {/* Header */}
+      <div className="border-b border-[var(--border-subtle)] pb-6 flex flex-col md:flex-row md:items-end justify-between gap-4">
+        <div className="space-y-2">
+          <Badge tone="accent">
+            <Layers className="w-3 h-3" />
+            <span>Curriculum</span>
+          </Badge>
+          <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--text-primary)]">
+            Courses &amp; Academic Terms
           </h1>
-          <p className="text-sm text-zinc-600 dark:text-zinc-400 mt-2 max-w-2xl leading-relaxed">
-            Browse course notes, lecture materials, and curriculum archives. The degree comprises{' '}
-            {totalYears} years with {termsPerYear} terms per academic year ({totalTerms} terms total).
+          <p className="text-sm text-[var(--text-secondary)] max-w-2xl">
+            {totalYears} academic years · {termsPerYear} terms per year ({totalTerms} terms total).
           </p>
         </div>
 
-        {/* Student Academic Standing Badge */}
         {user && (
-          <div className="p-3.5 rounded-xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-white/[0.02] shadow-sm dark:shadow-none flex items-center gap-3 shrink-0 self-start md:self-auto">
-            <div className="w-10 h-10 rounded-lg bg-blue-500/10 border border-blue-500/20 flex items-center justify-center text-blue-600 dark:text-blue-400">
-              <GraduationCap className="w-5 h-5" />
+          <Card padding="sm" className="flex items-center gap-3 self-start md:self-auto">
+            <div className="w-9 h-9 rounded-md bg-[var(--accent-subtle)] text-[var(--accent-primary)] flex items-center justify-center">
+              <GraduationCap className="w-4 h-4" />
             </div>
-            <div className="text-left text-xs">
-              <div className="font-semibold text-zinc-900 dark:text-zinc-200 flex items-center gap-1.5">
-                <span>Year {yearOfStudy} Student</span>
-                {batchYear && (
-                  <span className="text-blue-600 dark:text-blue-400 font-mono text-[11px]">
-                    (Batch '{String(batchYear).slice(2)})
-                  </span>
-                )}
+            <div className="text-xs">
+              <div className="font-medium text-[var(--text-primary)]">
+                Year {yearOfStudy}
+                {batchYear ? ` · Batch '${String(batchYear).slice(2)}` : ''}
               </div>
-              <div className="text-zinc-500 dark:text-zinc-400 text-[11px] font-mono mt-0.5">
-                Access: Terms 1–{maxAllowedTerm} • <span className="text-emerald-600 dark:text-emerald-400 font-semibold">Current: Term {user.active_term || 1}</span>
+              <div className="text-[11px] font-mono text-[var(--text-muted)]">
+                Access: Terms 1–{maxAllowedTerm} · Current: Term {user.active_term || 1}
               </div>
             </div>
-          </div>
+          </Card>
         )}
       </div>
 
-      {/* Dynamic Controls: Filter Pills & Dynamic Ordering */}
-      <div className="mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        {/* Year Filter Pills */}
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0 scrollbar-none text-xs">
-          <button
-            onClick={() => setSelectedFilter('all')}
-            className={`px-3 py-1.5 rounded-lg border font-medium transition-all shrink-0 ${selectedFilter === 'all'
-                ? 'bg-blue-600 border-blue-500 text-white shadow-sm'
-                : 'bg-white dark:bg-white/[0.03] border-zinc-200 dark:border-white/10 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/[0.06] shadow-sm dark:shadow-none'
-              }`}
-          >
-            All Terms ({totalTerms})
-          </button>
-          <button
-            onClick={() => setSelectedFilter('unlocked')}
-            className={`px-3 py-1.5 rounded-lg border font-medium transition-all shrink-0 ${selectedFilter === 'unlocked'
-                ? 'bg-blue-600 border-blue-500 text-white shadow-sm'
-                : 'bg-white dark:bg-white/[0.03] border-zinc-200 dark:border-white/10 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/[0.06] shadow-sm dark:shadow-none'
-              }`}
-          >
-            Unlocked (1–{maxAllowedTerm})
-          </button>
-          {Array.from({ length: totalYears }, (_, i) => i + 1).map((year) => (
+      {/* Filters + Search */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="inline-flex items-center gap-1 p-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-xs self-start">
+          {(
+            [
+              { id: 'all', label: `All (${allTerms.length})` },
+              { id: 'available', label: `Available (1–${maxAllowedTerm})` },
+              { id: 'locked', label: 'Locked' },
+            ] as const
+          ).map((item) => (
             <button
-              key={year}
-              onClick={() => setSelectedFilter(year as YearFilter)}
-              className={`px-3 py-1.5 rounded-lg border font-medium transition-all shrink-0 flex items-center gap-1.5 ${selectedFilter === year
-                  ? 'bg-blue-600 border-blue-500 text-white shadow-sm'
-                  : 'bg-white dark:bg-white/[0.03] border-zinc-200 dark:border-white/10 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/[0.06] shadow-sm dark:shadow-none'
-                }`}
+              key={item.id}
+              type="button"
+              onClick={() => setAvailability(item.id)}
+              className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
+                availability === item.id
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
             >
-              <span>Year {year}</span>
-              {year === yearOfStudy && (
-                <span className="w-1.5 h-1.5 rounded-full bg-blue-400" title="Your Current Year" />
-              )}
+              {item.label}
             </button>
           ))}
         </div>
 
-        {/* Dynamic Order Selector */}
-        <div className="flex items-center gap-2 self-start sm:self-auto shrink-0 text-xs">
-          <ArrowUpDown className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400" />
-          <span className="text-zinc-600 dark:text-zinc-400 font-medium">Order:</span>
-          <select
-            value={orderMode}
-            onChange={(e) => setOrderMode(e.target.value as OrderMode)}
-            className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-white/10 text-zinc-800 dark:text-zinc-200 rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:border-blue-500 cursor-pointer shadow-sm dark:shadow-none"
-          >
-            <option value="standard">Curriculum (1 → {totalTerms})</option>
-            <option value="current-year-first">My Year First (Year {yearOfStudy})</option>
-            <option value="unlocked-first">Unlocked First</option>
-            <option value="reverse">Reverse ({totalTerms} → 1)</option>
-          </select>
+        <div className="relative w-full sm:w-72">
+          <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search terms, subjects, or lectures..."
+            className="w-full h-9 pl-8 pr-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)]"
+          />
         </div>
       </div>
 
-      {/* Terms 4x4 Grid (4 cols on lg/xl, 2 cols on tablet, 1 col on mobile) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5">
-        {displayedTerms.map((term) => {
-          const hasNotes = term.notesCount > 0;
-          const isLocked = term.isLocked;
-
-          return (
-            <div
-              key={term.id}
-              onClick={() => handleSelectTerm(term)}
-              className={`group relative p-5 rounded-2xl border transition-all duration-200 flex flex-col justify-between min-h-[190px] ${isLocked
-                  ? 'border-zinc-200/60 dark:border-white/[0.04] bg-zinc-100/60 dark:bg-black/40 opacity-40 cursor-not-allowed hover:opacity-60'
-                  : term.isActiveTerm
-                    ? 'border-emerald-500/60 bg-white dark:bg-blue-500/[0.03] hover:border-emerald-500/80 hover:shadow-xl hover:shadow-emerald-500/10 cursor-pointer ring-1 ring-emerald-500/30'
-                  : term.isCurrentYear
-                    ? 'border-blue-500/40 bg-white dark:bg-blue-500/[0.03] hover:border-blue-500/60 hover:shadow-xl hover:shadow-blue-500/10 cursor-pointer ring-1 ring-blue-500/20'
-                    : hasNotes
-                      ? 'border-zinc-200 dark:border-white/10 bg-white dark:bg-white/[0.02] hover:bg-zinc-50 dark:hover:bg-white/[0.05] hover:border-zinc-300 dark:hover:border-white/20 hover:shadow-xl cursor-pointer shadow-sm dark:shadow-none'
-                      : 'border-zinc-200/60 dark:border-white/5 bg-zinc-50 dark:bg-black/20 opacity-70 hover:opacity-100 hover:border-zinc-300 dark:hover:border-white/10 cursor-pointer'
-                }`}
-            >
-              <div>
-                {/* Card Top: Year/Term Label & Lock/Notes Count */}
-                <div className="flex items-center justify-between mb-3.5">
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className={`text-[11px] font-mono font-semibold uppercase tracking-wider px-2 py-0.5 rounded border ${isLocked
-                          ? 'text-zinc-500 bg-zinc-100 dark:bg-white/[0.02] border-zinc-200 dark:border-white/5'
-                          : term.isCurrentYear || term.isActiveTerm
-                            ? 'text-blue-700 dark:text-blue-300 bg-blue-500/10 dark:bg-blue-500/20 border-blue-500/30 font-bold'
-                            : 'text-zinc-700 dark:text-zinc-300 bg-zinc-100 dark:bg-white/5 border-zinc-200 dark:border-white/10'
-                        }`}
-                    >
-                      Y{term.yearNumber} • T{term.termInYear}
-                    </span>
-
-                    {term.isActiveTerm ? (
-                      <span className="text-[10px] font-semibold tracking-wider uppercase px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300 border border-blue-500/30 font-bold">
-                        Current Term
-                      </span>
-                    ) : term.isCurrentYear && !isLocked ? (
-                      <span className="text-[10px] font-semibold tracking-wider uppercase px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20">
-                        Current Year
-                      </span>
-                    ) : null}
-                  </div>
-
-                  {isLocked ? (
-                    <span className="flex items-center gap-1 text-[11px] text-zinc-400 dark:text-zinc-500 font-mono">
-                      <Lock className="w-3 h-3 text-zinc-400 dark:text-zinc-500" />
-                      <span>Locked</span>
-                    </span>
-                  ) : (
-                    <span className="text-[11px] text-zinc-500 dark:text-zinc-400 font-mono">
-                      {term.notesCount} {term.notesCount === 1 ? 'note' : 'notes'}
-                    </span>
-                  )}
-                </div>
-
-                {/* Term Name Header */}
-                <div className="flex items-center gap-2">
-                  <h3
-                    className={`text-lg sm:text-xl font-bold tracking-tight transition-colors ${isLocked
-                        ? 'text-zinc-400 dark:text-zinc-500'
-                        : term.isCurrentYear || term.isActiveTerm
-                          ? 'text-zinc-900 dark:text-blue-100 group-hover:text-blue-600 dark:group-hover:text-white'
-                          : 'text-zinc-900 dark:text-zinc-100 group-hover:text-blue-600 dark:group-hover:text-white'
-                      }`}
-                  >
-                    {term.name}
-                  </h3>
-                  {isLocked && <Lock className="w-3.5 h-3.5 text-zinc-400 dark:text-zinc-500" />}
-                </div>
-
-                {/* Subject Badges */}
-                <div className="flex flex-wrap gap-1.5 mt-2.5">
-                  {isLocked ? (
-                    <span className="text-[11px] text-zinc-400 dark:text-zinc-500 italic">
-                      Unlocked in Year {term.yearNumber}
-                    </span>
-                  ) : term.subjects.length > 0 ? (
-                    <>
-                      {term.subjects.slice(0, 3).map((s) => (
-                        <span
-                          key={s}
-                          className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-white/5 border border-zinc-200 dark:border-white/10 text-zinc-700 dark:text-zinc-300"
-                        >
-                          {s}
-                        </span>
-                      ))}
-                      {term.subjects.length > 3 && (
-                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-white/5 border border-zinc-200 dark:border-white/10 text-zinc-500 dark:text-zinc-400">
-                          +{term.subjects.length - 3} more
-                        </span>
-                      )}
-                    </>
-                  ) : (
-                    <span className="text-[11px] text-zinc-400 dark:text-zinc-500 italic">No notes uploaded yet</span>
-                  )}
-                </div>
-              </div>
-
-              {/* Bottom Card Action */}
-              <div className="mt-4 pt-3 border-t border-zinc-100 dark:border-white/[0.06] flex items-center justify-between text-xs font-medium">
-                {isLocked ? (
-                  <span className="text-zinc-400 dark:text-zinc-500 flex items-center gap-1.5 font-mono text-[11px]">
-                    <Lock className="w-3 h-3" />
-                    <span>Future Curriculum</span>
-                  </span>
-                ) : (
-                  <>
-                    <span
-                      className={`transition-colors ${term.isCurrentYear || term.isActiveTerm
-                          ? 'text-blue-600 dark:text-blue-400 group-hover:text-blue-700 dark:group-hover:text-blue-300'
-                          : 'text-zinc-500 dark:text-zinc-400 group-hover:text-blue-600 dark:group-hover:text-blue-400'
-                        }`}
-                    >
-                      {hasNotes ? 'Explore notes' : 'View term'}
-                    </span>
-                    <ArrowRight
-                      className={`w-3.5 h-3.5 transition-all group-hover:translate-x-1 ${term.isCurrentYear || term.isActiveTerm
-                          ? 'text-blue-600 dark:text-blue-400 group-hover:text-blue-700 dark:group-hover:text-blue-300'
-                          : 'text-zinc-500 dark:text-zinc-400 group-hover:text-blue-600 dark:group-hover:text-blue-400'
-                        }`}
-                    />
-                  </>
-                )}
-              </div>
+      {/* Year Groups */}
+      <div className="space-y-8">
+        {termsByYear.map(([yearNum, yearTerms]) => (
+          <section key={yearNum} className="space-y-3" aria-labelledby={`year-${yearNum}-heading`}>
+            <div className="flex items-center gap-2">
+              <h2
+                id={`year-${yearNum}-heading`}
+                className="text-sm font-semibold text-[var(--text-primary)]"
+              >
+                Academic Year {yearNum}
+              </h2>
+              {yearNum === yearOfStudy && <Badge tone="accent">Your Year</Badge>}
             </div>
-          );
-        })}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {yearTerms.map((term) => {
+                const isLocked = term.isLocked;
+                return (
+                  <Card
+                    key={term.id}
+                    interactive={!isLocked}
+                    onClick={() => handleSelectTerm(term)}
+                    className={`flex flex-col justify-between min-h-[175px] ${
+                      isLocked
+                        ? 'opacity-55 cursor-not-allowed'
+                        : term.isActiveTerm
+                          ? 'border-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/30 cursor-pointer'
+                          : 'cursor-pointer'
+                    }`}
+                  >
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <Badge tone={term.isActiveTerm ? 'accent' : 'neutral'}>
+                          Y{term.yearNumber} · T{term.termInYear}
+                        </Badge>
+                        {term.isActiveTerm ? (
+                          <Badge tone="success">Current Term</Badge>
+                        ) : isLocked ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
+                            <Lock className="w-3 h-3" />
+                            <span>Locked</span>
+                          </span>
+                        ) : (
+                          <span className="text-[11px] font-mono text-[var(--text-muted)]">
+                            {term.notesCount} {term.notesCount === 1 ? 'lecture' : 'lectures'}
+                          </span>
+                        )}
+                      </div>
+
+                      <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                        {term.name}
+                      </h3>
+
+                      <div className="flex flex-wrap gap-1">
+                        {isLocked ? (
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            Unlocks in Year {term.yearNumber}
+                          </span>
+                        ) : term.subjects.length > 0 ? (
+                          <>
+                            {term.subjects.map((subj) => (
+                              <Badge key={subj}>{subj}</Badge>
+                            ))}
+                            {term.hasHtml && <Badge tone="accent">Interactive HTML</Badge>}
+                          </>
+                        ) : (
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            No lectures published yet
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="pt-3 mt-4 border-t border-[var(--border-subtle)] flex items-center justify-between text-xs text-[var(--text-secondary)]">
+                      <span>
+                        {isLocked
+                          ? 'Restricted'
+                          : term.notesCount > 0
+                            ? 'Open lectures'
+                            : 'View term'}
+                      </span>
+                      {!isLocked && <ArrowRight className="w-3.5 h-3.5" />}
+                    </div>
+                  </Card>
+                );
+              })}
+            </div>
+          </section>
+        ))}
       </div>
     </div>
   );
 };
+
 export default TermsPage;

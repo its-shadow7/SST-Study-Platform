@@ -118,14 +118,10 @@ def test_mongo_notes_workspace_and_profile_stats_persistence(mongo_db):
     )
     uid = user["user_id"]
 
-    # Bookmarks, scratchpads, and partial quiz attempt persistence
+    # Bookmarks and partial quiz attempt persistence
     assert repos.bookmarks.add(uid, "int-t1-pub") is True
     assert repos.bookmarks.add(uid, "int-t1-pub") is False
     assert [b["note_id"] for b in repos.bookmarks.list_for_user(uid)] == ["int-t1-pub"]
-
-    saved_pad = repos.scratchpads.upsert(uid, "int-t1-pub", "Mongo scratchpad text")
-    assert saved_pad["content"] == "Mongo scratchpad text"
-    assert repos.scratchpads.list_note_ids_for_user(uid) == ["int-t1-pub"]
 
     repos.quizzes.save_attempt(uid, "int-t1-pub", {
         "user_id": uid,

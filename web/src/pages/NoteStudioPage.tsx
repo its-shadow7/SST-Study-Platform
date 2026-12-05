@@ -6,6 +6,7 @@ import { useNoteStudio } from '@/components/studio/useNoteStudio';
 import { StudioMetadataForm } from '@/components/studio/StudioMetadataForm';
 import { StudioSectionsEditor } from '@/components/studio/StudioSectionsEditor';
 import { StudioQuizEditor } from '@/components/studio/StudioQuizEditor';
+import { StudioVersionManager } from '@/components/studio/StudioVersionManager';
 import {
   StudioFullPreview,
   StudioJsonPanel,
@@ -170,6 +171,10 @@ export const NoteStudioPage: React.FC = () => {
         {activeTab === 'editor' && (
           <div className="flex-1 flex flex-col lg:flex-row overflow-hidden">
             <div className="w-full lg:w-1/2 border-r border-zinc-200 dark:border-white/[0.08] overflow-y-auto p-4 sm:p-6 space-y-6">
+              <StudioVersionManager
+                note={note}
+                onRolledBack={() => window.location.reload()}
+              />
               <StudioMetadataForm note={note} onChange={setNote} />
               <StudioSectionsEditor
                 sections={note.sections}

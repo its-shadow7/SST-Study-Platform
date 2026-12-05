@@ -1,0 +1,159 @@
+"""S3-compatible (Cloudflare R2 / AWS S3) adapter using lightweight AWS SigV4 over `requests`."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+from datetime import datetime, timezone
+from typing import List, Optional
+from urllib.parse import quote, urlparse
+import xml.etree.ElementTree as ET
+
+import requests
+
+from api.storage.base import sanitize_storage_key
+
+
+def _sign(key: bytes, msg: str) -> bytes:
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _signing_key(secret_key: str, date_stamp: str, region: str, service: str = "s3") -> bytes:
+    k_date = _sign(("AWS4" + secret_key).encode("utf-8"), date_stamp)
+    k_region = _sign(k_date, region)
+    k_service = _sign(k_region, service)
+    return _sign(k_service, "aws4_request")
+
+
+class S3CompatibleStorage:
+    """Private S3/R2 object storage adapter using path-style SigV4 requests."""
+
+    def __init__(
+        self,
+        endpoint_url: str,
+        bucket: str,
+        access_key_id: str,
+        secret_access_key: str,
+        region: str = "auto",
+        timeout_seconds: float = 15.0,
+    ):
+        if not (endpoint_url and bucket and access_key_id and secret_access_key):
+            raise ValueError("S3CompatibleStorage requires endpoint_url, bucket, access_key_id, and secret_access_key.")
+        self._endpoint = endpoint_url.rstrip("/")
+        self._bucket = bucket.strip("/")
+        self._access_key_id = access_key_id
+        self._secret_access_key = secret_access_key
+        self._region = region or "auto"
+        self._timeout = timeout_seconds
+
+    def _request(
+        self,
+        method: str,
+        key: str = "",
+        query_params: Optional[dict] = None,
+        body: bytes = b"",
+        content_type: Optional[str] = None,
+    ) -> requests.Response:
+        clean_key = sanitize_storage_key(key) if key else ""
+        object_path = f"/{self._bucket}/{quote(clean_key, safe='/')}" if clean_key else f"/{self._bucket}"
+        url = f"{self._endpoint}{object_path}"
+        parsed = urlparse(self._endpoint)
+        host = parsed.netloc
+
+        now = datetime.now(timezone.utc)
+        amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+        date_stamp = now.strftime("%Y%m%d")
+        payload_hash = hashlib.sha256(body).hexdigest()
+
+        canonical_query = ""
+        if query_params:
+            canonical_query = "&".join(
+                f"{quote(str(k), safe='')}={quote(str(v), safe='')}"
+                for k, v in sorted(query_params.items())
+            )
+            url = f"{url}?{canonical_query}"
+
+        headers_map = {
+            "host": host,
+            "x-amz-content-sha256": payload_hash,
+            "x-amz-date": amz_date,
+        }
+        if content_type:
+            headers_map["content-type"] = content_type
+
+        signed_headers = ";".join(sorted(headers_map.keys()))
+        canonical_headers = "".join(f"{k}:{headers_map[k]}\n" for k in sorted(headers_map.keys()))
+        canonical_request = "\n".join(
+            [
+                method.upper(),
+                object_path,
+                canonical_query,
+                canonical_headers,
+                signed_headers,
+                payload_hash,
+            ]
+        )
+        credential_scope = f"{date_stamp}/{self._region}/s3/aws4_request"
+        string_to_sign = "\n".join(
+            [
+                "AWS4-HMAC-SHA256",
+                amz_date,
+                credential_scope,
+                hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+            ]
+        )
+        signing_key = _signing_key(self._secret_access_key, date_stamp, self._region)
+        signature = hmac.new(signing_key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+        auth_header = (
+            f"AWS4-HMAC-SHA256 Credential={self._access_key_id}/{credential_scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        )
+        req_headers = {
+            "x-amz-date": amz_date,
+            "x-amz-content-sha256": payload_hash,
+            "Authorization": auth_header,
+        }
+        if content_type:
+            req_headers["Content-Type"] = content_type
+
+        return requests.request(
+            method=method.upper(),
+            url=url,
+            headers=req_headers,
+            data=body if body else None,
+            timeout=self._timeout,
+        )
+
+    def put_object(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> None:
+        resp = self._request("PUT", key=key, body=data, content_type=content_type)
+        if resp.status_code not in (200, 201):
+            raise RuntimeError(f"S3 PUT {key} failed with status {resp.status_code}")
+
+    def get_object(self, key: str) -> Optional[bytes]:
+        resp = self._request("GET", key=key)
+        if resp.status_code == 404:
+            return None
+        if resp.status_code != 200:
+            raise RuntimeError(f"S3 GET {key} failed with status {resp.status_code}")
+        return resp.content
+
+    def exists(self, key: str) -> bool:
+        resp = self._request("HEAD", key=key)
+        if resp.status_code == 404:
+            return False
+        if resp.status_code != 200:
+            raise RuntimeError(f"S3 HEAD {key} failed with status {resp.status_code}")
+        return True
+
+    def list_prefix(self, prefix: str) -> List[str]:
+        clean_prefix = sanitize_storage_key(prefix.rstrip("/")) if prefix.strip("/") else ""
+        resp = self._request("GET", query_params={"list-type": "2", "prefix": clean_prefix})
+        if resp.status_code != 200:
+            raise RuntimeError(f"S3 ListObjectsV2 failed with status {resp.status_code}")
+        root = ET.fromstring(resp.content)
+        keys: List[str] = []
+        for elem in root.iter():
+            if elem.tag.endswith("Key") and elem.text:
+                keys.append(elem.text)
+        return sorted(keys)

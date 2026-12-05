@@ -16,7 +16,7 @@ import {
   fetchNotifications as fetchNotificationsApi,
   markAllNotificationsRead,
   markNotificationRead,
-} from '@/services/workspaceService';
+} from '@/services/notificationsService';
 
 export const NotificationsDropdown: React.FC = () => {
   const [isOpen, setIsOpen] = useState(false);

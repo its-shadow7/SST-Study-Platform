@@ -7,8 +7,22 @@ import { useAuth } from '@/context/AuthContext';
 import { useCurriculumConfig } from '@/services/curriculumService';
 import { Sidebar } from '@/components/Sidebar';
 import { TableOfContents, MobileTableOfContents } from '@/components/TableOfContents';
-import { RightSidebar } from '@/components/RightSidebar';
 import { MarkdownViewer } from '@/components/MarkdownViewer';
+import {
+  IsolatedLectureFrame,
+  IsolatedLectureFrameHandle,
+} from '@/features/lecture-bridge/IsolatedLectureFrame';
+import { AnnotationAnchor, BridgeRect, HighlightColor, LectureOutlineItem } from '@sst/lecture-bridge';
+import {
+  AnnotationCollection,
+  AnnotationItem,
+  createAnnotation,
+  deleteAnnotation,
+  fetchAnnotationCollections,
+  fetchLectureAnnotations,
+  updateAnnotation,
+} from '@/features/annotations/annotationsService';
+import { SelectionToolbar } from '@/features/annotations/SelectionToolbar';
 import { NoteSkeleton } from '@/components/NoteSkeleton';
 import { CommentSection } from '@/components/CommentSection';
 import { QuizSection } from '@/components/QuizSection';
@@ -25,12 +39,14 @@ import {
   AlertTriangle,
   RotateCcw,
   HelpCircle,
+  ArrowLeft,
   ArrowRight,
   AlignJustify,
   AlignLeft,
   FileEdit,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { recordRecentLecture } from '@/shared/lib/recentLectures';
 
 interface ReaderPageProps {
   notesIndex: NoteIndexItem[];
@@ -66,6 +82,15 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
   };
 
   const [currentNote, setCurrentNote] = useState<Note | null>(null);
+  const [htmlOutline, setHtmlOutline] = useState<LectureOutlineItem[]>([]);
+  const isolatedFrameRef = useRef<IsolatedLectureFrameHandle | null>(null);
+  const [annotations, setAnnotations] = useState<AnnotationItem[]>([]);
+  const [collections, setCollections] = useState<AnnotationCollection[]>([]);
+  const [pendingSelection, setPendingSelection] = useState<AnnotationAnchor | null>(null);
+  const [editingAnnotation, setEditingAnnotation] = useState<AnnotationItem | null>(null);
+  const [toolbarRect, setToolbarRect] = useState<BridgeRect | null>(null);
+  const hoverCloseTimerRef = useRef<number | null>(null);
+  const isToolbarLockedRef = useRef<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const activeRequestIdRef = useRef<number>(0);
@@ -79,9 +104,175 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
     localStorage.setItem('sst_reader_density', density);
   }, [density]);
 
+  // Keyboard shortcut: 'f' toggles Focus/Zen mode
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key.toLowerCase() === 'f') {
+        setIsZenMode((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
   const { isBookmarked, toggleBookmark } = useBookmarks();
   const { user } = useAuth();
   const { total_terms: totalTerms } = useCurriculumConfig();
+
+  useEffect(() => {
+    if (user?.user_id && currentNote?.note_id) {
+      recordRecentLecture(user.user_id, currentNote);
+    }
+  }, [user?.user_id, currentNote]);
+
+  const cancelHoverClose = () => {
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  };
+
+  const scheduleHoverClose = () => {
+    if (isToolbarLockedRef.current) return;
+    cancelHoverClose();
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      if (!isToolbarLockedRef.current) {
+        setEditingAnnotation(null);
+        setToolbarRect(null);
+      }
+      hoverCloseTimerRef.current = null;
+    }, 260);
+  };
+
+  useEffect(() => {
+    return () => cancelHoverClose();
+  }, []);
+
+  // Load lecture annotations & user collections when viewing an HTML lecture
+  useEffect(() => {
+    if (!user?.user_id || !currentNote?.note_id || currentNote.content_format !== 'html_package') {
+      setAnnotations([]);
+      setCollections([]);
+      setPendingSelection(null);
+      setEditingAnnotation(null);
+      setToolbarRect(null);
+      isToolbarLockedRef.current = false;
+      return;
+    }
+    let active = true;
+    fetchLectureAnnotations(currentNote.note_id)
+      .then((res) => {
+        if (!active) return;
+        setAnnotations(res.items || []);
+      })
+      .catch(() => {
+        if (active) setAnnotations([]);
+      });
+    fetchAnnotationCollections()
+      .then((res) => {
+        if (!active) return;
+        setCollections(res.collections || []);
+      })
+      .catch(() => {
+        if (active) setCollections([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [user?.user_id, currentNote?.note_id, currentNote?.content_format]);
+
+  // Sync annotations into the isolated lecture frame whenever outline or annotations update
+  useEffect(() => {
+    if (currentNote?.content_format !== 'html_package') return;
+    const payload = annotations.map((a) => ({
+      annotationId: a.id,
+      sectionId: a.section_id,
+      blockId: a.block_id,
+      selectedText: a.selected_text,
+      prefix: a.prefix,
+      suffix: a.suffix,
+      startOffset: a.start_offset,
+      endOffset: a.end_offset,
+      color: a.color,
+      hasNote: Boolean(a.note?.trim()),
+    }));
+    isolatedFrameRef.current?.restoreHighlights(payload);
+
+    const targetAnnotationId = searchParams.get('annotationId');
+    if (targetAnnotationId) {
+      isolatedFrameRef.current?.jumpToAnnotation(targetAnnotationId);
+    }
+  }, [annotations, htmlOutline, currentNote?.content_format, searchParams]);
+
+  const handleCreateAnnotation = async (
+    color: HighlightColor,
+    noteText: string,
+    extra?: { tags?: string[]; collection_id?: string | null }
+  ) => {
+    if (!currentNote || !pendingSelection) return;
+    try {
+      const created = await createAnnotation({
+        lecture_id: currentNote.note_id,
+        source_type: 'html_package',
+        section_id: pendingSelection.sectionId,
+        block_id: pendingSelection.blockId,
+        selected_text: pendingSelection.selectedText,
+        prefix: pendingSelection.prefix,
+        suffix: pendingSelection.suffix,
+        start_offset: pendingSelection.startOffset,
+        end_offset: pendingSelection.endOffset,
+        content_version: currentNote.html_package?.current_version || 1,
+        color,
+        note: noteText,
+        tags: extra?.tags || [],
+        collection_id: extra?.collection_id ?? null,
+      });
+      setAnnotations((prev) => [...prev, created]);
+      setPendingSelection(null);
+      setToolbarRect(null);
+      isToolbarLockedRef.current = false;
+      toast.success('Highlight saved');
+    } catch {
+      toast.error('Could not save highlight.');
+    }
+  };
+
+  const handleUpdateAnnotation = async (
+    annotationId: string,
+    updates: { color: HighlightColor; note: string; tags: string[]; collection_id?: string | null }
+  ) => {
+    try {
+      const updated = await updateAnnotation(annotationId, updates);
+      setAnnotations((prev) => prev.map((a) => (a.id === annotationId ? updated : a)));
+      setEditingAnnotation(null);
+      setToolbarRect(null);
+      isToolbarLockedRef.current = false;
+      toast.success('Annotation updated');
+    } catch {
+      toast.error('Could not update annotation.');
+    }
+  };
+
+  const handleDeleteAnnotation = async (annotationId: string) => {
+    try {
+      await deleteAnnotation(annotationId);
+      setAnnotations((prev) => prev.filter((a) => a.id !== annotationId));
+      if (editingAnnotation?.id === annotationId) {
+        setEditingAnnotation(null);
+      }
+      toast.success('Annotation deleted');
+    } catch {
+      toast.error('Could not delete annotation.');
+    }
+  };
 
   const isPrivileged = user?.role === 'admin' || user?.role === 'moderator' || user?.is_special;
   const maxAllowedTerm = isPrivileged ? totalTerms : (user?.max_allowed_term ?? totalTerms);
@@ -224,7 +415,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
       />
 
       {/* 2. Center Island: Reading Workspace */}
-      <main className="flex-1 min-w-0 flex flex-col items-center px-4 sm:px-8 py-8 overflow-y-auto">
+      <main className="flex-1 min-w-0 flex flex-col items-center px-3 sm:px-5 py-4 overflow-y-auto">
         {/* Zen Mode un-collapse button (when collapsed on desktop) */}
         {isZenMode && (
           <button
@@ -237,19 +428,19 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
           </button>
         )}
 
-        <div className="w-full max-w-reader">
+        <div className="w-full max-w-[1280px]">
           {isTermLocked ? (
             <div className="py-24 text-center space-y-4">
               <div className="w-14 h-14 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center mx-auto text-amber-400 shadow-inner">
                 <Lock className="w-7 h-7" />
               </div>
-              <h2 className="text-2xl font-bold text-zinc-100">
+              <h2 className="text-2xl font-bold text-zinc-900 dark:text-zinc-100">
                 Access Restricted: {currentTermFormatted}
               </h2>
-              <p className="text-sm text-zinc-400 max-w-md mx-auto leading-relaxed">
+              <p className="text-sm text-zinc-600 dark:text-zinc-400 max-w-md mx-auto leading-relaxed">
                 This term is outside your current academic year (Year {user?.year_of_study || 1}
                 {user?.batch_year ? `, Batch '${String(user.batch_year).slice(2)}` : ''}).
-                You can only access terms in your current and previous years (up to <span className="text-zinc-200 font-semibold">Term {maxAllowedTerm}</span>).
+                You can only access terms in your current and previous years (up to <span className="text-zinc-900 dark:text-zinc-200 font-semibold">Term {maxAllowedTerm}</span>).
               </p>
               <div className="pt-2">
                 <button
@@ -267,10 +458,10 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
               <div className="w-12 h-12 rounded-xl bg-rose-500/10 border border-rose-500/20 flex items-center justify-center mx-auto text-rose-400">
                 <AlertTriangle className="w-6 h-6" />
               </div>
-              <h2 className="text-xl font-bold text-zinc-100">
+              <h2 className="text-xl font-bold text-zinc-900 dark:text-zinc-100">
                 Unable to Load Lecture Note
               </h2>
-              <p className="text-sm text-zinc-400 max-w-md mx-auto leading-relaxed">
+              <p className="text-sm text-zinc-600 dark:text-zinc-400 max-w-md mx-auto leading-relaxed">
                 {loadError}
               </p>
               <div className="flex items-center justify-center gap-3 pt-2">
@@ -283,7 +474,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
                 </button>
                 <button
                   onClick={() => navigate('/terms')}
-                  className="px-4 py-2 rounded-lg bg-white/5 border border-white/10 hover:bg-white/10 text-xs font-medium text-zinc-300 transition-colors"
+                  className="px-4 py-2 rounded-lg bg-zinc-100 dark:bg-white/5 border border-zinc-200 dark:border-white/10 hover:bg-zinc-200 dark:hover:bg-white/10 text-xs font-medium text-zinc-700 dark:text-zinc-300 transition-colors"
                 >
                   Browse Terms
                 </button>
@@ -291,14 +482,14 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
             </div>
           ) : !currentNote ? (
             <div className="py-24 text-center space-y-5">
-              <div className="w-14 h-14 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center mx-auto text-zinc-300 shadow-inner">
+              <div className="w-14 h-14 rounded-2xl bg-zinc-100 dark:bg-white/5 border border-zinc-200 dark:border-white/10 flex items-center justify-center mx-auto text-zinc-500 dark:text-zinc-300 shadow-inner">
                 <BookOpen className="w-7 h-7" />
               </div>
               <div className="space-y-1.5">
-                <h2 className="text-xl font-bold text-zinc-100">
+                <h2 className="text-xl font-bold text-zinc-900 dark:text-zinc-100">
                   {noteId && noteId !== 'index' ? 'Note Not Found' : `${currentTermFormatted} Curriculum`}
                 </h2>
-                <p className="text-sm text-zinc-400 max-w-md mx-auto leading-relaxed">
+                <p className="text-sm text-zinc-600 dark:text-zinc-400 max-w-md mx-auto leading-relaxed">
                   {noteId && noteId !== 'index'
                     ? `The requested note ID "${noteId}" is not available in ${currentTermFormatted}.`
                     : `No approved lecture notes are currently published for ${currentTermFormatted}. Select an active term below to start studying.`}
@@ -357,12 +548,12 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
                     onSwitchToNotes={() => handleTabChange('notes')}
                   />
                 ) : (
-                  <div className="py-16 text-center space-y-4 border border-white/[0.06] rounded-2xl bg-white/[0.02]">
-                    <div className="w-12 h-12 rounded-xl bg-purple-500/10 border border-purple-500/20 flex items-center justify-center mx-auto text-purple-400">
+                  <div className="py-16 text-center space-y-4 border border-[var(--border-subtle)] rounded-2xl bg-[var(--bg-surface)]">
+                    <div className="w-12 h-12 rounded-xl bg-purple-500/10 border border-purple-500/20 flex items-center justify-center mx-auto text-purple-600 dark:text-purple-400">
                       <HelpCircle className="w-6 h-6" />
                     </div>
-                    <h3 className="text-lg font-bold text-zinc-100">Topic Quiz Coming Soon</h3>
-                    <p className="text-sm text-zinc-400 max-w-md mx-auto">
+                    <h3 className="text-lg font-bold text-zinc-900 dark:text-zinc-100">Topic Quiz Coming Soon</h3>
+                    <p className="text-sm text-zinc-600 dark:text-zinc-400 max-w-md mx-auto">
                       Practice questions for this lecture are currently being reviewed.
                     </p>
                     <button
@@ -379,6 +570,67 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
               {activeTab === 'notes' && (
                 <>
                   {/* Note Header Metadata & Badges */}
+                  {currentNote.content_format === 'html_package' ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[var(--border-subtle)]">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="px-2 py-0.5 rounded-md font-mono font-bold bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20">
+                          {currentNote.subject_code}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-white/5 text-zinc-700 dark:text-zinc-300 border border-zinc-200 dark:border-white/10 font-mono">
+                          {currentNote.term}
+                        </span>
+                        {currentNote.last_updated && (
+                          <span className="hidden sm:inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400 font-mono pl-1">
+                            <Calendar className="w-3.5 h-3.5 text-zinc-400" />
+                            <span>{currentNote.last_updated.slice(0, 10)}</span>
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => toggleBookmark(currentNote.note_id, currentNote.topic_title)}
+                          className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium transition-all ${bookmarked
+                            ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500/20'
+                            : 'border-zinc-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-zinc-50 dark:hover:bg-white/10 text-zinc-700 dark:text-zinc-300'
+                            }`}
+                        >
+                          <BookmarkIcon
+                            className={`w-3.5 h-3.5 ${bookmarked ? 'fill-amber-500 dark:fill-amber-400 text-amber-500 dark:text-amber-400' : ''}`}
+                          />
+                          <span>{bookmarked ? 'Bookmarked' : 'Bookmark'}</span>
+                        </button>
+
+                        {(user?.role === 'admin' || user?.role === 'moderator') && (
+                          <button
+                            onClick={() => navigate(`/studio/${currentNote.note_id}`)}
+                            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-zinc-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-zinc-50 dark:hover:bg-white/10 text-xs font-medium text-zinc-700 dark:text-zinc-300 transition-colors"
+                            title="Edit this lecture in Note Studio"
+                          >
+                            <FileEdit className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400" />
+                            <span>Edit Lecture</span>
+                          </button>
+                        )}
+
+                        <button
+                          onClick={handleCopyLink}
+                          className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-zinc-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-zinc-50 dark:hover:bg-white/10 text-xs text-zinc-700 dark:text-zinc-300 transition-colors"
+                          title="Copy link to note"
+                        >
+                          {linkCopied ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                              <span className="text-emerald-600 dark:text-emerald-400">Copied!</span>
+                            </>
+                          ) : (
+                            <>
+                              <Share2 className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400" />
+                              <span>Share</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
                   <div className="space-y-4 border-b border-zinc-200 dark:border-white/[0.08] pb-6">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <span className="px-2.5 py-0.5 rounded-md font-mono font-bold bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20">
@@ -387,16 +639,12 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
                       <span className="px-2.5 py-0.5 rounded-md bg-zinc-100 dark:bg-white/5 text-zinc-700 dark:text-zinc-300 border border-zinc-200 dark:border-white/10 font-mono">
                         {currentNote.term}
                       </span>
-                      <span className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 font-medium">
-                        <CheckCircle className="w-3.5 h-3.5" />
-                        <span>Reviewed & Approved</span>
-                      </span>
                     </div>
 
                     <h1
                       className={`${
                         density === 'compact' ? 'text-2xl sm:text-3xl' : 'text-3xl sm:text-4xl'
-                      } font-bold tracking-tight text-zinc-900 dark:text-zinc-100 transition-all`}
+                      } font-semibold tracking-tight leading-snug pt-1 text-zinc-900 dark:text-zinc-100 transition-all`}
                     >
                       {currentNote.topic_title}
                     </h1>
@@ -509,45 +757,86 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
                       </div>
                     )}
                   </div>
+                  )}
 
-                  {/* Note Content Sections */}
-                  <div className={density === 'compact' ? 'space-y-6' : 'space-y-12'}>
-                    {currentNote.sections.map((section, idx) => (
-                      <section
-                        key={section.section_id}
-                        id={section.section_id}
-                        className="scroll-mt-20 pt-2"
-                      >
-                        <h2
-                          className={`${
-                            density === 'compact'
-                              ? 'text-xl font-bold mb-3 pb-1.5'
-                              : 'text-2xl font-bold mb-4 pb-2'
-                          } tracking-tight text-zinc-900 dark:text-zinc-100 border-b border-zinc-200 dark:border-white/[0.08] flex items-center gap-3 transition-all`}
+                  {/* Note Content: Isolated HTML Package or Legacy Markdown */}
+                  {currentNote.content_format === 'html_package' ? (
+                    <IsolatedLectureFrame
+                      ref={isolatedFrameRef}
+                      noteId={currentNote.note_id}
+                      title={currentNote.topic_title}
+                      version={currentNote.html_package?.current_version}
+                      onOutlineChange={setHtmlOutline}
+                      onSelection={(anchor, rect) => {
+                        cancelHoverClose();
+                        isToolbarLockedRef.current = true;
+                        setEditingAnnotation(null);
+                        setPendingSelection(anchor);
+                        setToolbarRect(rect);
+                      }}
+                      onHighlightClick={(annId, rect) => {
+                        const found = annotations.find((a) => a.id === annId) || null;
+                        if (found) {
+                          cancelHoverClose();
+                          isToolbarLockedRef.current = true;
+                          setPendingSelection(null);
+                          setEditingAnnotation(found);
+                          setToolbarRect(rect);
+                        }
+                      }}
+                      onHighlightHover={(annId, rect) => {
+                        cancelHoverClose();
+                        if (pendingSelection) return;
+                        const found = annotations.find((a) => a.id === annId) || null;
+                        if (found) {
+                          isToolbarLockedRef.current = false;
+                          setEditingAnnotation(found);
+                          setToolbarRect(rect);
+                        }
+                      }}
+                      onHighlightHoverEnd={() => {
+                        scheduleHoverClose();
+                      }}
+                    />
+                  ) : (
+                    <div className={density === 'compact' ? 'space-y-6' : 'space-y-12'}>
+                      {currentNote.sections.map((section, idx) => (
+                        <section
+                          key={section.section_id}
+                          id={section.section_id}
+                          className="scroll-mt-20 pt-2"
                         >
-                          <span className="text-xs font-mono text-blue-600 dark:text-blue-400 bg-blue-500/10 px-2 py-0.5 rounded border border-blue-500/20">
-                            {String(idx + 1).padStart(2, '0')}
-                          </span>
-                          <span>{section.heading}</span>
-                        </h2>
-
-                        {/* Section Markdown Body */}
-                        <MarkdownViewer content={section.body} isCompact={density === 'compact'} />
-
-                        {/* Citations / References if any */}
-                        {section.citations && section.citations.length > 0 && (
-                          <div
+                          <h2
                             className={`${
-                              density === 'compact' ? 'mt-3 pt-2' : 'mt-4 pt-3'
-                            } border-t border-zinc-200 dark:border-white/[0.04] text-xs text-zinc-500`}
+                              density === 'compact'
+                                ? 'text-xl font-bold mb-3 pb-1.5'
+                                : 'text-2xl font-bold mb-4 pb-2'
+                            } tracking-tight text-zinc-900 dark:text-zinc-100 border-b border-zinc-200 dark:border-white/[0.08] flex items-center gap-3 transition-all`}
                           >
-                            <span className="font-semibold text-zinc-700 dark:text-zinc-400 mr-2">Citations:</span>
-                            {section.citations.join('; ')}
-                          </div>
-                        )}
-                      </section>
-                    ))}
-                  </div>
+                            <span className="text-xs font-mono text-blue-600 dark:text-blue-400 bg-blue-500/10 px-2 py-0.5 rounded border border-blue-500/20">
+                              {String(idx + 1).padStart(2, '0')}
+                            </span>
+                            <span>{section.heading}</span>
+                          </h2>
+
+                          {/* Section Markdown Body */}
+                          <MarkdownViewer content={section.body} isCompact={density === 'compact'} />
+
+                          {/* Citations / References if any */}
+                          {section.citations && section.citations.length > 0 && (
+                            <div
+                              className={`${
+                                density === 'compact' ? 'mt-3 pt-2' : 'mt-4 pt-3'
+                              } border-t border-zinc-200 dark:border-white/[0.04] text-xs text-zinc-500`}
+                            >
+                              <span className="font-semibold text-zinc-700 dark:text-zinc-400 mr-2">Citations:</span>
+                              {section.citations.join('; ')}
+                            </div>
+                          )}
+                        </section>
+                      ))}
+                    </div>
+                  )}
 
                   {/* Key Takeaways Bottom Card */}
                   {currentNote.key_takeaways && currentNote.key_takeaways.length > 0 && (
@@ -571,8 +860,68 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
                     </div>
                   )}
 
+                  {/* Previous / Next Lecture Navigation */}
+                  {(() => {
+                    const siblingNotes = notesIndex.filter(
+                      (n) =>
+                        n.term.toLowerCase() === currentNote.term.toLowerCase() &&
+                        n.subject_code.toLowerCase() === currentNote.subject_code.toLowerCase()
+                    );
+                    const idx = siblingNotes.findIndex((n) => n.note_id === currentNote.note_id);
+                    const prevNote = idx > 0 ? siblingNotes[idx - 1] : null;
+                    const nextNote =
+                      idx >= 0 && idx < siblingNotes.length - 1 ? siblingNotes[idx + 1] : null;
+
+                    if (!prevNote && !nextNote) return null;
+
+                    const toPath = (n: NoteIndexItem) =>
+                      `/term/${n.term.toLowerCase().replace(/\s+/g, '-')}/${n.subject_code.toLowerCase()}/${n.note_id}`;
+
+                    return (
+                      <nav
+                        aria-label="Lecture pagination"
+                        className="pt-6 mt-6 border-t border-[var(--border-subtle)] grid grid-cols-1 sm:grid-cols-2 gap-3"
+                      >
+                        {prevNote ? (
+                          <button
+                            type="button"
+                            onClick={() => navigate(toPath(prevNote))}
+                            className="flex items-center gap-3 p-3.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] text-left transition-colors"
+                          >
+                            <ArrowLeft className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-mono text-[var(--text-muted)]">Previous</div>
+                              <div className="text-xs font-medium text-[var(--text-primary)] truncate">
+                                {prevNote.topic_title}
+                              </div>
+                            </div>
+                          </button>
+                        ) : (
+                          <div />
+                        )}
+                        {nextNote && (
+                          <button
+                            type="button"
+                            onClick={() => navigate(toPath(nextNote))}
+                            className="flex items-center justify-end gap-3 p-3.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] text-right transition-colors"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-mono text-[var(--text-muted)]">Next</div>
+                              <div className="text-xs font-medium text-[var(--text-primary)] truncate">
+                                {nextNote.topic_title}
+                              </div>
+                            </div>
+                            <ArrowRight className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+                          </button>
+                        )}
+                      </nav>
+                    );
+                  })()}
+
                   {/* Real-Time Comment Section */}
-                  <CommentSection noteId={currentNote.note_id} />
+                  <div id="discussions">
+                    <CommentSection noteId={currentNote.note_id} />
+                  </div>
                 </>
               )}
             </article>
@@ -580,9 +929,35 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
         </div>
       </main>
 
-      {/* 3. Right Island: On This Page TOC & Student Scratchpad (visible only in Notes mode) */}
-      {currentNote && currentNote.sections && activeTab === 'notes' && (
-        <RightSidebar noteId={currentNote.note_id} sections={currentNote.sections} />
+      {/* Contextual Selection / Edit Annotation Toolbar */}
+      {(pendingSelection || editingAnnotation) && (
+        <SelectionToolbar
+          mode={editingAnnotation ? 'edit' : 'create'}
+          selectedText={
+            editingAnnotation
+              ? editingAnnotation.selected_text
+              : pendingSelection?.selectedText || ''
+          }
+          initialAnnotation={editingAnnotation}
+          collections={collections}
+          anchorRect={toolbarRect}
+          onMouseEnter={cancelHoverClose}
+          onMouseLeave={scheduleHoverClose}
+          onInteract={() => {
+            cancelHoverClose();
+            isToolbarLockedRef.current = true;
+          }}
+          onCreate={handleCreateAnnotation}
+          onUpdate={handleUpdateAnnotation}
+          onDelete={handleDeleteAnnotation}
+          onClose={() => {
+            cancelHoverClose();
+            isToolbarLockedRef.current = false;
+            setPendingSelection(null);
+            setEditingAnnotation(null);
+            setToolbarRect(null);
+          }}
+        />
       )}
     </div>
   );

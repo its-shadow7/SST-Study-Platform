@@ -1,15 +1,12 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { api } from '@/services/apiClient';
-import { RightSidebar } from '@/components/RightSidebar';
-import { Scratchpad } from '@/components/Scratchpad';
 import { ReaderPage } from '@/pages/ReaderPage';
 import { CommentSection } from '@/components/CommentSection';
 import { QuizSection } from '@/components/QuizSection';
 import * as notesService from '@/services/notesService';
-import * as workspaceService from '@/services/workspaceService';
 import { BookmarkProvider } from '@/context/BookmarkContext';
 
 vi.mock('sonner', () => ({
@@ -56,120 +53,9 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-describe('Priority 1 Engineering Reliability Fixes (1B - 1E)', () => {
+describe('Priority 1 Engineering Reliability Fixes (1C - 1E)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
-    workspaceService.setWorkspaceCacheScope('student-1');
-    workspaceService.invalidateScratchpadSummaryCache();
-  });
-
-  // 1B: Scratchpad lifecycle and race conditions
-  it('uses summary indicator on TOC tab, fetches scratchpad only when opened, and avoids refetches on parent rerender', async () => {
-    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
-      if (url === '/api/scratchpads/summary') return { note_ids: ['note-a'] };
-      if (url === '/api/notes/note-a/scratchpad') {
-        return { id: 'sp-a', user_id: 'student-1', note_id: 'note-a', content: 'Server Note A' };
-      }
-      return {};
-    });
-
-    const { rerender } = render(
-      <RightSidebar
-        noteId="note-a"
-        sections={[{ section_id: 's1', heading: 'Intro', body: 'Body', citations: [] }]}
-      />
-    );
-
-    await waitFor(() =>
-      expect(getSpy).toHaveBeenCalledWith('/api/scratchpads/summary')
-    );
-    // Opening on TOC tab must NOT fetch full scratchpad document
-    expect(getSpy).not.toHaveBeenCalledWith('/api/notes/note-a/scratchpad');
-
-    // Open My Notes -> now fetches full scratchpad once
-    fireEvent.click(screen.getByRole('button', { name: /My Notes/i }));
-    await waitFor(() =>
-      expect(getSpy).toHaveBeenCalledWith('/api/notes/note-a/scratchpad')
-    );
-    expect(await screen.findByDisplayValue('Server Note A')).toBeTruthy();
-
-    // Parent rerender with new sections prop must NOT re-fetch scratchpad
-    const callsBeforeRerender = getSpy.mock.calls.filter(
-      ([u]) => u === '/api/notes/note-a/scratchpad'
-    ).length;
-    rerender(
-      <RightSidebar
-        noteId="note-a"
-        sections={[{ section_id: 's1', heading: 'Intro Updated', body: 'Body', citations: [] }]}
-      />
-    );
-    expect(
-      getSpy.mock.calls.filter(([u]) => u === '/api/notes/note-a/scratchpad').length
-    ).toBe(callsBeforeRerender);
-  });
-
-  it('preserves pending scratchpad edits across parent rerenders, flushes on note switch, and flushes on unmount', async () => {
-    const noteAGet = deferred<any>();
-    const putSpy = vi.spyOn(api, 'put').mockResolvedValue({
-      id: 'sp-1',
-      user_id: 'student-1',
-      note_id: 'note-a',
-      content: 'My unsaved edit',
-    });
-    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
-      if (url === '/api/notes/note-a/scratchpad') return noteAGet.promise;
-      if (url === '/api/notes/note-b/scratchpad') {
-        return { id: 'sp-b', user_id: 'student-1', note_id: 'note-b', content: 'Loaded Note B' };
-      }
-      return {};
-    });
-
-    const Wrapper: React.FC<{ initialNoteId: string }> = ({ initialNoteId }) => {
-      const [currId, setCurrId] = useState(initialNoteId);
-      const [tick, setTick] = useState(0);
-      return (
-        <div>
-          <button type="button" onClick={() => setTick((t) => t + 1)}>
-            Rerender Parent {tick}
-          </button>
-          <button type="button" onClick={() => setCurrId('note-b')}>
-            Switch To B
-          </button>
-          <Scratchpad noteId={currId} onHasNotesChange={() => {}} />
-        </div>
-      );
-    };
-
-    const { unmount } = render(<Wrapper initialNoteId="note-a" />);
-    await waitFor(() => expect(getSpy).toHaveBeenCalledWith('/api/notes/note-a/scratchpad'));
-
-    await act(async () => {
-      noteAGet.resolve({ id: 'sp-a', user_id: 'student-1', note_id: 'note-a', content: 'Initial' });
-    });
-    const textarea = await screen.findByPlaceholderText(/Paste or write notes/i);
-    fireEvent.change(textarea, { target: { value: 'First edit' } });
-
-    // Trigger parent rerender during pending debounced save -> must NOT re-fetch or lose edit
-    fireEvent.click(screen.getByText(/Rerender Parent/i));
-    expect(getSpy).toHaveBeenCalledTimes(1);
-    expect(screen.getByDisplayValue('First edit')).toBeTruthy();
-
-    // Switch notes while save is pending -> pending save for note-a must flush immediately
-    fireEvent.click(screen.getByText('Switch To B'));
-    await waitFor(() =>
-      expect(putSpy).toHaveBeenCalledWith('/api/notes/note-a/scratchpad', {
-        content: 'First edit',
-      })
-    );
-    expect(await screen.findByDisplayValue('Loaded Note B')).toBeTruthy();
-
-    // Edit note-b and unmount -> pending save for note-b flushes on unmount
-    const textareaB = screen.getByPlaceholderText(/Paste or write notes/i);
-    fireEvent.change(textareaB, { target: { value: 'Unsaved B edit' } });
-    unmount();
-    expect(putSpy).toHaveBeenCalledWith('/api/notes/note-b/scratchpad', {
-      content: 'Unsaved B edit',
-    });
   });
 
   // 1C: Reader stale-response race
@@ -184,7 +70,6 @@ describe('Priority 1 Engineering Reliability Fixes (1B - 1E)', () => {
     });
     vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
       if (url === '/api/bookmarks') return { bookmarks: [] };
-      if (url === '/api/scratchpads/summary') return { note_ids: [] };
       return { comments: [], total: 0, has_more: false, next_cursor: null };
     });
 

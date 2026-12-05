@@ -1,0 +1,8 @@
+{
+  "note_id": "{{LECTURE_ID}}",
+  "title": "{{LECTURE_TITLE}}",
+  "subject_code": "{{SUBJECT_CODE}}",
+  "term": "{{TERM}}",
+  "bridge_protocol_version": 1,
+  "tags": ["interactive"]
+}

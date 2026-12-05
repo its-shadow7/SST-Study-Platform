@@ -144,7 +144,7 @@ export const SettingsPage: React.FC = () => {
     .toUpperCase();
 
   return (
-    <div className="min-h-[calc(100vh-3.5rem)] bg-slate-50 dark:bg-[#09090b] text-zinc-800 dark:text-zinc-200 py-10 px-4 sm:px-8 max-w-3xl mx-auto space-y-8 transition-colors">
+    <div className="min-h-[calc(100vh-3.5rem)] bg-slate-50 dark:bg-[#09090b] text-zinc-800 dark:text-zinc-200 py-5 px-3 sm:px-5 max-w-4xl mx-auto space-y-5 transition-colors">
       {/* Header */}
       <div className="border-b border-zinc-200 dark:border-white/[0.08] pb-6">
         <div className="flex items-center gap-2.5 mb-2">

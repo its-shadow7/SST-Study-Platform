@@ -20,8 +20,8 @@ class UsersRepository(Protocol):
     def update_profile(self, user_id: str, updates: Dict[str, Any]) -> dict: ...
     def delete_cascade(self, user_id: str, raw_id: Any = None) -> None:
         """
-        Deletes private user data (user, sessions, bookmarks, scratchpads, quizzes,
-        notifications), scrubs user references from comment votes/reports/audit logs,
+        Deletes private user data (user, sessions, bookmarks, quizzes, notifications),
+        scrubs user references from comment votes/reports/audit logs,
         deletes leaf comments, and redacts/anonymizes comments that still anchor replies.
         """
         ...
@@ -136,10 +136,27 @@ class QuizzesRepository(Protocol):
     def get_user_stats(self, user_id: str) -> dict: ...
 
 
-class ScratchpadsRepository(Protocol):
-    def get(self, user_id: str, note_id: str) -> Optional[dict]: ...
-    def upsert(self, user_id: str, note_id: str, content: str) -> dict: ...
-    def list_note_ids_for_user(self, user_id: str) -> List[str]: ...
+class AnnotationsRepository(Protocol):
+    def create(self, user_id: str, payload: dict) -> dict: ...
+    def list_for_user(
+        self,
+        user_id: str,
+        lecture_id: Optional[str] = None,
+        q: Optional[str] = None,
+        color: Optional[str] = None,
+        tag: Optional[str] = None,
+        collection_id: Optional[str] = None,
+        status: Optional[str] = None,
+        has_note: Optional[bool] = None,
+        sort: str = "newest",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Tuple[List[dict], int]: ...
+    def update(self, annotation_id: str, user_id: str, updates: dict) -> Optional[dict]: ...
+    def delete(self, annotation_id: str, user_id: str) -> bool: ...
+    def list_collections(self, user_id: str) -> List[dict]: ...
+    def create_collection(self, user_id: str, name: str, description: str = "") -> dict: ...
+    def delete_collection(self, collection_id: str, user_id: str) -> bool: ...
 
 
 @dataclass
@@ -151,4 +168,4 @@ class RepositoryBundle:
     comments: CommentsRepository
     notifications: NotificationsRepository
     quizzes: QuizzesRepository
-    scratchpads: ScratchpadsRepository
+    annotations: AnnotationsRepository

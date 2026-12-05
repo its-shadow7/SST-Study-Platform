@@ -5,6 +5,7 @@ import { App } from './App';
 import { AuthProvider } from '@/context/AuthContext';
 import { BookmarkProvider } from '@/context/BookmarkContext';
 import { ThemeProvider, useTheme } from '@/context/ThemeContext';
+import { QueryProvider } from '@/app/providers/QueryProvider';
 import { Toaster } from 'sonner';
 import './index.css';
 
@@ -26,13 +27,15 @@ const AppShell: React.FC = () => {
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <BrowserRouter>
-      <ThemeProvider>
-        <AuthProvider>
-          <BookmarkProvider>
-            <AppShell />
-          </BookmarkProvider>
-        </AuthProvider>
-      </ThemeProvider>
+      <QueryProvider>
+        <ThemeProvider>
+          <AuthProvider>
+            <BookmarkProvider>
+              <AppShell />
+            </BookmarkProvider>
+          </AuthProvider>
+        </ThemeProvider>
+      </QueryProvider>
     </BrowserRouter>
   </React.StrictMode>
 );

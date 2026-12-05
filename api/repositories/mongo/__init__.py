@@ -4,7 +4,8 @@ from api.repositories.mongo.common import _author_lookup_stages, _id_query
 from api.repositories.mongo.community import _MongoCommentsRepo, _MongoNotificationsRepo
 from api.repositories.mongo.content import _MongoBookmarksRepo, _MongoNotesRepo
 from api.repositories.mongo.users import _MongoUsersRepo
-from api.repositories.mongo.workspace import _MongoQuizzesRepo, _MongoScratchpadsRepo
+from api.repositories.mongo.workspace import _MongoQuizzesRepo
+from api.repositories.mongo.annotations import _MongoAnnotationsRepo
 
 
 def build_mongo_repositories(db) -> RepositoryBundle:
@@ -16,7 +17,7 @@ def build_mongo_repositories(db) -> RepositoryBundle:
         comments=_MongoCommentsRepo(db),
         notifications=_MongoNotificationsRepo(db),
         quizzes=_MongoQuizzesRepo(db),
-        scratchpads=_MongoScratchpadsRepo(db),
+        annotations=_MongoAnnotationsRepo(db),
     )
 
 
@@ -29,6 +30,6 @@ __all__ = [
     "_MongoCommentsRepo",
     "_MongoNotificationsRepo",
     "_MongoQuizzesRepo",
-    "_MongoScratchpadsRepo",
+    "_MongoAnnotationsRepo",
     "build_mongo_repositories",
 ]

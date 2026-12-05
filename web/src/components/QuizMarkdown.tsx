@@ -99,7 +99,7 @@ export const QuizMarkdown: React.FC<QuizMarkdownProps> = ({
             ? ({ children }) => <span className="inline leading-relaxed">{children}</span>
             : ({ children }) => <p className="mb-2 last:mb-0 leading-relaxed">{children}</p>,
           code: ({ children }) => (
-            <code className="px-1.5 py-0.5 rounded bg-white/[0.06] text-amber-300 font-mono text-[0.85em] border border-white/10">
+            <code className="px-1.5 py-0.5 rounded bg-zinc-100 text-amber-800 dark:bg-white/[0.06] dark:text-amber-300 font-mono text-[0.85em] border border-zinc-200 dark:border-white/10">
               {children}
             </code>
           ),

@@ -137,7 +137,7 @@ def main() -> int:
     # 5. Optional authenticated read-only checks
     if not bearer_token:
         print(
-            "[SKIP] Authenticated endpoints (/api/notes, note detail, comments, scratchpad) — "
+            "[SKIP] Authenticated endpoints (/api/notes, note detail, comments) — "
             "SMOKE_BEARER_TOKEN not provided."
         )
     else:
@@ -208,25 +208,6 @@ def main() -> int:
         except Exception as exc:
             _record_result(
                 f"GET /api/notes/{note_id}/comments?sort=top&limit=5",
-                False,
-                0.0,
-                f"error={type(exc).__name__}",
-            )
-            failures += 1
-
-        # 5d. GET /api/notes/{note_id}/scratchpad
-        try:
-            code, body, ms = _http_get_json(
-                f"{base_url}/api/notes/{encoded_note_id}/scratchpad", headers=auth_headers
-            )
-            ok = code == 200 and isinstance(body, dict)
-            if not _record_result(
-                f"GET /api/notes/{note_id}/scratchpad", ok, ms, f"status={code}"
-            ):
-                failures += 1
-        except Exception as exc:
-            _record_result(
-                f"GET /api/notes/{note_id}/scratchpad",
                 False,
                 0.0,
                 f"error={type(exc).__name__}",

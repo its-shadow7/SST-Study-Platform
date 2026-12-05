@@ -69,6 +69,15 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
     return correctCount;
   }, [noteId, isCompleted, serverScore, correctCount]);
 
+  const [flaggedQuestions, setFlaggedQuestions] = useState<Record<string, boolean>>({});
+
+  const toggleFlagQuestion = useCallback((qId: string) => {
+    setFlaggedQuestions((prev) => ({
+      ...prev,
+      [qId]: !prev[qId],
+    }));
+  }, []);
+
   useEffect(() => {
     activeNoteIdRef.current = noteId;
     hasLocalInteractionRef.current = false;
@@ -265,6 +274,49 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
     currentIndex,
   ]);
 
+  const handleRetryIncorrect = useCallback(async () => {
+    hasLocalInteractionRef.current = true;
+    const incorrectIds = quiz.questions
+      .filter((q) => !isQuestionCorrect(q.id))
+      .map((q) => q.id);
+
+    if (incorrectIds.length === 0) return;
+
+    const updatedAnswers = { ...selectedAnswers };
+    const nextChecked = { ...checkedQuestions };
+    const nextFeedback = { ...questionFeedback };
+
+    incorrectIds.forEach((qid) => {
+      delete updatedAnswers[qid];
+      delete nextChecked[qid];
+      delete nextFeedback[qid];
+    });
+
+    setSelectedAnswers(updatedAnswers);
+    setCheckedQuestions(nextChecked);
+    setQuestionFeedback(nextFeedback);
+    setIsCompleted(false);
+
+    const firstIncorrectIdx = quiz.questions.findIndex((q) => incorrectIds.includes(q.id));
+    if (firstIncorrectIdx >= 0) {
+      setCurrentIndex(firstIncorrectIdx);
+    }
+
+    if (noteId && user) {
+      await persistAttempt(updatedAnswers, nextChecked, false);
+    }
+    toast.info(`Reset ${incorrectIds.length} incorrect question${incorrectIds.length === 1 ? '' : 's'} for retry.`);
+  }, [
+    quiz.questions,
+    isQuestionCorrect,
+    selectedAnswers,
+    checkedQuestions,
+    questionFeedback,
+    noteId,
+    user,
+    persistAttempt,
+  ]);
+
   const handleConfirmResetEntireQuiz = async () => {
     const targetNoteId = noteId;
     hasLocalInteractionRef.current = true;
@@ -393,7 +445,10 @@ export function useQuizAttempt(quiz: Quiz, noteId?: string) {
     handleSelectOption,
     handleCheckAnswer,
     handleResetCurrentQuestion,
+    handleRetryIncorrect,
     handleConfirmResetEntireQuiz,
+    flaggedQuestions,
+    toggleFlagQuestion,
     handleNext,
     handlePrev,
   };

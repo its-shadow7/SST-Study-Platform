@@ -46,12 +46,6 @@ from api.schemas.quiz import (
     QuizAttemptResponse,
     UserQuizStats,
 )
-from api.schemas.scratchpad import (
-    UpdateScratchpadRequest,
-    PrivateNoteDocument,
-    ScratchpadResponse,
-    ScratchpadSummaryResponse
-)
 
 __all__ = [
     "GoogleLoginRequest",
@@ -94,8 +88,4 @@ __all__ = [
     "SaveQuizAttemptRequest",
     "QuizAttemptResponse",
     "UserQuizStats",
-    "UpdateScratchpadRequest",
-    "PrivateNoteDocument",
-    "ScratchpadResponse",
-    "ScratchpadSummaryResponse"
 ]

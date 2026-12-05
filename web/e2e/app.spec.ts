@@ -136,37 +136,6 @@ test.describe('SST Study Platform Browser E2E', () => {
     await expect(page.getByRole('button', { name: 'Check Answer' })).toBeVisible({ timeout: 10_000 });
   });
 
-  test('4. Scratchpad autosave, navigate away, and recovery', async ({ page }) => {
-    await page.setViewportSize({ width: 1280, height: 800 });
-    await devLogin(page, `e2e.pad.${Date.now()}.26bcs104@sst.scaler.com`);
-    await page.goto('/term/term-1/cn/cn-lecture-01-introduction');
-    await expect(page.getByRole('heading', { level: 1 })).toBeVisible({ timeout: 15_000 });
-
-    await page.getByRole('button', { name: /My Notes/i }).click();
-    const padTextarea = page.getByPlaceholder(/Paste or write notes/i);
-    await expect(padTextarea).toBeVisible({ timeout: 10_000 });
-
-    const noteContent = `E2E personal reminder ${Date.now()}`;
-    const putPromise = page.waitForResponse(
-      (resp) =>
-        resp.url().endsWith('/api/notes/cn-lecture-01-introduction/scratchpad') &&
-        resp.request().method() === 'PUT'
-    );
-    await padTextarea.fill(noteContent);
-    expect((await putPromise).status()).toBe(200);
-    await expect(page.getByText(/Saved/i)).toBeVisible({ timeout: 10_000 });
-
-    // Navigate away via client-side link and return -> verify saved scratchpad reloads from server
-    await page.getByRole('link', { name: 'Curriculum' }).click();
-    await expect(page).toHaveURL(/\/terms/, { timeout: 15_000 });
-    await page.goBack();
-    await expect(page.getByRole('heading', { level: 1 })).toBeVisible({ timeout: 15_000 });
-    await page.getByRole('button', { name: /My Notes/i }).click();
-    await expect(page.getByPlaceholder(/Paste or write notes/i)).toHaveValue(noteContent, {
-      timeout: 15_000,
-    });
-  });
-
   test('5. Comments create, reply, vote, report, delete, and omit private fields', async ({ page }) => {
     await devLogin(page, `e2e.comm.${Date.now()}.26bcs105@sst.scaler.com`);
     await page.goto('/term/term-1/cn/cn-lecture-01-introduction');

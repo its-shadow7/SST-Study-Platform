@@ -11,7 +11,11 @@ import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { Layers, AlertCircle, RotateCcw } from 'lucide-react';
 
 const LoginPage = lazy(() => import('@/pages/LoginPage'));
+const HomePage = lazy(() => import('@/features/dashboard/HomePage'));
 const TermsPage = lazy(() => import('@/pages/TermsPage'));
+const PracticePage = lazy(() => import('@/features/practice/PracticePage'));
+const LibraryPage = lazy(() => import('@/features/library/LibraryPage'));
+const DiscussionsPage = lazy(() => import('@/features/discussions/DiscussionsPage'));
 const ReaderPage = lazy(() => import('@/pages/ReaderPage'));
 const BookmarksPage = lazy(() => import('@/pages/BookmarksPage'));
 const SettingsPage = lazy(() => import('@/pages/SettingsPage'));
@@ -87,11 +91,11 @@ export const App: React.FC = () => {
   // Loading screen while checking existing auth session
   if (authLoading) {
     return (
-      <div className="min-h-screen w-full bg-slate-50 dark:bg-[#09090b] flex flex-col items-center justify-center space-y-4 select-none">
-        <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-700 flex items-center justify-center font-bold text-sm text-white animate-pulse">
+      <div className="min-h-screen w-full bg-[var(--bg-canvas)] flex flex-col items-center justify-center space-y-4 select-none">
+        <div className="w-10 h-10 rounded-lg bg-[var(--text-primary)] text-[var(--bg-surface)] flex items-center justify-center font-mono font-bold text-sm animate-pulse">
           SST
         </div>
-        <div className="flex items-center gap-2 text-xs text-zinc-500 font-mono">
+        <div className="flex items-center gap-2 text-xs text-[var(--text-muted)] font-mono">
           <Layers className="w-3.5 h-3.5 animate-spin" />
           <span>Restoring session...</span>
         </div>
@@ -103,7 +107,7 @@ export const App: React.FC = () => {
   const isReaderPage = location.pathname.startsWith('/term/') || location.pathname.startsWith('/read/');
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-[#09090b] text-zinc-800 dark:text-zinc-200 flex flex-col font-sans selection:bg-blue-500/30 selection:text-white">
+    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col font-sans selection:bg-blue-500/30">
       {/* Global Navbar (shown everywhere except login wall) */}
       {!isLoginPage && (
         <Navbar
@@ -138,11 +142,49 @@ export const App: React.FC = () => {
           {/* Login Wall */}
           <Route path="/login" element={<LoginPage />} />
 
-          {/* Curriculum Hub */}
+          {/* Home Dashboard */}
+          <Route
+            path="/"
+            element={
+              user ? <HomePage notes={notesIndex} /> : <Navigate to="/login" replace />
+            }
+          />
+
+          {/* Courses / Curriculum Hub */}
+          <Route
+            path="/courses"
+            element={
+              user ? <TermsPage notes={notesIndex} /> : <Navigate to="/login" replace />
+            }
+          />
           <Route
             path="/terms"
             element={
               user ? <TermsPage notes={notesIndex} /> : <Navigate to="/login" replace />
+            }
+          />
+
+          {/* Practice Quizzes */}
+          <Route
+            path="/practice"
+            element={
+              user ? <PracticePage notes={notesIndex} /> : <Navigate to="/login" replace />
+            }
+          />
+
+          {/* Personal Library */}
+          <Route
+            path="/library"
+            element={
+              user ? <LibraryPage notes={notesIndex} /> : <Navigate to="/login" replace />
+            }
+          />
+
+          {/* Discussions Directory */}
+          <Route
+            path="/discussions"
+            element={
+              user ? <DiscussionsPage notes={notesIndex} /> : <Navigate to="/login" replace />
             }
           />
 
@@ -297,12 +339,12 @@ export const App: React.FC = () => {
             }
           />
 
-          {/* Fallback route: Authenticated user defaults to Curriculum Hub */}
+          {/* Fallback route: Authenticated user defaults to Home */}
           <Route
             path="*"
             element={
               <Navigate
-                to={user ? "/terms" : "/login"}
+                to={user ? "/" : "/login"}
                 replace
               />
             }

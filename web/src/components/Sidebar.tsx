@@ -4,7 +4,6 @@ import { NoteIndexItem } from '@/types/note';
 import { useBookmarks } from '@/context/BookmarkContext';
 import { useAuth } from '@/context/AuthContext';
 import { useCurriculumConfig } from '@/services/curriculumService';
-import { fetchScratchpadSummary } from '@/services/workspaceService';
 import {
   ChevronDown,
   ChevronRight,
@@ -14,8 +13,6 @@ import {
   PanelLeftClose,
   X,
   Layers,
-  Sparkles,
-  PenLine
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -53,32 +50,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const maxAllowedTerm = isPrivileged ? totalTerms : (user?.max_allowed_term ?? totalTerms);
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedSubjects, setExpandedSubjects] = useState<Record<string, boolean>>({});
-  const [scratchpadNoteIds, setScratchpadNoteIds] = useState<Set<string>>(new Set());
-
-  // Fetch summary of notes containing student's personal scratchpads
-  useEffect(() => {
-    if (!user) {
-      setScratchpadNoteIds(new Set());
-      return;
-    }
-
-    let isSubscribed = true;
-    fetchScratchpadSummary()
-      .then((noteIds) => {
-        if (isSubscribed) {
-          setScratchpadNoteIds(new Set(noteIds));
-        }
-      })
-      .catch(() => {
-        if (isSubscribed) {
-          setScratchpadNoteIds(new Set());
-        }
-      });
-
-    return () => {
-      isSubscribed = false;
-    };
-  }, [user, activeNoteId]);
 
   // Auto-expand current active subject
   useEffect(() => {
@@ -259,7 +230,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     {subjectNotes.map((note) => {
                       const isActive = note.note_id === activeNoteId;
                       const bookmarked = isBookmarked(note.note_id);
-                      const hasPersonalNotes = scratchpadNoteIds.has(note.note_id);
 
                       return (
                         <button
@@ -279,11 +249,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           </div>
 
                           <div className="flex items-center gap-1.5 shrink-0">
-                            {hasPersonalNotes && (
-                              <span title="Contains personal study notes">
-                                <PenLine className="w-3 h-3 text-blue-500 dark:text-blue-400/90 group-hover:text-blue-600 dark:group-hover:text-blue-300 transition-colors" />
-                              </span>
-                            )}
                             {bookmarked && (
                               <BookmarkIcon className="w-3 h-3 text-amber-500 dark:text-amber-400 fill-amber-500 dark:fill-amber-400 shrink-0" />
                             )}

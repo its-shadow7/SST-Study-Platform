@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{LECTURE_TITLE}}</title>
+  <link rel="stylesheet" href="./src/styles.css">
+  <script type="module" src="./src/main.ts"></script>
+</head>
+<body>
+  <main data-sst-lecture-root class="lecture-shell">
+    <header class="lecture-header" data-sst-no-annotate>
+      <p class="lecture-meta">{{TERM}} · {{SUBJECT_CODE}}</p>
+      <h1>{{LECTURE_TITLE}}</h1>
+    </header>
+
+    <section data-sst-section-id="sec-01-overview">
+      <h2>1. Core Overview</h2>
+      <article data-sst-block-id="blk-01-intro">
+        <p>
+          Replace this introductory paragraph with clear technical prose explaining the core concept.
+          Text inside elements carrying <code>data-sst-block-id</code> is automatically eligible for student highlighting and annotations.
+        </p>
+      </article>
+
+      <figure class="lecture-figure" data-sst-no-annotate>
+        <img src="./assets/concept-diagram.svg" alt="Conceptual architecture diagram" width="640" height="220">
+        <figcaption>Figure 1: Local SVG asset loaded cleanly via relative path.</figcaption>
+      </figure>
+    </section>
+
+    <section data-sst-section-id="sec-02-details">
+      <h2>2. Key Mechanics</h2>
+      <article data-sst-block-id="blk-02-mechanics">
+        <p>
+          Keep section and block identifiers stable across minor editorial updates so existing student highlights restore accurately.
+        </p>
+        <pre data-sst-no-annotate><code>// Interactive controls or code blocks marked data-sst-no-annotate
+// stay cleanly out of highlight selection range.
+console.log('SST Lecture Ready');</code></pre>
+      </article>
+    </section>
+  </main>
+</body>
+</html>

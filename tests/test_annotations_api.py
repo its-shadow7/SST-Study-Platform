@@ -1,0 +1,188 @@
+"""API tests for annotations and collections (CRUD, search/filter/pagination, isolation, CSRF, term-lock, cascade)."""
+
+import uuid
+from fastapi.testclient import TestClient
+
+from api.core.database import in_memory_store
+from api.index import app
+
+
+def _login(client: TestClient, email: str):
+    resp = client.post("/api/auth/google", json={"id_token": f"mock:{email}"})
+    assert resp.status_code == 200
+    return resp.json()["csrf_token"], resp.json()["user"]
+
+
+def test_annotations_crud_search_pagination_and_collections():
+    client = TestClient(app)
+    csrf, user = _login(client, f"ann.{uuid.uuid4().hex[:6]}.25bcs301@sst.scaler.com")
+
+    # 1. Create collection
+    col_resp = client.post(
+        "/api/annotation-collections",
+        json={"name": "Midterm Prep", "description": "CN routing notes"},
+        headers={"x-csrf-token": csrf},
+    )
+    assert col_resp.status_code == 201
+    col_id = col_resp.json()["id"]
+
+    # 2. Create two annotations on an accessible lecture (cn-t5-l06)
+    a1_resp = client.post(
+        "/api/annotations",
+        json={
+            "lecture_id": "cn-t5-l06",
+            "section_id": "sec-l06-01",
+            "block_id": "blk-l06-01-greedy",
+            "selected_text": "greedy invariant",
+            "prefix": "operates on a ",
+            "suffix": ": whenever",
+            "start_offset": 35,
+            "end_offset": 51,
+            "content_version": 1,
+            "color": "yellow",
+            "note": "Key Dijkstra assumption",
+            "tags": ["Dijkstra", "Exam"],
+            "collection_id": col_id,
+        },
+        headers={"x-csrf-token": csrf},
+    )
+    assert a1_resp.status_code == 201
+    a1 = a1_resp.json()
+    assert a1["user_id"] == user["user_id"]
+    assert a1["tags"] == ["dijkstra", "exam"]
+
+    a2_resp = client.post(
+        "/api/annotations",
+        json={
+            "lecture_id": "cn-t5-l06",
+            "section_id": "sec-l06-03",
+            "block_id": "blk-l06-03-bellman",
+            "selected_text": "Bellman-Ford algorithm",
+            "color": "blue",
+            "note": "",
+            "tags": ["bellman-ford"],
+        },
+        headers={"x-csrf-token": csrf},
+    )
+    assert a2_resp.status_code == 201
+    a2 = a2_resp.json()
+
+    # 3. Search, color filter, tag filter, pagination
+    q_res = client.get("/api/annotations?q=Dijkstra").json()
+    assert q_res["total"] == 1
+    assert q_res["items"][0]["id"] == a1["id"]
+
+    page1 = client.get("/api/annotations?limit=1&offset=0").json()
+    assert page1["total"] == 2
+    assert page1["has_more"] is True
+    assert len(page1["items"]) == 1
+
+    lec_res = client.get("/api/notes/cn-t5-l06/annotations").json()
+    assert lec_res["total"] == 2
+
+    # 4. Update annotation (color, note, status)
+    patch_res = client.patch(
+        f"/api/annotations/{a2['id']}",
+        json={"color": "green", "note": "Handles negative edges", "status": "detached"},
+        headers={"x-csrf-token": csrf},
+    )
+    assert patch_res.status_code == 200
+    assert patch_res.json()["color"] == "green"
+    assert patch_res.json()["status"] == "detached"
+
+    # 5. Deleting collection unsets collection_id on annotations
+    assert client.delete(f"/api/annotation-collections/{col_id}", headers={"x-csrf-token": csrf}).status_code == 204
+    after_col = client.get(f"/api/annotations?lecture_id=cn-t5-l06").json()
+    a1_after = next(i for i in after_col["items"] if i["id"] == a1["id"])
+    assert a1_after["collection_id"] is None
+
+    # 6. Delete annotation
+    assert client.delete(f"/api/annotations/{a1['id']}", headers={"x-csrf-token": csrf}).status_code == 204
+    assert client.get("/api/annotations").json()["total"] == 1
+
+
+def test_annotations_user_isolation_csrf_termlock_and_account_deletion():
+    locked_id = "test-locked-t12-ann"
+    in_memory_store.save_note({
+        "schema_version": 1,
+        "note_id": locked_id,
+        "term": "Term 12",
+        "term_number": 12,
+        "subject_code": "CS",
+        "topic_title": "Locked T12 Note",
+        "summary": "Locked",
+        "sections": [],
+        "approval_status": "approved",
+        "last_updated": "2026-12-03T00:00:00Z",
+    })
+    try:
+        client_a = TestClient(app)
+        csrf_a, user_a = _login(client_a, f"anna.{uuid.uuid4().hex[:6]}.25bcs302@sst.scaler.com")
+
+        client_b = TestClient(app)
+        csrf_b, _ = _login(client_b, f"annb.{uuid.uuid4().hex[:6]}.25bcs303@sst.scaler.com")
+
+        # CSRF required on POST
+        assert (
+            client_a.post(
+                "/api/annotations",
+                json={
+                    "lecture_id": "cn-t5-l06",
+                    "section_id": "sec-1",
+                    "block_id": "blk-1",
+                    "selected_text": "hello",
+                },
+            ).status_code
+            == 403
+        )
+
+        # Term-lock enforced on locked lecture
+        assert (
+            client_a.post(
+                "/api/annotations",
+                json={
+                    "lecture_id": locked_id,
+                    "section_id": "sec-1",
+                    "block_id": "blk-1",
+                    "selected_text": "hello",
+                },
+                headers={"x-csrf-token": csrf_a},
+            ).status_code
+            == 403
+        )
+
+        # User A creates annotation
+        created = client_a.post(
+            "/api/annotations",
+            json={
+                "lecture_id": "cn-t5-l06",
+                "section_id": "sec-1",
+                "block_id": "blk-1",
+                "selected_text": "private highlight",
+            },
+            headers={"x-csrf-token": csrf_a},
+        ).json()
+
+        # User B cannot see, update, or delete User A's annotation
+        assert client_b.get("/api/annotations").json()["total"] == 0
+        assert (
+            client_b.patch(
+                f"/api/annotations/{created['id']}",
+                json={"note": "hacked"},
+                headers={"x-csrf-token": csrf_b},
+            ).status_code
+            == 404
+        )
+        assert (
+            client_b.delete(
+                f"/api/annotations/{created['id']}",
+                headers={"x-csrf-token": csrf_b},
+            ).status_code
+            == 404
+        )
+
+        # Account deletion removes User A's annotations
+        assert client_a.delete("/api/users/me", headers={"x-csrf-token": csrf_a}).status_code == 204
+        assert not any(a.get("user_id") == user_a["user_id"] for a in in_memory_store.annotations.values())
+    finally:
+        in_memory_store.delete_note(locked_id)

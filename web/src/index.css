@@ -1,56 +1,13 @@
+@import './shared/styles/tokens.css';
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 /* ==============================================================================
-   SST Study Platform - Linear & Tailwind Docs Aesthetic
-   High-Contrast Dark Mode & Crisp Modern Light Mode
+   SST Study Platform - Minimal Linear/Notion/GitBook Aesthetic
+   Neutral Warm Light Mode & Graphite Dark Mode
    ============================================================================== */
-
-:root {
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --font-mono: 'JetBrains Mono', monospace;
-
-  /* Default / Dark Theme tokens */
-  --bg-oled: #09090b;
-  --bg-card: #0e0e11;
-  --bg-surface: #141418;
-  --text-primary: #e4e4e7;
-  --text-muted: #a1a1aa;
-  --border-subtle: rgba(255, 255, 255, 0.08);
-  --border-glass: rgba(255, 255, 255, 0.12);
-  --accent-primary: #3b82f6;
-  --accent-subtle: rgba(59, 130, 246, 0.15);
-}
-
-/* Light Theme Variables */
-html.light,
-html:not(.dark) {
-  --bg-oled: #ffffff;
-  --bg-card: #ffffff;
-  --bg-surface: #f8fafc;
-  --text-primary: #09090b;
-  --text-muted: #64748b;
-  --border-subtle: rgba(0, 0, 0, 0.08);
-  --border-glass: rgba(0, 0, 0, 0.12);
-  --accent-primary: #2563eb;
-  --accent-subtle: rgba(37, 99, 235, 0.10);
-  color-scheme: light;
-}
-
-/* Dark Theme Variables */
-html.dark {
-  --bg-oled: #09090b;
-  --bg-card: #0e0e11;
-  --bg-surface: #141418;
-  --text-primary: #e4e4e7;
-  --text-muted: #a1a1aa;
-  --border-subtle: rgba(255, 255, 255, 0.08);
-  --border-glass: rgba(255, 255, 255, 0.12);
-  --accent-primary: #3b82f6;
-  --accent-subtle: rgba(59, 130, 246, 0.15);
-  color-scheme: dark;
-}
 
 @layer base {
   * {

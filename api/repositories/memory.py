@@ -432,18 +432,135 @@ class _InMemoryQuizzesRepo:
         return self._store.get_user_quiz_stats(user_id)
 
 
-class _InMemoryScratchpadsRepo:
+class _InMemoryAnnotationsRepo:
     def __init__(self, store: InMemoryStore):
         self._store = store
 
-    def get(self, user_id: str, note_id: str) -> Optional[dict]:
-        return self._store.get_scratchpad(user_id, note_id)
+    def create(self, user_id: str, payload: dict) -> dict:
+        import uuid
+        from datetime import datetime, timezone
 
-    def upsert(self, user_id: str, note_id: str, content: str) -> dict:
-        return self._store.save_scratchpad(user_id, note_id, content)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        ann_id = f"ann_{uuid.uuid4().hex[:12]}"
+        doc = {
+            "id": ann_id,
+            "user_id": user_id,
+            "lecture_id": payload["lecture_id"],
+            "source_type": payload.get("source_type", "html_package"),
+            "section_id": payload["section_id"],
+            "block_id": payload["block_id"],
+            "selected_text": payload["selected_text"],
+            "prefix": payload.get("prefix", ""),
+            "suffix": payload.get("suffix", ""),
+            "start_offset": int(payload.get("start_offset", 0)),
+            "end_offset": int(payload.get("end_offset", 0)),
+            "content_version": int(payload.get("content_version", 1)),
+            "color": payload.get("color", "yellow"),
+            "note": payload.get("note", ""),
+            "tags": list(payload.get("tags", [])),
+            "collection_id": payload.get("collection_id"),
+            "status": "anchored",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+        self._store.annotations[ann_id] = doc
+        return dict(doc)
 
-    def list_note_ids_for_user(self, user_id: str) -> List[str]:
-        return sorted(set(self._store.get_scratchpad_summary(user_id)))
+    def list_for_user(
+        self,
+        user_id: str,
+        lecture_id: Optional[str] = None,
+        q: Optional[str] = None,
+        color: Optional[str] = None,
+        tag: Optional[str] = None,
+        collection_id: Optional[str] = None,
+        status: Optional[str] = None,
+        has_note: Optional[bool] = None,
+        sort: str = "newest",
+        limit: int = 50,
+        offset: int = 0,
+    ):
+        items = [dict(a) for a in self._store.annotations.values() if a.get("user_id") == user_id]
+        if lecture_id:
+            items = [a for a in items if a.get("lecture_id") == lecture_id]
+        if color:
+            items = [a for a in items if a.get("color") == color]
+        if tag:
+            t_low = tag.strip().lower()
+            items = [a for a in items if t_low in (a.get("tags") or [])]
+        if collection_id:
+            items = [a for a in items if a.get("collection_id") == collection_id]
+        if status:
+            items = [a for a in items if a.get("status") == status]
+        if has_note is True:
+            items = [a for a in items if (a.get("note") or "").strip()]
+        elif has_note is False:
+            items = [a for a in items if not (a.get("note") or "").strip()]
+        if q and q.strip():
+            needle = q.strip().lower()
+            items = [
+                a
+                for a in items
+                if needle in (a.get("selected_text") or "").lower()
+                or needle in (a.get("note") or "").lower()
+            ]
+        items.sort(key=lambda x: x.get("created_at", ""), reverse=(sort != "oldest"))
+        total = len(items)
+        sliced = items[max(0, offset) : max(0, offset) + max(1, min(limit, 100))]
+        return sliced, total
+
+    def update(self, annotation_id: str, user_id: str, updates: dict) -> Optional[dict]:
+        from datetime import datetime, timezone
+
+        doc = self._store.annotations.get(annotation_id)
+        if not doc or doc.get("user_id") != user_id:
+            return None
+        for k, v in updates.items():
+            if k != "user_id":
+                doc[k] = v
+        doc["updated_at"] = datetime.now(timezone.utc).isoformat()
+        return dict(doc)
+
+    def delete(self, annotation_id: str, user_id: str) -> bool:
+        doc = self._store.annotations.get(annotation_id)
+        if not doc or doc.get("user_id") != user_id:
+            return False
+        del self._store.annotations[annotation_id]
+        return True
+
+    def list_collections(self, user_id: str) -> List[dict]:
+        cols = [dict(c) for c in self._store.annotation_collections.values() if c.get("user_id") == user_id]
+        cols.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        return cols
+
+    def create_collection(self, user_id: str, name: str, description: str = "") -> dict:
+        import uuid
+        from datetime import datetime, timezone
+
+        clean_name = name.strip()
+        for existing in self._store.annotation_collections.values():
+            if existing.get("user_id") == user_id and existing.get("name", "").lower() == clean_name.lower():
+                raise ValueError("A collection with that name already exists.")
+        col_id = f"col_{uuid.uuid4().hex[:12]}"
+        doc = {
+            "id": col_id,
+            "user_id": user_id,
+            "name": clean_name,
+            "description": description.strip(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self._store.annotation_collections[col_id] = doc
+        return dict(doc)
+
+    def delete_collection(self, collection_id: str, user_id: str) -> bool:
+        col = self._store.annotation_collections.get(collection_id)
+        if not col or col.get("user_id") != user_id:
+            return False
+        del self._store.annotation_collections[collection_id]
+        for ann in self._store.annotations.values():
+            if ann.get("user_id") == user_id and ann.get("collection_id") == collection_id:
+                ann["collection_id"] = None
+        return True
 
 
 def build_in_memory_repositories(store: InMemoryStore) -> RepositoryBundle:
@@ -455,5 +572,5 @@ def build_in_memory_repositories(store: InMemoryStore) -> RepositoryBundle:
         comments=_InMemoryCommentsRepo(store),
         notifications=_InMemoryNotificationsRepo(store),
         quizzes=_InMemoryQuizzesRepo(store),
-        scratchpads=_InMemoryScratchpadsRepo(store),
+        annotations=_InMemoryAnnotationsRepo(store),
     )

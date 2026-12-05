@@ -1,6 +1,7 @@
 """Note fixture loader and separated InMemoryStore / MongoDB Atlas seeders."""
 import json
 import logging
+import os
 import re
 import threading
 from pathlib import Path
@@ -8,6 +9,7 @@ from typing import List, Optional
 
 from api.core.collections import Collections
 from api.core.in_memory_store import InMemoryStore, in_memory_store
+from api.schemas.note import extract_term_number
 
 logger = logging.getLogger("api.core.seeder")
 
@@ -55,12 +57,113 @@ def load_fixture_notes(fixtures_dir: Optional[Path] = None) -> List[dict]:
     return notes
 
 
+def _attach_local_html_packages(target_store: InMemoryStore) -> None:
+    """Opt-in local dev helper: attaches published local HTML bundles to InMemoryStore notes."""
+    if os.getenv("AUTO_LOAD_LOCAL_HTML_LECTURES", "").lower() != "true":
+        return
+
+    from api.core.config import settings
+
+    if settings.LECTURE_STORAGE_BACKEND == "worker_assets":
+        storage_root = Path(settings.LECTURE_WORKER_ASSETS_DIR)
+    else:
+        storage_root = Path(settings.LECTURE_STORAGE_LOCAL_DIR)
+    lectures_dir = storage_root / "lectures"
+    if not lectures_dir.is_dir():
+        return
+
+    for note_dir in sorted(lectures_dir.iterdir()):
+        if not note_dir.is_dir():
+            continue
+        versions_dir = note_dir / "versions"
+        if not versions_dir.is_dir():
+            continue
+        versions = []
+        manifests_by_ver = {}
+        for ver_dir in versions_dir.iterdir():
+            if not ver_dir.is_dir() or not ver_dir.name.isdigit():
+                continue
+            manifest_path = ver_dir / "manifest.json"
+            if not manifest_path.is_file():
+                continue
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                ver_num = int(ver_dir.name)
+                manifests_by_ver[ver_num] = manifest
+                versions.append(
+                    {
+                        "version": ver_num,
+                        "checksum": manifest.get("bundle_checksum", ""),
+                        "storage_prefix": f"lectures/{note_dir.name}/versions/{ver_num}",
+                        "entry_file": manifest.get("entry_file", "index.html"),
+                        "bridge_protocol_version": int(manifest.get("bridge_protocol_version", 1)),
+                        "status": "published",
+                        "created_at": "2026-12-03T00:00:00Z",
+                        "created_by": "local-dev",
+                    }
+                )
+            except Exception as exc:
+                logger.warning("Skipping invalid local manifest %s: %s", manifest_path, exc)
+
+        if not versions:
+            continue
+
+        versions.sort(key=lambda x: x["version"])
+        latest = versions[-1]
+        latest_manifest = manifests_by_ver.get(latest["version"], {})
+        note_id = note_dir.name.lower()
+        existing = target_store.get_note(note_id)
+        if existing:
+            updated = dict(existing)
+            updated["schema_version"] = 2
+            updated["content_format"] = "html_package"
+            updated["html_package"] = {
+                "current_version": latest["version"],
+                "storage_prefix": latest["storage_prefix"],
+                "entry_file": latest["entry_file"],
+                "content_checksum": latest["checksum"],
+                "bridge_protocol_version": latest["bridge_protocol_version"],
+                "versions": versions,
+            }
+            target_store.save_note(updated)
+            logger.info("[Seeder] Attached local HTML package for '%s' v%d.", note_id, latest["version"])
+        else:
+            term_label = latest_manifest.get("term") or "Term 5"
+            synthesized = {
+                "schema_version": 2,
+                "note_id": note_id,
+                "term": term_label,
+                "term_number": extract_term_number(term_label),
+                "subject_code": latest_manifest.get("subject_code") or "CS",
+                "topic_title": latest_manifest.get("title") or note_id,
+                "tags": [],
+                "learning_objectives": [],
+                "summary": "",
+                "key_takeaways": [],
+                "sections": [],
+                "last_updated": "2026-12-05T00:00:00Z",
+                "approval_status": "approved",
+                "content_format": "html_package",
+                "html_package": {
+                    "current_version": latest["version"],
+                    "storage_prefix": latest["storage_prefix"],
+                    "entry_file": latest["entry_file"],
+                    "content_checksum": latest["checksum"],
+                    "bridge_protocol_version": latest["bridge_protocol_version"],
+                    "versions": versions,
+                },
+            }
+            target_store.save_note(synthesized)
+            logger.info("[Seeder] Registered fixture-free local HTML package for '%s' v%d.", note_id, latest["version"])
+
+
 def seed_in_memory_notes(store: Optional[InMemoryStore] = None) -> int:
     """Seeds normalized fixture notes exclusively into the given InMemoryStore."""
     target_store = store or in_memory_store
     notes = load_fixture_notes()
     for note_data in notes:
         target_store.save_note(dict(note_data))
+    _attach_local_html_packages(target_store)
     target_store._fixtures_seeded = True
     logger.info("[Seeder] Seeded %d lecture notes into InMemoryStore.", len(notes))
     return len(notes)

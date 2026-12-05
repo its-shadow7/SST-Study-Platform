@@ -49,7 +49,7 @@ export const ProfilePage: React.FC = () => {
     Boolean(currentUser?.username && profile?.username && currentUser.username.toLowerCase() === profile.username.toLowerCase());
 
   return (
-    <div className="min-h-[calc(100vh-3.5rem)] bg-slate-50 dark:bg-[#09090b] text-zinc-800 dark:text-zinc-200 py-8 px-4 sm:px-8 max-w-4xl mx-auto space-y-6 transition-colors duration-300">
+    <div className="min-h-[calc(100vh-3.5rem)] bg-slate-50 dark:bg-[#09090b] text-zinc-800 dark:text-zinc-200 py-5 px-3 sm:px-5 max-w-5xl mx-auto space-y-5 transition-colors duration-300">
       {/* Back button */}
       <div>
         <button

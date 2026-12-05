@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{LECTURE_TITLE}}</title>
+  <link rel="stylesheet" href="./src/styles.css">
+  <script type="module" src="./src/main.ts"></script>
+</head>
+<body>
+  <main data-sst-lecture-root class="lecture-shell">
+    <header class="lecture-header" data-sst-no-annotate>
+      <p class="lecture-meta">{{TERM}} · {{SUBJECT_CODE}}</p>
+      <h1>{{LECTURE_TITLE}}</h1>
+    </header>
+
+    <section data-sst-section-id="sec-01-concept">
+      <h2>1. Conceptual Foundation</h2>
+      <article data-sst-block-id="blk-01-concept">
+        <p>
+          Interactive lectures pair concise, annotatable explanations with live demonstrations.
+          Adjust the parameter below to observe how throughput responds to link bandwidth and packet size.
+        </p>
+      </article>
+    </section>
+
+    <section data-sst-section-id="sec-02-simulation">
+      <h2>2. Interactive Demonstration</h2>
+      <article data-sst-block-id="blk-02-simulation-notes">
+        <p>
+          Notice how the simulation container uses <code>data-sst-no-annotate</code> so students can drag sliders
+          and click controls without triggering accidental highlight toolbars.
+        </p>
+      </article>
+
+      <div class="sim-card" data-sst-no-annotate role="region" aria-label="Transmission delay simulator">
+        <div class="sim-controls">
+          <label for="rate-slider">
+            Link Rate: <strong id="rate-value">10</strong> Mbps
+          </label>
+          <input id="rate-slider" type="range" min="1" max="100" value="10" />
+        </div>
+
+        <svg id="sim-svg" viewBox="0 0 480 120" width="480" height="120" aria-hidden="true">
+          <rect x="0" y="0" width="480" height="120" rx="6" fill="var(--bg)" stroke="var(--border)" />
+          <rect id="sim-bar" x="24" y="42" width="120" height="28" rx="4" fill="var(--accent)" />
+          <text id="sim-label" x="24" y="96" fill="var(--muted)" font-size="13" font-family="monospace">
+            12 KB packet transmission time: 9.60 ms
+          </text>
+        </svg>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

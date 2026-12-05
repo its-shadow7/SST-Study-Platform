@@ -31,7 +31,17 @@ venv/
 Thumbs.db
 
 # Local raw content, archives, docs & PDFs
-docs/
+docs/*
+!docs/lectures/
+!docs/architecture/
+content/lectures/
+content/published/
+.local_storage/
+infra/cloudflare-worker/public/
+.wrangler/
+.dev.vars
 content/raw/
 archive/
 *.pdf
+
+.env*

@@ -11,6 +11,7 @@ import {
   X,
   Keyboard,
   Check,
+  Flag,
 } from 'lucide-react';
 import { DifficultyBadge } from './quiz/quizHelpers';
 import { useQuizAttempt } from './quiz/useQuizAttempt';
@@ -54,7 +55,10 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
     handleSelectOption,
     handleCheckAnswer,
     handleResetCurrentQuestion,
+    handleRetryIncorrect,
     handleConfirmResetEntireQuiz,
+    flaggedQuestions,
+    toggleFlagQuestion,
     handleNext,
     handlePrev,
   } = useQuizAttempt(quiz, noteId);
@@ -80,6 +84,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
           setIsCompleted(false);
           setCurrentIndex(0);
         }}
+        onRetryIncorrect={handleRetryIncorrect}
         onOpenResetModal={() => setShowResetModal(true)}
         onSwitchToNotes={onSwitchToNotes}
         resetModal={resetModal}
@@ -101,6 +106,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
         liveAccuracy={liveAccuracy}
         selectedAnswers={selectedAnswers}
         checkedQuestions={checkedQuestions}
+        flaggedQuestions={flaggedQuestions}
         isQuestionCorrect={isQuestionCorrect}
         onSelectQuestion={setCurrentIndex}
         onOpenResetModal={() => setShowResetModal(true)}
@@ -126,6 +132,20 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => toggleFlagQuestion(currentQ.id)}
+              aria-pressed={Boolean(flaggedQuestions[currentQ.id])}
+              className={`flex items-center gap-1 px-2.5 py-0.5 rounded-md border text-[11px] font-medium transition-colors ${
+                flaggedQuestions[currentQ.id]
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300'
+                  : 'bg-zinc-100 dark:bg-white/[0.04] border-zinc-200 dark:border-white/[0.08] text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
+              }`}
+            >
+              <Flag className="w-3 h-3" />
+              <span>{flaggedQuestions[currentQ.id] ? 'Flagged' : 'Flag'}</span>
+            </button>
+
             <span className="text-[11px] px-2.5 py-0.5 rounded-md bg-zinc-100 dark:bg-white/[0.04] border border-zinc-200 dark:border-white/[0.08] text-zinc-600 dark:text-zinc-400 font-mono">
               {currentQ.type === 'single_choice' ? 'Single Choice' : 'Multiple Choice (Select all)'}
             </span>

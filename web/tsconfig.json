@@ -17,8 +17,9 @@
     "noFallthroughCasesInSwitch": true,
     "baseUrl": ".",
     "paths": {
-      "@/*": ["src/*"]
+      "@/*": ["src/*"],
+      "@sst/lecture-bridge": ["../packages/lecture-bridge/index.ts"]
     }
   },
-  "include": ["src"]
+  "include": ["src", "../packages/lecture-bridge"]
 }

@@ -1,0 +1,535 @@
+import {
+  AnnotationAnchor,
+  BRIDGE_PROTOCOL_VERSION,
+  HighlightRestoreItem,
+  LectureOutlineItem,
+  LectureToParentMessage,
+  ParentToLectureMessage,
+  isValidBridgeMessage,
+} from './protocol';
+
+export interface LectureBridgeOptions {
+  rootSelector?: string;
+}
+
+export interface LectureBridgeHandle {
+  emitInteraction: (
+    componentId: string,
+    eventName: string,
+    detail?: Record<string, string | number | boolean>
+  ) => void;
+  refreshOutline: () => void;
+  destroy: () => void;
+}
+
+export interface RestoreHighlightsResult {
+  anchoredIds: string[];
+  detachedIds: string[];
+}
+
+const CONTEXT_CHARS = 48;
+
+function collectBlockTextNodes(blockEl: HTMLElement): {
+  fullText: string;
+  segments: { node: Text; start: number; end: number }[];
+} {
+  const segments: { node: Text; start: number; end: number }[] = [];
+  let cursor = 0;
+
+  const walker = document.createTreeWalker(blockEl, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = node.parentElement;
+      if (!parent) return NodeFilter.FILTER_REJECT;
+      if (parent.closest('[data-sst-no-annotate]')) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      if (['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(parent.tagName)) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+
+  let current = walker.nextNode() as Text | null;
+  while (current) {
+    const text = current.nodeValue || '';
+    if (text.length > 0) {
+      segments.push({ node: current, start: cursor, end: cursor + text.length });
+      cursor += text.length;
+    }
+    current = walker.nextNode() as Text | null;
+  }
+
+  return {
+    fullText: segments.map((s) => s.node.nodeValue || '').join(''),
+    segments,
+  };
+}
+
+function unwrapExistingHighlights(root: HTMLElement): void {
+  const marks = root.querySelectorAll('mark.sst-highlight[data-sst-annotation-id]');
+  marks.forEach((mark) => {
+    const parent = mark.parentNode;
+    if (!parent) return;
+    while (mark.firstChild) {
+      parent.insertBefore(mark.firstChild, mark);
+    }
+    parent.removeChild(mark);
+    parent.normalize();
+  });
+}
+
+function findUnambiguousMatch(
+  fullText: string,
+  item: HighlightRestoreItem
+): { start: number; end: number } | null {
+  const target = item.selectedText;
+  if (!target) return null;
+
+  const occurrences: number[] = [];
+  let searchFrom = 0;
+  while (searchFrom <= fullText.length) {
+    const idx = fullText.indexOf(target, searchFrom);
+    if (idx === -1) break;
+    occurrences.push(idx);
+    searchFrom = idx + 1;
+  }
+
+  if (occurrences.length === 0) {
+    return null;
+  }
+
+  if (occurrences.length === 1) {
+    const idx = occurrences[0];
+    // Verify at least partial context if prefix/suffix were stored and non-empty
+    const actualPrefix = fullText.slice(Math.max(0, idx - CONTEXT_CHARS), idx);
+    const actualSuffix = fullText.slice(idx + target.length, idx + target.length + CONTEXT_CHARS);
+    if (item.prefix && !actualPrefix.endsWith(item.prefix.slice(-16))) {
+      return null;
+    }
+    if (item.suffix && !actualSuffix.startsWith(item.suffix.slice(0, 16))) {
+      return null;
+    }
+    return { start: idx, end: idx + target.length };
+  }
+
+  // Multiple occurrences: score by prefix + suffix exact overlap
+  const scored = occurrences.map((idx) => {
+    const actualPrefix = fullText.slice(Math.max(0, idx - CONTEXT_CHARS), idx);
+    const actualSuffix = fullText.slice(idx + target.length, idx + target.length + CONTEXT_CHARS);
+    let score = 0;
+    if (item.prefix && actualPrefix.endsWith(item.prefix.slice(-Math.min(24, item.prefix.length)))) {
+      score += 2;
+    }
+    if (item.suffix && actualSuffix.startsWith(item.suffix.slice(0, Math.min(24, item.suffix.length)))) {
+      score += 2;
+    }
+    if (typeof item.startOffset === 'number' && idx === item.startOffset) {
+      score += 1;
+    }
+    return { idx, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  if (scored[0].score === 0) {
+    // Ambiguous with zero disambiguating context -> do not guess
+    return null;
+  }
+  if (scored.length > 1 && scored[0].score === scored[1].score) {
+    // Still tied between two identical matches -> mark detached
+    return null;
+  }
+
+  return { start: scored[0].idx, end: scored[0].idx + target.length };
+}
+
+function wrapRangeWithMark(
+  segments: { node: Text; start: number; end: number }[],
+  matchStart: number,
+  matchEnd: number,
+  item: HighlightRestoreItem
+): void {
+  for (const seg of segments) {
+    if (seg.end <= matchStart || seg.start >= matchEnd) {
+      continue;
+    }
+    const localStart = Math.max(0, matchStart - seg.start);
+    const localEnd = Math.min(seg.node.length, matchEnd - seg.start);
+    if (localEnd <= localStart) continue;
+
+    let targetNode = seg.node;
+    if (localStart > 0) {
+      targetNode = targetNode.splitText(localStart);
+    }
+    if (localEnd - localStart < targetNode.length) {
+      targetNode.splitText(localEnd - localStart);
+    }
+
+    const mark = document.createElement('mark');
+    mark.className = 'sst-highlight';
+    mark.setAttribute('data-sst-annotation-id', item.annotationId);
+    mark.setAttribute('data-sst-hl-color', item.color);
+    if (item.hasNote) {
+      mark.setAttribute('data-sst-has-note', 'true');
+    }
+    targetNode.parentNode?.insertBefore(mark, targetNode);
+    mark.appendChild(targetNode);
+  }
+}
+
+export function restoreHighlightsInRoot(
+  root: HTMLElement,
+  items: HighlightRestoreItem[]
+): RestoreHighlightsResult {
+  unwrapExistingHighlights(root);
+
+  const anchoredIds: string[] = [];
+  const detachedIds: string[] = [];
+
+  for (const item of items) {
+    const blockEl = root.querySelector<HTMLElement>(
+      `[data-sst-block-id="${CSS?.escape ? CSS.escape(item.blockId) : item.blockId}"]`
+    );
+    if (!blockEl || blockEl.closest('[data-sst-no-annotate]')) {
+      detachedIds.push(item.annotationId);
+      continue;
+    }
+
+    const { fullText, segments } = collectBlockTextNodes(blockEl);
+    const match = findUnambiguousMatch(fullText, item);
+    if (!match) {
+      detachedIds.push(item.annotationId);
+      continue;
+    }
+
+    wrapRangeWithMark(segments, match.start, match.end, item);
+    anchoredIds.push(item.annotationId);
+  }
+
+  return { anchoredIds, detachedIds };
+}
+
+function extractOutline(root: HTMLElement): LectureOutlineItem[] {
+  const sections = Array.from(root.querySelectorAll<HTMLElement>('[data-sst-section-id]'));
+  return sections
+    .map((sec) => {
+      const sectionId = sec.getAttribute('data-sst-section-id') || '';
+      const heading = sec.querySelector('h1, h2, h3, h4');
+      const title = (heading?.textContent || sectionId).trim();
+      const level = heading ? Number(heading.tagName.slice(1)) || 2 : 2;
+      return { sectionId, title, level };
+    })
+    .filter((item) => Boolean(item.sectionId));
+}
+
+function applyThemeToDocument(theme: 'light' | 'dark'): void {
+  const root = document.documentElement;
+  root.setAttribute('data-theme', theme);
+  root.classList.remove('light', 'dark');
+  root.classList.add(theme);
+}
+
+export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBridgeHandle {
+  const rootSelector = options.rootSelector || '[data-sst-lecture-root]';
+  const rootEl = document.querySelector<HTMLElement>(rootSelector);
+
+  let port: MessagePort | null = null;
+  let observer: IntersectionObserver | null = null;
+  let lastReportedSection = '';
+
+  const send = (msg: LectureToParentMessage) => {
+    if (port) {
+      port.postMessage(msg);
+    } else if (window.parent && window.parent !== window) {
+      window.parent.postMessage(msg, '*');
+    }
+  };
+
+  const sendOutline = () => {
+    if (!rootEl) return;
+    send({
+      type: 'sst:bridge:toc',
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      sections: extractOutline(rootEl),
+    });
+  };
+
+  let lastReportedHeight = 0;
+
+  const sendHeight = () => {
+    const height = Math.ceil(
+      Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0)
+    );
+    if (height > 0 && Math.abs(height - lastReportedHeight) >= 2) {
+      lastReportedHeight = height;
+      send({
+        type: 'sst:bridge:resize',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        height,
+      });
+    }
+  };
+
+  const handleParentMessage = (raw: unknown) => {
+    if (!isValidBridgeMessage(raw)) return;
+    const msg = raw as ParentToLectureMessage;
+
+    switch (msg.type) {
+      case 'sst:bridge:init':
+        applyThemeToDocument(msg.theme);
+        sendOutline();
+        sendHeight();
+        break;
+      case 'sst:bridge:set_theme':
+        applyThemeToDocument(msg.theme);
+        sendHeight();
+        break;
+      case 'sst:bridge:request_outline':
+        sendOutline();
+        break;
+      case 'sst:bridge:navigate_section': {
+        if (!rootEl) break;
+        const sec = rootEl.querySelector<HTMLElement>(
+          `[data-sst-section-id="${msg.sectionId}"]`
+        );
+        sec?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        break;
+      }
+      case 'sst:bridge:jump_annotation': {
+        if (!rootEl) break;
+        const mark = rootEl.querySelector<HTMLElement>(
+          `mark.sst-highlight[data-sst-annotation-id="${msg.annotationId}"]`
+        );
+        if (mark) {
+          mark.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          mark.classList.add('sst-highlight-flash');
+          window.setTimeout(() => mark.classList.remove('sst-highlight-flash'), 1200);
+        }
+        break;
+      }
+      case 'sst:bridge:restore_highlights': {
+        if (!rootEl) break;
+        const res = restoreHighlightsInRoot(rootEl, msg.highlights);
+        send({
+          type: 'sst:bridge:highlights_restored',
+          protocolVersion: BRIDGE_PROTOCOL_VERSION,
+          anchoredIds: res.anchoredIds,
+          detachedIds: res.detachedIds,
+        });
+        break;
+      }
+      case 'sst:bridge:set_reader_settings': {
+        if (msg.settings.fontScale) {
+          document.documentElement.setAttribute('data-font-scale', msg.settings.fontScale);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  };
+
+  const onWindowMessage = (event: MessageEvent) => {
+    if (event.source !== window.parent) return;
+    if (!isValidBridgeMessage(event.data)) return;
+    if (event.data.type === 'sst:bridge:init' && event.ports && event.ports[0]) {
+      port = event.ports[0];
+      port.onmessage = (portEvent) => handleParentMessage(portEvent.data);
+      port.start();
+      handleParentMessage(event.data);
+    }
+  };
+
+  const onSelectionUp = () => {
+    if (!rootEl) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+    const selectedText = sel.toString().trim();
+    if (!selectedText) return;
+
+    const range = sel.getRangeAt(0);
+    const commonEl =
+      range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+        ? (range.commonAncestorContainer as HTMLElement)
+        : range.commonAncestorContainer.parentElement;
+
+    if (!commonEl || commonEl.closest('[data-sst-no-annotate], input, textarea, button, select')) {
+      return;
+    }
+
+    const blockEl = commonEl.closest<HTMLElement>('[data-sst-block-id]');
+    const sectionEl = commonEl.closest<HTMLElement>('[data-sst-section-id]');
+    if (!blockEl || !sectionEl || !rootEl.contains(blockEl)) {
+      return;
+    }
+
+    const { fullText } = collectBlockTextNodes(blockEl);
+    const startOffset = fullText.indexOf(selectedText);
+    const endOffset = startOffset >= 0 ? startOffset + selectedText.length : 0;
+    const prefix =
+      startOffset >= 0 ? fullText.slice(Math.max(0, startOffset - CONTEXT_CHARS), startOffset) : '';
+    const suffix =
+      startOffset >= 0 ? fullText.slice(endOffset, endOffset + CONTEXT_CHARS) : '';
+
+    const rect = range.getBoundingClientRect();
+    const anchor: AnnotationAnchor = {
+      sectionId: sectionEl.getAttribute('data-sst-section-id') || '',
+      blockId: blockEl.getAttribute('data-sst-block-id') || '',
+      selectedText,
+      prefix,
+      suffix,
+      startOffset: Math.max(0, startOffset),
+      endOffset: Math.max(0, endOffset),
+    };
+
+    send({
+      type: 'sst:bridge:selection',
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      anchor,
+      rect: {
+        top: rect.top,
+        left: rect.left,
+        width: rect.width,
+        height: rect.height,
+      },
+    });
+  };
+
+  const onRootClick = (event: MouseEvent) => {
+    const target = event.target as HTMLElement | null;
+    const mark = target?.closest<HTMLElement>('mark.sst-highlight[data-sst-annotation-id]');
+    if (!mark) return;
+    const annotationId = mark.getAttribute('data-sst-annotation-id');
+    if (!annotationId) return;
+    const rect = mark.getBoundingClientRect();
+    send({
+      type: 'sst:bridge:highlight_click',
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      annotationId,
+      rect: {
+        top: rect.top,
+        left: rect.left,
+        width: rect.width,
+        height: rect.height,
+      },
+    });
+  };
+
+  let activeHoverMark: HTMLElement | null = null;
+
+  const onRootMouseOver = (event: MouseEvent) => {
+    const target = event.target as HTMLElement | null;
+    const mark = target?.closest<HTMLElement>('mark.sst-highlight[data-sst-annotation-id]') || null;
+    if (!mark || mark === activeHoverMark) return;
+    activeHoverMark = mark;
+    const annotationId = mark.getAttribute('data-sst-annotation-id');
+    if (!annotationId) return;
+    const rect = mark.getBoundingClientRect();
+    send({
+      type: 'sst:bridge:highlight_hover',
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      annotationId,
+      rect: {
+        top: rect.top,
+        left: rect.left,
+        width: rect.width,
+        height: rect.height,
+      },
+    });
+  };
+
+  const onRootMouseOut = (event: MouseEvent) => {
+    if (!activeHoverMark) return;
+    const related = event.relatedTarget as HTMLElement | null;
+    if (related && activeHoverMark.contains(related)) {
+      return;
+    }
+    const annotationId = activeHoverMark.getAttribute('data-sst-annotation-id');
+    activeHoverMark = null;
+    if (!annotationId) return;
+    send({
+      type: 'sst:bridge:highlight_hover_end',
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      annotationId,
+    });
+  };
+
+  let resizeObserver: ResizeObserver | null = null;
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => sendHeight());
+    resizeObserver.observe(document.documentElement);
+    if (document.body) {
+      resizeObserver.observe(document.body);
+    }
+  }
+
+  window.addEventListener('message', onWindowMessage);
+  window.addEventListener('resize', sendHeight);
+  document.addEventListener('mouseup', onSelectionUp);
+  document.addEventListener('touchend', onSelectionUp);
+  rootEl?.addEventListener('click', onRootClick);
+  rootEl?.addEventListener('mouseover', onRootMouseOver);
+  rootEl?.addEventListener('mouseout', onRootMouseOut);
+
+  if (rootEl && typeof IntersectionObserver !== 'undefined') {
+    observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.filter((e) => e.isIntersecting);
+        if (visible.length === 0) return;
+        visible.sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+        const secId = visible[0].target.getAttribute('data-sst-section-id') || '';
+        if (secId && secId !== lastReportedSection) {
+          lastReportedSection = secId;
+          const maxScroll = Math.max(
+            1,
+            document.documentElement.scrollHeight - window.innerHeight
+          );
+          send({
+            type: 'sst:bridge:reading_position',
+            protocolVersion: BRIDGE_PROTOCOL_VERSION,
+            sectionId: secId,
+            scrollRatio: Math.min(1, Math.max(0, window.scrollY / maxScroll)),
+          });
+        }
+      },
+      { rootMargin: '-10% 0px -65% 0px', threshold: [0, 0.25] }
+    );
+    rootEl.querySelectorAll('[data-sst-section-id]').forEach((el) => observer?.observe(el));
+  }
+
+  // Announce readiness to parent shell
+  send({
+    type: 'sst:bridge:ready',
+    protocolVersion: BRIDGE_PROTOCOL_VERSION,
+  });
+  sendOutline();
+  sendHeight();
+
+  return {
+    emitInteraction(componentId, eventName, detail) {
+      send({
+        type: 'sst:bridge:interaction',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        componentId,
+        eventName,
+        detail,
+      });
+    },
+    refreshOutline() {
+      sendOutline();
+    },
+    destroy() {
+      window.removeEventListener('message', onWindowMessage);
+      window.removeEventListener('resize', sendHeight);
+      document.removeEventListener('mouseup', onSelectionUp);
+      document.removeEventListener('touchend', onSelectionUp);
+      rootEl?.removeEventListener('click', onRootClick);
+      rootEl?.removeEventListener('mouseover', onRootMouseOver);
+      rootEl?.removeEventListener('mouseout', onRootMouseOut);
+      observer?.disconnect();
+      resizeObserver?.disconnect();
+      port?.close();
+      port = null;
+    },
+  };
+}

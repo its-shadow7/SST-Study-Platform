@@ -39,9 +39,10 @@ from api.routes import (
     notes_router,
     comments_router,
     quizzes_router,
-    scratchpad_router,
     moderation_router,
     notifications_router,
+    content_delivery_router,
+    annotations_router,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -397,6 +398,7 @@ app.include_router(auth_router)
 app.include_router(notes_router)
 app.include_router(comments_router)
 app.include_router(quizzes_router)
-app.include_router(scratchpad_router)
 app.include_router(moderation_router)
 app.include_router(notifications_router)
+app.include_router(content_delivery_router)
+app.include_router(annotations_router)

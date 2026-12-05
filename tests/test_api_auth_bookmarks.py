@@ -671,7 +671,7 @@ def test_concurrent_refresh_rotation_is_atomic(dev_client):
 
 def test_delete_account_cleans_private_data_and_anonymizes_threads(dev_client):
     """
-    Account deletion deletes private data (user, sessions, bookmarks, scratchpads,
+    Account deletion deletes private data (user, sessions, bookmarks,
     quizzes, notifications), scrubs vote/report/audit references, deletes leaf comments,
     and redacts/anonymizes comments anchored by peer replies.
     """
@@ -721,9 +721,8 @@ def test_delete_account_cleans_private_data_and_anonymizes_threads(dev_client):
     csrf_b = resp_b.json()["csrf_token"]
 
     try:
-        # User A creates bookmark, scratchpad, quiz attempt, parent comment, and leaf comment
+        # User A creates bookmark, quiz attempt, parent comment, and leaf comment
         assert client_a.put(f"/api/bookmarks/{note_id}", headers={"x-csrf-token": csrf_a}).status_code in (200, 201)
-        assert client_a.put(f"/api/notes/{note_id}/scratchpad", json={"content": "Private notes"}, headers={"x-csrf-token": csrf_a}).status_code == 200
         assert client_a.put(
             f"/api/notes/{note_id}/quiz/attempt",
             json={"selected_answers": {"q1": ["a"]}, "checked_questions": {"q1": True}, "is_completed": True},
@@ -765,7 +764,6 @@ def test_delete_account_cleans_private_data_and_anonymizes_threads(dev_client):
         assert client_a.get("/api/users/me").status_code == 401
         assert client_b.get(f"/api/users/{uname_a}/profile").status_code == 404
         assert not any(k.startswith(f"{id_a}:") for k in in_memory_store.bookmarks)
-        assert not any(k.startswith(f"{id_a}:") for k in in_memory_store.scratchpads)
         assert not any(k.startswith(f"{id_a}:") for k in in_memory_store.quiz_attempts)
         assert not any(n.get("user_id") == id_a for n in in_memory_store.notifications.values())
 

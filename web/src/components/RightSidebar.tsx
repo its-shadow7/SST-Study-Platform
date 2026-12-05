@@ -1,55 +1,32 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect } from 'react';
 import { NoteSection } from '@/types/note';
-import { Scratchpad } from '@/components/Scratchpad';
-import { fetchScratchpadSummary } from '@/services/workspaceService';
-import { useAuth } from '@/context/AuthContext';
-import {
-  AlignLeft,
-  PenLine,
-  Maximize2,
-  Minimize2
-} from 'lucide-react';
+import { AlignLeft, Highlighter } from 'lucide-react';
+import { AnnotationItem } from '@/features/annotations/annotationsService';
+import { HighlightsPanel } from '@/features/annotations/HighlightsPanel';
 
 interface RightSidebarProps {
   noteId: string;
   sections: NoteSection[];
+  onNavigateSection?: (sectionId: string) => void;
+  annotations?: AnnotationItem[];
+  detachedAnnotationIds?: Set<string>;
+  onJumpAnnotation?: (annotation: AnnotationItem) => void;
+  onEditAnnotation?: (annotation: AnnotationItem) => void;
+  onDeleteAnnotation?: (annotationId: string) => void;
 }
 
-export const RightSidebar: React.FC<RightSidebarProps> = ({ noteId, sections }) => {
-  const { user } = useAuth();
-  const [activeTab, setActiveTab] = useState<'toc' | 'notes'>('toc');
-  const [isExpanded, setIsExpanded] = useState<boolean>(false);
-  const [hasPersonalNotes, setHasPersonalNotes] = useState<boolean>(false);
+export const RightSidebar: React.FC<RightSidebarProps> = ({
+  sections,
+  onNavigateSection,
+  annotations,
+  detachedAnnotationIds,
+  onJumpAnnotation,
+  onEditAnnotation,
+  onDeleteAnnotation,
+}) => {
+  const [activeTab, setActiveTab] = useState<'outline' | 'highlights'>('outline');
   const [activeSectionId, setActiveSectionId] = useState<string>('');
-
-  const handleHasNotesChange = useCallback((has: boolean) => {
-    setHasPersonalNotes(has);
-  }, []);
-
-  // Check lightweight scratchpad summary so indicator dot does not trigger a full scratchpad GET
-  useEffect(() => {
-    if (!user?.user_id || !noteId) {
-      setHasPersonalNotes(false);
-      return;
-    }
-
-    let isSubscribed = true;
-    fetchScratchpadSummary()
-      .then((noteIds) => {
-        if (isSubscribed) {
-          setHasPersonalNotes(noteIds.includes(noteId));
-        }
-      })
-      .catch(() => {
-        if (isSubscribed) {
-          setHasPersonalNotes(false);
-        }
-      });
-
-    return () => {
-      isSubscribed = false;
-    };
-  }, [noteId, user?.user_id]);
+  const supportsHighlights = Array.isArray(annotations);
 
   // Intersection observer for Table of Contents
   useEffect(() => {
@@ -70,12 +47,14 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ noteId, sections }) 
       },
       {
         rootMargin: '-10% 0px -65% 0px',
-        threshold: [0, 0.25, 0.5]
+        threshold: [0, 0.25, 0.5],
       }
     );
 
     sections.forEach((sec) => {
-      const el = document.getElementById(sec.section_id) || document.getElementById(`section-${sec.section_id}`);
+      const el =
+        document.getElementById(sec.section_id) ||
+        document.getElementById(`section-${sec.section_id}`);
       if (el) observer.observe(el);
     });
 
@@ -83,7 +62,14 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ noteId, sections }) 
   }, [sections, activeSectionId]);
 
   const scrollToSection = (sectionId: string) => {
-    const el = document.getElementById(sectionId) || document.getElementById(`section-${sectionId}`);
+    if (onNavigateSection) {
+      onNavigateSection(sectionId);
+      setActiveSectionId(sectionId);
+      return;
+    }
+    const el =
+      document.getElementById(sectionId) ||
+      document.getElementById(`section-${sectionId}`);
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
       setActiveSectionId(sectionId);
@@ -92,60 +78,56 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ noteId, sections }) 
 
   return (
     <aside
-      className={`shrink-0 sticky top-14 h-[calc(100vh-3.5rem)] hidden xl:flex flex-col select-none transition-all duration-200 ${isExpanded && activeTab === 'notes'
-          ? 'w-[480px] z-30 bg-white dark:bg-[#09090b] border-l border-zinc-200 dark:border-white/10 shadow-2xl'
-          : 'w-72 border-l border-zinc-200 dark:border-white/[0.08] bg-white/90 dark:bg-[#09090b]/80 backdrop-blur-sm'
-        }`}
-      aria-label="Sidebar utility island"
+      className="shrink-0 sticky top-14 h-[calc(100vh-3.5rem)] hidden xl:flex flex-col select-none transition-all duration-200 w-72 border-l border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur-sm"
+      aria-label="On This Page outline and highlights"
     >
-      {/* 1. Header: Segmented Control [ On This Page | My Notes ] & Expand Button */}
-      <div className="flex items-center justify-between px-3.5 py-3 border-b border-zinc-200 dark:border-white/[0.08] bg-zinc-50/70 dark:bg-black/20 shrink-0">
-        <div className="flex items-center p-0.5 rounded-lg bg-zinc-100 dark:bg-white/[0.04] border border-zinc-200 dark:border-white/10 text-xs">
-          <button
-            onClick={() => setActiveTab('toc')}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md transition-all ${activeTab === 'toc'
-                ? 'bg-white dark:bg-white/10 text-zinc-900 dark:text-zinc-100 shadow-sm font-medium'
-                : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
+      <div className="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 shrink-0">
+        {supportsHighlights ? (
+          <div className="flex items-center p-0.5 rounded-md bg-[var(--bg-subtle)] border border-[var(--border-subtle)] text-xs w-full">
+            <button
+              type="button"
+              onClick={() => setActiveTab('outline')}
+              className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1 rounded transition-colors ${
+                activeTab === 'outline'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] font-medium shadow-sm'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
-          >
-            <AlignLeft className="w-3.5 h-3.5" />
+            >
+              <AlignLeft className="w-3.5 h-3.5" />
+              <span>Outline</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('highlights')}
+              className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1 rounded transition-colors ${
+                activeTab === 'highlights'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] font-medium shadow-sm'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Highlighter className="w-3.5 h-3.5" />
+              <span>Highlights ({annotations?.length || 0})</span>
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2 px-1 text-xs font-medium text-[var(--text-primary)]">
+            <AlignLeft className="w-3.5 h-3.5 text-[var(--text-muted)]" />
             <span>On This Page</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('notes')}
-            className={`relative flex items-center gap-1.5 px-2.5 py-1 rounded-md transition-all ${activeTab === 'notes'
-                ? 'bg-white dark:bg-white/10 text-zinc-900 dark:text-zinc-100 shadow-sm font-medium'
-                : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
-              }`}
-          >
-            <PenLine className="w-3.5 h-3.5" />
-            <span>My Notes</span>
-            {hasPersonalNotes && (
-              <span className="w-1.5 h-1.5 rounded-full bg-blue-500 ring-2 ring-white dark:ring-[#09090b]" />
-            )}
-          </button>
-        </div>
-
-        {/* Expand / Minimize Drawer Toggle Button (active in My Notes tab) */}
-        {activeTab === 'notes' && (
-          <button
-            onClick={() => setIsExpanded((prev) => !prev)}
-            title={isExpanded ? 'Collapse to standard width' : 'Expand to reading drawer'}
-            aria-label={isExpanded ? 'Collapse notes' : 'Expand notes'}
-            className="p-1.5 rounded-md hover:bg-zinc-100 dark:hover:bg-white/5 border border-transparent hover:border-zinc-200 dark:hover:border-white/10 text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 transition-colors"
-          >
-            {isExpanded ? (
-              <Minimize2 className="w-3.5 h-3.5" />
-            ) : (
-              <Maximize2 className="w-3.5 h-3.5" />
-            )}
-          </button>
+          </div>
         )}
       </div>
 
-      {/* 2. Main Content Body: Table of Contents or Scratchpad */}
-      {activeTab === 'toc' ? (
+      {activeTab === 'highlights' && supportsHighlights ? (
+        <div className="flex-1 overflow-y-auto">
+          <HighlightsPanel
+            annotations={annotations || []}
+            detachedIds={detachedAnnotationIds}
+            onJump={(ann) => onJumpAnnotation?.(ann)}
+            onEdit={(ann) => onEditAnnotation?.(ann)}
+            onDelete={(id) => onDeleteAnnotation?.(id)}
+          />
+        </div>
+      ) : (
         <div className="flex-1 py-4 pl-5 pr-3 overflow-y-auto">
           <nav className="flex flex-col space-y-1 text-sm" aria-label="Page sections">
             {sections.map((sec) => {
@@ -154,25 +136,17 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ noteId, sections }) 
                 <button
                   key={sec.section_id}
                   onClick={() => scrollToSection(sec.section_id)}
-                  className={`group flex items-start text-left py-1.5 pl-3 -ml-px transition-all duration-150 border-l ${isActive
-                      ? 'border-blue-500 text-blue-600 dark:text-zinc-100 font-medium'
-                      : 'border-transparent text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 hover:border-zinc-300 dark:hover:border-white/20'
-                    }`}
+                  className={`group flex items-start text-left py-1.5 pl-3 -ml-px transition-all duration-150 border-l ${
+                    isActive
+                      ? 'border-[var(--accent-primary)] text-[var(--accent-primary)] font-medium'
+                      : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]'
+                  }`}
                 >
-                  <span className="line-clamp-2 leading-snug text-[13px]">
-                    {sec.heading}
-                  </span>
+                  <span className="line-clamp-2 leading-snug text-[13px]">{sec.heading}</span>
                 </button>
               );
             })}
           </nav>
-        </div>
-      ) : (
-        <div className="flex-1 overflow-hidden">
-          <Scratchpad
-            noteId={noteId}
-            onHasNotesChange={handleHasNotesChange}
-          />
         </div>
       )}
     </aside>

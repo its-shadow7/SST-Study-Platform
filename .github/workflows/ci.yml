@@ -22,6 +22,11 @@ jobs:
           cache: 'pip'
           cache-dependency-path: api/requirements.txt
 
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -208,3 +213,21 @@ jobs:
         run: |
           cd web
           npm run build
+
+      - name: Validate and build pilot HTML lecture
+        run: |
+          if [ -d content/lectures/cn-t5-l06 ]; then
+            npm run lecture:validate -- --id cn-t5-l06
+            npm run lecture:build -- --id cn-t5-l06
+          else
+            echo "Skipping private content/lectures validation in CI"
+          fi
+
+      - name: Verify immutable published lectures and assemble Worker assets
+        run: |
+          if [ -f content/published/index.json ]; then
+            npm run lecture:verify-published
+            npm run content:assets
+          else
+            echo "Skipping private content/published verification in CI"
+          fi

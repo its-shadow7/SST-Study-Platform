@@ -119,7 +119,7 @@ export const ModerationPage: React.FC = () => {
   }
 
   return (
-    <div className="min-h-[calc(100vh-3.5rem)] bg-slate-50 dark:bg-[#09090b] text-zinc-800 dark:text-zinc-200 py-10 px-4 sm:px-8 max-w-5xl mx-auto space-y-6 transition-colors duration-300">
+    <div className="min-h-[calc(100vh-3.5rem)] bg-slate-50 dark:bg-[#09090b] text-zinc-800 dark:text-zinc-200 py-5 px-3 sm:px-5 max-w-7xl mx-auto space-y-4 transition-colors duration-300">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-zinc-200 dark:border-white/[0.08] pb-6">
         <div>
@@ -135,7 +135,7 @@ export const ModerationPage: React.FC = () => {
           </h1>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
             {mainTab === 'queue'
-              ? 'Review reported and AI-quarantined comments to maintain academic standards across SST Study Platform.'
+              ? 'Review reported and auto-quarantined comments to maintain academic standards across SST Study Platform.'
               : 'Chronological audit trail of automated flags, approval decisions, and redacting actions.'}
           </p>
         </div>
@@ -223,7 +223,7 @@ export const ModerationPage: React.FC = () => {
                 }`}
               >
                 <Bot className="w-3 h-3 text-rose-500 dark:text-rose-400" />
-                <span>AI Quarantined ({quarantinedCount})</span>
+                <span>Auto-Quarantined ({quarantinedCount})</span>
               </button>
             </div>
 
@@ -288,7 +288,7 @@ export const ModerationPage: React.FC = () => {
                         {isQuarantined ? (
                           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-rose-500/10 text-rose-700 dark:text-rose-400 border border-rose-500/20">
                             <Bot className="w-3.5 h-3.5" />
-                            <span>AI Quarantined</span>
+                            <span>Auto-Quarantined</span>
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-500/20">

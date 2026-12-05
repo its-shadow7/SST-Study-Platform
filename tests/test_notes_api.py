@@ -822,7 +822,7 @@ def test_mongo_notes_repo_isolated_from_in_memory_store(monkeypatch):
             comments=mem_bundle.comments,
             notifications=mem_bundle.notifications,
             quizzes=mem_bundle.quizzes,
-            scratchpads=mem_bundle.scratchpads,
+            annotations=mem_bundle.annotations,
         )
         monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "")
         monkeypatch.setattr(settings, "ALLOW_DEV_MOCK_LOGIN", True)
@@ -928,7 +928,7 @@ def test_quiz_attempt_save_and_reset_rate_limits(client, monkeypatch):
 
 
 def test_metadata_only_note_access_projection_and_authz(client):
-    """Comments & scratchpad access gates use metadata-only lookup while enforcing 404/403."""
+    """Comments access gates use metadata-only lookup while enforcing 404/403."""
     from fastapi.testclient import TestClient
     from api.core.database import ensure_in_memory_seeded
     from api.index import app
@@ -994,12 +994,11 @@ def test_metadata_only_note_access_projection_and_authz(client):
         cookies = login.cookies
 
         assert client.get("/api/notes/cn-t5-l02/comments?sort=top", headers=_with_cookies(cookies)).status_code == 200
-        assert client.get("/api/notes/cn-t5-l02/scratchpad", headers=_with_cookies(cookies)).status_code == 200
         assert calls["full"] == []
-        assert calls["meta"] == ["cn-t5-l02", "cn-t5-l02"]
+        assert calls["meta"] == ["cn-t5-l02"]
 
         assert client.get(f"/api/notes/{draft_id}/comments?sort=top", headers=_with_cookies(cookies)).status_code == 403
-        assert client.get(f"/api/notes/{locked_id}/scratchpad", headers=_with_cookies(cookies)).status_code == 403
+        assert client.get(f"/api/notes/{locked_id}/comments?sort=top", headers=_with_cookies(cookies)).status_code == 403
         assert client.get("/api/notes/nonexistent-meta-xyz/comments?sort=top", headers=_with_cookies(cookies)).status_code == 404
         assert calls["full"] == []
 
@@ -1131,8 +1130,6 @@ def test_parallel_user_and_note_reads_enforce_authz_boundaries(client):
         assert client.get("/api/notes/cn-t5-l02", headers=_with_cookies(cookies)).status_code == 200
         barrier.reset()
         assert client.get("/api/notes/cn-t5-l02/comments?sort=top", headers=_with_cookies(cookies)).status_code == 200
-        barrier.reset()
-        assert client.get("/api/notes/cn-t5-l02/scratchpad", headers=_with_cookies(cookies)).status_code == 200
         assert comments_calls == [("cn-t5-l02", "top")]
 
         # Authorization failures must NEVER call comments.list_for_note

@@ -68,7 +68,7 @@ def test_dev_server_timing_enabled_with_granular_metrics_and_safe_logs(caplog, m
             for path in (
                 "/api/notes/cn-t5-l02",
                 "/api/notes/cn-t5-l02/comments?sort=top",
-                "/api/notes/cn-t5-l02/scratchpad",
+                "/api/notes/cn-t5-l02/quiz/attempt",
             ):
                 resp = client.get(path, headers={**headers, "X-Request-ID": "req-timing-dev-01"})
                 assert resp.status_code == 200
@@ -95,7 +95,7 @@ def test_dev_server_timing_enabled_with_granular_metrics_and_safe_logs(caplog, m
         logged_paths = {entry["path"] for entry in http_logs}
         assert "/api/notes/cn-t5-l02" in logged_paths
         assert "/api/notes/cn-t5-l02/comments" in logged_paths
-        assert "/api/notes/cn-t5-l02/scratchpad" in logged_paths
+        assert "/api/notes/cn-t5-l02/quiz/attempt" in logged_paths
         for entry in http_logs:
             assert entry["request_id"] == "req-timing-dev-01"
             assert set(entry["timings"].keys()) == set(_EXPECTED_METRIC_KEYS)

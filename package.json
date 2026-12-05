@@ -2,17 +2,33 @@
   "name": "sst-study-platform",
   "version": "1.1.0",
   "private": true,
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "description": "Study Platform for Scaler School of Technology",
   "scripts": {
     "build": "npm --prefix web run build",
     "dev": "node scripts/dev.js",
     "dev:api": "uvicorn api.index:app --reload --port 8000",
+    "dev:content": "uvicorn api.content_gateway:content_app --reload --port 8001",
     "dev:web": "npm --prefix web run dev",
     "bootstrap": "python scripts/seed_db.py",
     "seed": "python scripts/seed_db.py",
     "clean:db": "python scripts/clean_db.py",
     "set:role": "python scripts/set_role.py",
     "test:api": "pytest tests/ -v",
-    "test:web": "npm --prefix web test"
+    "test:web": "npm --prefix web test",
+    "lecture:new": "node scripts/lectures/cli.mjs new",
+    "lecture:dev": "node scripts/lectures/cli.mjs dev",
+    "lecture:validate": "node scripts/lectures/cli.mjs validate",
+    "lecture:build": "node scripts/lectures/cli.mjs build",
+    "lecture:preview": "node scripts/lectures/cli.mjs preview",
+    "lecture:release": "node scripts/lectures/cli.mjs release",
+    "lecture:verify-published": "node scripts/lectures/cli.mjs verify-published",
+    "lecture:publish": "node scripts/lectures/cli.mjs publish",
+    "content:assets": "node scripts/lectures/cli.mjs worker-assets",
+    "worker:install": "npm --prefix infra/cloudflare-worker install",
+    "worker:dev": "npm --prefix infra/cloudflare-worker run dev",
+    "worker:deploy": "npm run content:assets && npm --prefix infra/cloudflare-worker run deploy"
   }
 }

@@ -136,10 +136,19 @@ def test_settings_production_invariant_validation():
         COOKIE_SECURE=True,
         ALLOW_DEV_MOCK_LOGIN=False,
         APP_ORIGIN="https://study.sst.dev",
+        LECTURE_STORAGE_BACKEND="worker_assets",
+        CONTENT_ORIGIN="https://sst-lecture-content.example.workers.dev",
+        CONTENT_CAPABILITY_SECRET="a" * 64,
     )
 
-    # Valid 2048-bit key + HTTPS origin passes
+    # Valid 2048-bit key + HTTPS origin + worker_assets (no S3 vars) passes
     assert Settings(**base_valid).validate_production_invariants() == []
+
+    # Production rejects local lecture backend, short capability secret, and same-origin content
+    assert any("LECTURE_STORAGE_BACKEND" in e for e in Settings(**{**base_valid, "LECTURE_STORAGE_BACKEND": "local"}).validate_production_invariants())
+    assert any("CONTENT_CAPABILITY_SECRET" in e for e in Settings(**{**base_valid, "CONTENT_CAPABILITY_SECRET": "short"}).validate_production_invariants())
+    assert any("CONTENT_ORIGIN" in e for e in Settings(**{**base_valid, "CONTENT_ORIGIN": "https://study.sst.dev"}).validate_production_invariants())
+    assert any("LECTURE_S3_*" in e for e in Settings(**{**base_valid, "LECTURE_STORAGE_BACKEND": "s3"}).validate_production_invariants())
 
     # Valid larger (3072-bit) RSA key passes
     priv_3072, pub_3072 = _encode_pair(rsa.generate_private_key(public_exponent=65537, key_size=3072))
@@ -389,7 +398,6 @@ def test_slow_sync_dependency_does_not_block_async_event_loop(monkeypatch):
     from api.routes.auth import get_me, login_google, refresh_session
     from api.routes.comments import create_comment
     from api.routes.notes import list_notes
-    from api.routes.scratchpad import save_scratchpad
 
     assert not inspect.iscoroutinefunction(get_current_student)
     assert not inspect.iscoroutinefunction(require_moderator)
@@ -398,7 +406,6 @@ def test_slow_sync_dependency_does_not_block_async_event_loop(monkeypatch):
     assert inspect.iscoroutinefunction(login_google)
     assert inspect.iscoroutinefunction(refresh_session)
     assert inspect.iscoroutinefunction(create_comment)
-    assert inspect.iscoroutinefunction(save_scratchpad)
     assert inspect.iscoroutinefunction(readiness_check)
 
     store = InMemoryStore()
@@ -432,7 +439,7 @@ def test_slow_sync_dependency_does_not_block_async_event_loop(monkeypatch):
         comments=real_bundle.comments,
         notifications=real_bundle.notifications,
         quizzes=real_bundle.quizzes,
-        scratchpads=real_bundle.scratchpads,
+        annotations=real_bundle.annotations,
     )
 
     token = create_access_jwt(sub="conc_loop_sub", email="loop.25bcs100@sst.scaler.com")
@@ -667,6 +674,9 @@ def test_production_startup_skips_runtime_seeding_and_index_ddl(monkeypatch):
     monkeypatch.setattr(settings, "COOKIE_SECURE", True)
     monkeypatch.setattr(settings, "ALLOW_DEV_MOCK_LOGIN", False)
     monkeypatch.setattr(settings, "APP_ORIGIN", "https://study.sst.dev")
+    monkeypatch.setattr(settings, "LECTURE_STORAGE_BACKEND", "worker_assets")
+    monkeypatch.setattr(settings, "CONTENT_ORIGIN", "https://sst-lecture-content.example.workers.dev")
+    monkeypatch.setattr(settings, "CONTENT_CAPABILITY_SECRET", "a" * 64)
 
     calls = {"indexes": 0, "seed_initial": 0, "seed_mongo": 0}
 

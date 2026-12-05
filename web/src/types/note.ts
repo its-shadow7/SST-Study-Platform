@@ -31,6 +31,28 @@ export interface Quiz {
   questions: QuizQuestion[];
 }
 
+export interface HtmlPackageVersion {
+  version: number;
+  checksum: string;
+  storage_prefix: string;
+  entry_file: string;
+  bridge_protocol_version: number;
+  status: 'published' | 'archived' | string;
+  created_at: string;
+  created_by?: string;
+}
+
+export interface HtmlPackageMetadata {
+  current_version: number;
+  storage_prefix: string;
+  entry_file: string;
+  content_checksum: string;
+  bridge_protocol_version: number;
+  published_at?: string | null;
+  published_by?: string | null;
+  versions: HtmlPackageVersion[];
+}
+
 export interface Note {
   schema_version: number;
   note_id: string;
@@ -45,6 +67,8 @@ export interface Note {
   sections: NoteSection[];
   last_updated: string;
   approval_status: 'draft' | 'approved' | string;
+  content_format?: 'legacy_json' | 'html_package';
+  html_package?: HtmlPackageMetadata | null;
   quiz?: Quiz | null;
 }
 
@@ -61,6 +85,8 @@ export interface NoteIndexItem {
   key_takeaways?: string[];
   last_updated: string;
   approval_status?: 'draft' | 'approved' | string;
+  content_format?: 'legacy_json' | 'html_package';
+  html_package?: HtmlPackageMetadata | null;
 }
 
 export interface User {
@@ -89,8 +115,6 @@ export interface Bookmark {
 export interface BookmarkListResponse {
   bookmarks: Bookmark[];
 }
-
-export type Theme = 'oled-slate' | 'minimalist-midnight' | 'clean-light';
 
 export interface NotificationItem {
   id: string;

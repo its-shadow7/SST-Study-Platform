@@ -2,7 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useRef, ReactNod
 import { User } from '../types/note';
 import { api, getCsrfToken, setCsrfToken } from '../services/apiClient';
 import { buildAuthCacheScope, setNotesCacheScope } from '../services/notesService';
-import { setWorkspaceCacheScope } from '../services/workspaceService';
+import { clearPrivateQueryCache } from '../app/providers/QueryProvider';
 
 interface AuthContextType {
   user: User | null;
@@ -34,7 +34,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const applyAuthenticatedUser = (nextUser: User | null) => {
     const scope = buildAuthCacheScope(nextUser);
     setNotesCacheScope(scope);
-    setWorkspaceCacheScope(scope);
+    clearPrivateQueryCache();
     setUser(nextUser);
   };
 

@@ -148,9 +148,10 @@ class _MongoUsersRepo:
         that still anchor active replies.
         """
         self._db[Collections.BOOKMARKS].delete_many({"user_id": user_id})
-        self._db[Collections.SCRATCHPADS].delete_many({"user_id": user_id})
         self._db[Collections.QUIZ_ATTEMPTS].delete_many({"user_id": user_id})
         self._db[Collections.NOTIFICATIONS].delete_many({"user_id": user_id})
+        self._db[Collections.ANNOTATIONS].delete_many({"user_id": user_id})
+        self._db[Collections.ANNOTATION_COLLECTIONS].delete_many({"user_id": user_id})
         self._sessions.delete_many({"user_id": user_id})
 
         comments_col = self._db[Collections.COMMENTS]
