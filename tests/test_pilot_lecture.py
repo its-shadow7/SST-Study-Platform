@@ -18,9 +18,39 @@ CLI_PATH = REPO_ROOT / "scripts" / "lectures" / "cli.mjs"
 
 
 def test_pilot_cn_t5_l06_validate_build_publish_and_serve(tmp_path, monkeypatch):
+    pilot_dir = REPO_ROOT / "content" / "lectures" / "cn-t5-l06"
+    if pilot_dir.is_dir():
+        lectures_dir = REPO_ROOT / "content" / "lectures"
+    else:
+        lectures_dir = tmp_path / "lectures"
+        scaffold = subprocess.run(
+            [
+                "node",
+                str(CLI_PATH),
+                "new",
+                "--id",
+                "cn-t5-l06",
+                "--template",
+                "interactive",
+                "--title",
+                "Shortest Path Routing - Dijkstra, Bellman-Ford & Minimum Spanning Tree (MST)",
+                "--subject",
+                "CN",
+                "--term",
+                "Term 5",
+                "--lectures-dir",
+                str(lectures_dir),
+            ],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert scaffold.returncode == 0, scaffold.stderr or scaffold.stdout
+
     # 1. Validate cn-t5-l06 source
     val = subprocess.run(
-        ["node", str(CLI_PATH), "validate", "--id", "cn-t5-l06"],
+        ["node", str(CLI_PATH), "validate", "--id", "cn-t5-l06", "--lectures-dir", str(lectures_dir)],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
@@ -30,7 +60,7 @@ def test_pilot_cn_t5_l06_validate_build_publish_and_serve(tmp_path, monkeypatch)
 
     # 2. Deterministic build
     b1 = subprocess.run(
-        ["node", str(CLI_PATH), "build", "--id", "cn-t5-l06"],
+        ["node", str(CLI_PATH), "build", "--id", "cn-t5-l06", "--lectures-dir", str(lectures_dir)],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
@@ -38,7 +68,7 @@ def test_pilot_cn_t5_l06_validate_build_publish_and_serve(tmp_path, monkeypatch)
     )
     assert b1.returncode == 0, b1.stderr or b1.stdout
 
-    dist_dir = REPO_ROOT / "content" / "lectures" / "cn-t5-l06" / "dist"
+    dist_dir = lectures_dir / "cn-t5-l06" / "dist"
     manifest = json.loads((dist_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["note_id"] == "cn-t5-l06"
     assert len(manifest["files"]) >= 3  # index.html + js + css

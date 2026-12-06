@@ -1,9 +1,16 @@
 import React from 'react';
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { SelectionToolbar } from '@/features/annotations/SelectionToolbar';
 import { HighlightsPanel } from '@/features/annotations/HighlightsPanel';
 import { AnnotationItem } from '@/features/annotations/annotationsService';
+import { IsolatedLectureFrame } from '@/features/lecture-bridge/IsolatedLectureFrame';
+import { BRIDGE_PROTOCOL_VERSION } from '@sst/lecture-bridge';
+import { api } from '@/services/apiClient';
+
+vi.mock('@/context/ThemeContext', () => ({
+  useTheme: () => ({ resolvedTheme: 'light' }),
+}));
 
 const sampleAnn: AnnotationItem = {
   id: 'ann-1',
@@ -135,5 +142,84 @@ describe('Annotations UI (SelectionToolbar & HighlightsPanel)', () => {
 
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it('invokes updated onHighlightHover callback over MessagePort after re-render', async () => {
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({
+      note_id: 'cn-t5-l06',
+      version: 1,
+      entry_url: 'https://content.test/c/tok/lectures/cn-t5-l06/versions/1/index.html',
+      expires_at: '2026-12-06T00:00:00Z',
+      bridge_protocol_version: 1,
+      content_checksum: 'abc',
+    });
+
+    const initialHover = vi.fn();
+    const updatedHover = vi.fn();
+    const { container, rerender } = render(
+      <IsolatedLectureFrame
+        noteId="cn-t5-l06"
+        title="Test Lecture"
+        onHighlightHover={initialHover}
+      />
+    );
+
+    const iframe = await waitFor(() => {
+      const el = container.querySelector('iframe');
+      expect(el).toBeTruthy();
+      return el!;
+    });
+
+    let capturedPort: MessagePort | null = null;
+    const fakeWin = {
+      postMessage: vi.fn((_msg: unknown, _origin: string, transfer?: Transferable[]) => {
+        capturedPort = (transfer?.[0] as MessagePort) || null;
+      }),
+    } as unknown as Window;
+
+    Object.defineProperty(iframe, 'contentWindow', {
+      value: fakeWin,
+      configurable: true,
+    });
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: fakeWin,
+        data: {
+          type: 'sst:bridge:ready',
+          protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        },
+      })
+    );
+
+    expect(capturedPort).toBeTruthy();
+
+    // Re-render with a new callback (simulating annotations finishing load after iframe ready)
+    rerender(
+      <IsolatedLectureFrame
+        noteId="cn-t5-l06"
+        title="Test Lecture"
+        onHighlightHover={updatedHover}
+      />
+    );
+
+    capturedPort!.postMessage({
+      type: 'sst:bridge:highlight_hover',
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      annotationId: 'ann-1',
+      rect: { top: 20, left: 30, width: 100, height: 18 },
+    });
+
+    await waitFor(() => {
+      expect(updatedHover).toHaveBeenCalledWith('ann-1', {
+        top: 20,
+        left: 30,
+        width: 100,
+        height: 18,
+      });
+    });
+    expect(initialHover).not.toHaveBeenCalled();
+
+    postSpy.mockRestore();
   });
 });

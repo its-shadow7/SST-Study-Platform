@@ -149,7 +149,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
         setToolbarRect(null);
       }
       hoverCloseTimerRef.current = null;
-    }, 260);
+    }, 380);
   };
 
   useEffect(() => {
@@ -266,7 +266,10 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
       await deleteAnnotation(annotationId);
       setAnnotations((prev) => prev.filter((a) => a.id !== annotationId));
       if (editingAnnotation?.id === annotationId) {
+        cancelHoverClose();
+        isToolbarLockedRef.current = false;
         setEditingAnnotation(null);
+        setToolbarRect(null);
       }
       toast.success('Annotation deleted');
     } catch {
@@ -786,7 +789,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
                       }}
                       onHighlightHover={(annId, rect) => {
                         cancelHoverClose();
-                        if (pendingSelection) return;
+                        if (pendingSelection || isToolbarLockedRef.current) return;
                         const found = annotations.find((a) => a.id === annId) || null;
                         if (found) {
                           isToolbarLockedRef.current = false;

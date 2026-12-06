@@ -64,7 +64,10 @@ def _run_harness(assets_dir: Path, secret: str, requests: list[dict], app_origin
 
 def test_worker_static_assets_gateway_authorization_and_security(tmp_path, monkeypatch):
     pub_dir = tmp_path / "pub"
-    shutil.copytree(REPO_ROOT / "content" / "published", pub_dir)
+    if (REPO_ROOT / "content" / "published" / "index.json").is_file():
+        shutil.copytree(REPO_ROOT / "content" / "published", pub_dir)
+    else:
+        add_published_version(pub_dir, "cn-t5-l06", 1, fixture_asset_files("cn-v1"))
     add_published_version(pub_dir, "fixture-assets", 1, fixture_asset_files("v1"))
     add_published_version(pub_dir, "fixture-assets", 2, fixture_asset_files("v2"))
 

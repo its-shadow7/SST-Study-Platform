@@ -100,18 +100,24 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose, showNoteInput, handleSubmit]);
 
+  const placement: 'above' | 'below' | null = anchorRect
+    ? anchorRect.top < (mode === 'edit' ? 280 : 180)
+      ? 'below'
+      : 'above'
+    : null;
+
   const floatingStyle: React.CSSProperties | undefined = anchorRect
     ? (() => {
         const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
         const left = Math.max(12, Math.min(vw - 432, anchorRect.left + anchorRect.width / 2 - 210));
-        if (anchorRect.top < 180) {
+        if (placement === 'below') {
           return {
-            top: Math.max(12, anchorRect.top + anchorRect.height + 10),
+            top: Math.max(4, anchorRect.top + anchorRect.height),
             left,
           };
         }
         return {
-          bottom: Math.max(12, (typeof window !== 'undefined' ? window.innerHeight : 768) - anchorRect.top + 10),
+          bottom: Math.max(4, (typeof window !== 'undefined' ? window.innerHeight : 768) - anchorRect.top),
           left,
         };
       })()
@@ -128,10 +134,11 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
       style={floatingStyle}
       className={
         anchorRect
-          ? 'fixed z-50 w-[min(92vw,420px)] rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-xl p-3 space-y-2.5'
-          : 'fixed bottom-6 left-1/2 -translate-x-1/2 z-50 w-[min(92vw,420px)] rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-xl p-3 space-y-2.5'
+          ? `fixed z-50 w-[min(92vw,420px)] ${placement === 'below' ? 'pt-2' : 'pb-2'}`
+          : 'fixed bottom-6 left-1/2 -translate-x-1/2 z-50 w-[min(92vw,420px)]'
       }
     >
+      <div className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-xl p-3 space-y-2.5">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5" role="group" aria-label="Highlight colors">
           {COLORS.map((c) => (
@@ -176,10 +183,12 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
             <button
               type="button"
               aria-label="Delete annotation"
+              title="Delete highlight"
               onClick={() => onDelete(initialAnnotation.id)}
-              className="p-1.5 rounded text-rose-500 hover:bg-rose-500/10 transition-colors"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium text-rose-500 hover:bg-rose-500/10 transition-colors"
             >
               <Trash2 className="w-3.5 h-3.5" />
+              <span>Delete</span>
             </button>
           )}
           <button
@@ -249,6 +258,7 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 };

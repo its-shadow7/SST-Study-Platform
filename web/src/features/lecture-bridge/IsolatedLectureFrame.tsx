@@ -62,6 +62,24 @@ export const IsolatedLectureFrame = React.forwardRef<
     const { resolvedTheme } = useTheme();
     const iframeRef = useRef<HTMLIFrameElement | null>(null);
     const portRef = useRef<MessagePort | null>(null);
+    const themeRef = useRef(resolvedTheme);
+    themeRef.current = resolvedTheme;
+    const callbacksRef = useRef({
+      onOutlineChange,
+      onSelection,
+      onHighlightClick,
+      onHighlightHover,
+      onHighlightHoverEnd,
+      onHighlightsRestored,
+    });
+    callbacksRef.current = {
+      onOutlineChange,
+      onSelection,
+      onHighlightClick,
+      onHighlightHover,
+      onHighlightHoverEnd,
+      onHighlightsRestored,
+    };
 
     const [session, setSession] = useState<ContentSessionResponse | null>(null);
     const [loading, setLoading] = useState<boolean>(true);
@@ -149,22 +167,22 @@ export const IsolatedLectureFrame = React.forwardRef<
 
         switch (msg.type) {
           case 'sst:bridge:toc':
-            onOutlineChange?.(msg.sections);
+            callbacksRef.current.onOutlineChange?.(msg.sections);
             break;
           case 'sst:bridge:selection':
-            onSelection?.(msg.anchor, toViewportRect(msg.rect));
+            callbacksRef.current.onSelection?.(msg.anchor, toViewportRect(msg.rect));
             break;
           case 'sst:bridge:highlight_click':
-            onHighlightClick?.(msg.annotationId, toViewportRect(msg.rect));
+            callbacksRef.current.onHighlightClick?.(msg.annotationId, toViewportRect(msg.rect));
             break;
           case 'sst:bridge:highlight_hover':
-            onHighlightHover?.(msg.annotationId, toViewportRect(msg.rect));
+            callbacksRef.current.onHighlightHover?.(msg.annotationId, toViewportRect(msg.rect));
             break;
           case 'sst:bridge:highlight_hover_end':
-            onHighlightHoverEnd?.(msg.annotationId);
+            callbacksRef.current.onHighlightHoverEnd?.(msg.annotationId);
             break;
           case 'sst:bridge:highlights_restored':
-            onHighlightsRestored?.(msg.anchoredIds, msg.detachedIds);
+            callbacksRef.current.onHighlightsRestored?.(msg.anchoredIds, msg.detachedIds);
             break;
           case 'sst:bridge:resize':
             if (typeof msg.height === 'number' && Number.isFinite(msg.height)) {
@@ -195,7 +213,7 @@ export const IsolatedLectureFrame = React.forwardRef<
           const initMsg: ParentToLectureMessage = {
             type: 'sst:bridge:init',
             protocolVersion: BRIDGE_PROTOCOL_VERSION,
-            theme: resolvedTheme,
+            theme: themeRef.current,
           };
           win.postMessage(initMsg, '*', [channel.port2]);
           setFrameReady(true);
@@ -207,7 +225,7 @@ export const IsolatedLectureFrame = React.forwardRef<
 
       window.addEventListener('message', onWindowMessage);
       return () => window.removeEventListener('message', onWindowMessage);
-    }, [onHighlightClick, onHighlightHover, onHighlightHoverEnd, onHighlightsRestored, onOutlineChange, onSelection, resolvedTheme]);
+    }, []);
 
     // Sync theme changes into active lecture bridge
     useEffect(() => {
