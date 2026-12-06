@@ -85,6 +85,8 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
   const [htmlOutline, setHtmlOutline] = useState<LectureOutlineItem[]>([]);
   const isolatedFrameRef = useRef<IsolatedLectureFrameHandle | null>(null);
   const [annotations, setAnnotations] = useState<AnnotationItem[]>([]);
+  const annotationsRef = useRef<AnnotationItem[]>(annotations);
+  annotationsRef.current = annotations;
   const [collections, setCollections] = useState<AnnotationCollection[]>([]);
   const [pendingSelection, setPendingSelection] = useState<AnnotationAnchor | null>(null);
   const [editingAnnotation, setEditingAnnotation] = useState<AnnotationItem | null>(null);
@@ -235,7 +237,10 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
         tags: extra?.tags || [],
         collection_id: extra?.collection_id ?? null,
       });
+      annotationsRef.current = [...annotationsRef.current, created];
       setAnnotations((prev) => [...prev, created]);
+      cancelHoverClose();
+      setEditingAnnotation(null);
       setPendingSelection(null);
       setToolbarRect(null);
       isToolbarLockedRef.current = false;
@@ -251,6 +256,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
   ) => {
     try {
       const updated = await updateAnnotation(annotationId, updates);
+      annotationsRef.current = annotationsRef.current.map((a) => (a.id === annotationId ? updated : a));
       setAnnotations((prev) => prev.map((a) => (a.id === annotationId ? updated : a)));
       setEditingAnnotation(null);
       setToolbarRect(null);
@@ -264,6 +270,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
   const handleDeleteAnnotation = async (annotationId: string) => {
     try {
       await deleteAnnotation(annotationId);
+      annotationsRef.current = annotationsRef.current.filter((a) => a.id !== annotationId);
       setAnnotations((prev) => prev.filter((a) => a.id !== annotationId));
       if (editingAnnotation?.id === annotationId) {
         cancelHoverClose();
@@ -778,7 +785,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
                         setToolbarRect(rect);
                       }}
                       onHighlightClick={(annId, rect) => {
-                        const found = annotations.find((a) => a.id === annId) || null;
+                        const found = annotationsRef.current.find((a) => a.id === annId) || null;
                         if (found) {
                           cancelHoverClose();
                           isToolbarLockedRef.current = true;
@@ -789,8 +796,8 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
                       }}
                       onHighlightHover={(annId, rect) => {
                         cancelHoverClose();
-                        if (pendingSelection || isToolbarLockedRef.current) return;
-                        const found = annotations.find((a) => a.id === annId) || null;
+                        if (pendingSelection || (isToolbarLockedRef.current && editingAnnotation)) return;
+                        const found = annotationsRef.current.find((a) => a.id === annId) || null;
                         if (found) {
                           isToolbarLockedRef.current = false;
                           setEditingAnnotation(found);

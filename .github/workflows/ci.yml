@@ -26,12 +26,18 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: 22
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r api/requirements.txt
           pip install pytest httpx ruff
+
+      - name: Install frontend build dependencies (lecture CLI Vite)
+        working-directory: web
+        run: npm ci
 
       - name: Lint backend Python code
         run: |
