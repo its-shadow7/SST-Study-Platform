@@ -430,7 +430,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
         {isZenMode && (
           <button
             onClick={() => setIsZenMode(false)}
-            className="self-start mb-4 flex items-center gap-2 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-white/10 bg-zinc-100 dark:bg-white/5 hover:bg-zinc-200 dark:hover:bg-white/10 text-xs text-zinc-700 dark:text-zinc-300 transition-colors shadow-sm dark:shadow-none"
+            className="fixed top-[4.25rem] left-3 sm:left-5 z-30 flex items-center gap-2 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-white/10 bg-white/90 dark:bg-zinc-900/90 backdrop-blur-md hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs text-zinc-700 dark:text-zinc-300 transition-colors shadow-sm"
             title="Expand Navigation Sidebar"
           >
             <PanelLeftOpen className="w-4 h-4 text-zinc-500 dark:text-zinc-400" />
