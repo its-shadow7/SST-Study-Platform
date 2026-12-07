@@ -32,7 +32,7 @@ jobs:
 
       - name: Run read-only production smoke script
         env:
-          SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL || github.event.deployment_status.environment_url || 'https://sst-study-platform.vercel.app' }}
+          SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL || 'https://sst-study-platform.vercel.app' }}
           SMOKE_BEARER_TOKEN: ${{ secrets.SMOKE_BEARER_TOKEN }}
           SMOKE_NOTE_ID: ${{ inputs.note_id }}
         run: python scripts/smoke_prod.py
