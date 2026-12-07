@@ -92,6 +92,9 @@ class _MongoUsersRepo:
                     start_count += 1
                     continue
 
+            if existing.get("status") == "deletion_pending":
+                raise ValueError("Account deletion is in progress. Please try again shortly.")
+
             resolved_avatar = existing.get("avatar_url") or avatar_url
             set_fields: Dict[str, Any] = {
                 "email": email,
@@ -143,22 +146,45 @@ class _MongoUsersRepo:
 
     def delete_cascade(self, user_id: str, raw_id: Any = None) -> None:
         """
-        Removes private user records, scrubs user tracking references from comment votes,
-        reports, and audit logs, deletes leaf comments, and redacts/anonymizes comments
-        that still anchor active replies.
+        Idempotent 3-phase account deletion:
+        1. Tombstone user (`status='deletion_pending'`) + preserve authored comment IDs,
+           then immediately revoke all sessions so the account cannot authenticate.
+        2. Clean up all private collections, comment votes/reports, leaf comments,
+           parent comment anonymization, and moderation audit log references.
+        3. Delete the user document only after all cleanup stages succeed.
         """
-        self._db[Collections.BOOKMARKS].delete_many({"user_id": user_id})
-        self._db[Collections.QUIZ_ATTEMPTS].delete_many({"user_id": user_id})
-        self._db[Collections.NOTIFICATIONS].delete_many({"user_id": user_id})
-        self._db[Collections.ANNOTATIONS].delete_many({"user_id": user_id})
-        self._db[Collections.ANNOTATION_COLLECTIONS].delete_many({"user_id": user_id})
-        self._sessions.delete_many({"user_id": user_id})
-
+        now_iso = datetime.now(timezone.utc).isoformat()
+        user_query = {"_id": raw_id} if raw_id is not None else _id_query(user_id)
         comments_col = self._db[Collections.COMMENTS]
         logs_col = self._db[Collections.MODERATION_LOGS]
 
         authored_docs = list(comments_col.find({"user_id": user_id}, {"_id": 1}))
         authored_ids = [str(d["_id"]) for d in authored_docs]
+
+        tombstone_update: Dict[str, Any] = {
+            "$set": {
+                "status": "deletion_pending",
+                "deletion_started_at": now_iso,
+                "updated_at": now_iso,
+            }
+        }
+        if authored_ids:
+            tombstone_update["$addToSet"] = {
+                "deletion_authored_comment_ids": {"$each": authored_ids}
+            }
+        self._col.update_one(user_query, tombstone_update)
+        self._sessions.delete_many({"user_id": user_id})
+
+        tombstone_doc = self._col.find_one(user_query, {"deletion_authored_comment_ids": 1})
+        all_authored_ids = sorted(
+            set(authored_ids) | set((tombstone_doc or {}).get("deletion_authored_comment_ids") or [])
+        )
+
+        self._db[Collections.BOOKMARKS].delete_many({"user_id": user_id})
+        self._db[Collections.QUIZ_ATTEMPTS].delete_many({"user_id": user_id})
+        self._db[Collections.NOTIFICATIONS].delete_many({"user_id": user_id})
+        self._db[Collections.ANNOTATIONS].delete_many({"user_id": user_id})
+        self._db[Collections.ANNOTATION_COLLECTIONS].delete_many({"user_id": user_id})
 
         comments_col.update_many(
             {
@@ -250,16 +276,13 @@ class _MongoUsersRepo:
             {"moderator_id": user_id},
             {"$set": {"moderator_id": "[deleted]", "moderator_name": "Deleted User"}},
         )
-        if authored_ids:
+        if all_authored_ids:
             logs_col.update_many(
-                {"comment_id": {"$in": authored_ids}},
+                {"comment_id": {"$in": all_authored_ids}},
                 {"$set": {"comment_content": "[Deleted]"}},
             )
 
-        if raw_id is not None:
-            self._col.delete_one({"_id": raw_id})
-        else:
-            self._col.delete_one(_id_query(user_id))
+        self._col.delete_one(user_query)
 
     def create_session(self, user_id: str, refresh_hash: str, expires_at: datetime) -> None:
         now_utc = datetime.now(timezone.utc)

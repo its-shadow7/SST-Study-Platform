@@ -1,5 +1,7 @@
 import logging
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from typing import Literal, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from api.core.dependencies import require_roles
 from api.core.security import validate_csrf
@@ -20,13 +22,28 @@ router = APIRouter(prefix="/api/moderation", tags=["moderation"])
 
 @router.get("/queue", response_model=ModerationQueueResponse)
 def get_moderation_queue(
+    mod_status: Optional[Literal["reported", "quarantined"]] = Query(None, alias="status"),
+    limit: int = Query(25, ge=1, le=100),
+    cursor: Optional[str] = Query(None, max_length=512),
     user: dict = Depends(require_roles(["moderator", "admin"])),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     """Synchronous handler (threadpool): retrieves comments awaiting moderation."""
-    raw_items = repos.comments.list_moderation_queue()
+    try:
+        raw_items, total, next_cursor, has_more = repos.comments.list_moderation_queue_paginated(
+            status=mod_status,
+            limit=limit,
+            cursor=cursor,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     comments = [ModerationCommentResponse(**item) for item in raw_items]
-    return ModerationQueueResponse(queue=comments, total=len(comments))
+    return ModerationQueueResponse(
+        queue=comments,
+        total=total,
+        next_cursor=next_cursor,
+        has_more=has_more,
+    )
 
 
 @router.post("/queue/{comment_id}/resolve", response_model=ResolveModerationResponse)
@@ -113,10 +130,23 @@ def resolve_moderation_item(
 
 @router.get("/audit-log", response_model=ModerationAuditLogResponse)
 def get_moderation_audit_log(
+    limit: int = Query(50, ge=1, le=100),
+    cursor: Optional[str] = Query(None, max_length=512),
     user: dict = Depends(require_roles(["moderator", "admin"])),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     """Synchronous handler (threadpool): returns moderation audit trail."""
-    raw_logs = repos.comments.list_audit_logs(limit=50)
+    try:
+        raw_logs, total, next_cursor, has_more = repos.comments.list_audit_logs_paginated(
+            limit=limit,
+            cursor=cursor,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     logs = [ModerationAuditLogItem(**entry) for entry in raw_logs]
-    return ModerationAuditLogResponse(logs=logs, total=len(logs))
+    return ModerationAuditLogResponse(
+        logs=logs,
+        total=total,
+        next_cursor=next_cursor,
+        has_more=has_more,
+    )

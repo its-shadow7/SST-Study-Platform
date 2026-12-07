@@ -8,8 +8,8 @@
 
 ```mermaid
 flowchart LR
-  Git["Git: content/lectures/<id>/"] -->|"lecture:build"| Dist["dist/ (gitignored)"]
-  Dist -->|"lecture:release"| Pub["Git: content/published/<id>/v<N>/ + index.json"]
+  Git["Private Content Store: content/lectures/<id>/"] -->|"lecture:build"| Dist["dist/ (gitignored)"]
+  Dist -->|"lecture:release"| Pub["Private Content Store: content/published/<id>/v<N>/ + index.json"]
   Pub -->|"npm run content:assets"| PubDir["infra/cloudflare-worker/public/ (gitignored)"]
   PubDir -->|"wrangler deploy"| Worker["Cloudflare Worker (run_worker_first=true)"]
   Worker -->|"1. Verify HMAC capability"| Auth{"Valid token?"}
@@ -19,7 +19,7 @@ flowchart LR
   Cap -->|"Separate origin iframe sandbox"| Worker
 ```
 
-- **Git is the canonical source of truth:** Lecture source projects live in `content/lectures/<id>/`. Released immutable builds live in `content/published/<id>/v<N>/` alongside `content/published/index.json`.
+- **Private content storage is the canonical source of truth:** Lecture source projects (`content/lectures/<id>/`) and released immutable builds (`content/published/<id>/v<N>/` + `index.json`) are intentionally excluded from the public Git repository via `.gitignore` and stored in private content storage (private archive / encrypted backup / private content repo). The public Git repository stores the lecture templates, build/release CLI, Worker gateway, and platform application code.
 - **Separate content origin:** Lectures are served from `https://sst-lecture-content.<subdomain>.workers.dev` (or a custom subdomain), completely isolated from `APP_ORIGIN` (`https://sst-study-platform.vercel.app`).
 
 ---
@@ -80,26 +80,26 @@ flowchart LR
 
 ---
 
-## 4. Publishing Workflow (Reproducible from Git)
+## 4. Publishing Workflow (Reproducible Private Release)
 
-1. **Build and release the lecture into Git:**
+1. **Build and release the lecture into `content/published/`:**
    ```bash
    npm run lecture:build -- --id cn-t5-l06
    npm run lecture:release -- --id cn-t5-l06
    ```
-   This copies the verified bundle byte-for-byte to `content/published/cn-t5-l06/v<N>/` and appends an immutable entry to `content/published/index.json`.
-2. **Commit `content/published/` to Git** and push.
+   This copies the verified bundle byte-for-byte to `content/published/cn-t5-l06/v<N>/`, computes `source_sha256` and `bundle_checksum`, and appends an immutable entry to `content/published/index.json`.
+2. **Back up `content/lectures/` and `content/published/`** to your private content store (never commit them to the public Git repository).
 3. **Deploy the Worker with all released versions:**
    ```bash
    npm run worker:deploy
    ```
-   (`worker:deploy` runs `npm run content:assets` to verify all checksums and rebuild `infra/cloudflare-worker/public/`, then runs `wrangler deploy`.)
+   (`worker:deploy` runs `npm run content:assets` to verify all checksums, enforce `--min-lectures` safety, write `release-provenance.json`, and rebuild `infra/cloudflare-worker/public/`, then runs `wrangler deploy`.)
 4. **Register and activate the version in production MongoDB:**
    With production `MONGODB_URI` and `LECTURE_STORAGE_BACKEND=worker_assets` in your environment:
    ```bash
    npm run lecture:publish -- --id cn-t5-l06
    ```
-   In `worker_assets` mode, `scripts/publish_lecture.py` performs **zero storage uploads** — it verifies `content/published/<id>/v<N>/` against `index.json` and updates the `notes` document in MongoDB.
+   In `worker_assets` mode, `scripts/publish_lecture.py` performs **zero storage uploads** — it verifies `content/published/<id>/v<N>/` against `index.json`, probes `{CONTENT_ORIGIN}/c/{token}/lectures/{id}/versions/{v}/manifest.json` (when `CONTENT_ORIGIN` + `CONTENT_CAPABILITY_SECRET` are set, unless `--skip-live-check` is passed) to confirm the Worker serves the exact checksum, atomically updates the `notes` document in MongoDB, and records a `lecture_version_publish` audit log entry.
 
 ---
 
@@ -118,10 +118,10 @@ flowchart LR
 
 ## 6. Immutability Guarantees
 
-- `content/published/index.json` is an **append-only** lock recording contiguous versions `1..N` and each version's `bundle_checksum`.
-- `.gitattributes` sets `content/published/** -text` so Git never alters line endings or breaks SHA-256 digests between Windows and Linux CI.
+- `content/published/index.json` is an **append-only** lock recording contiguous versions `1..N`, `source_sha256`, `tool_commit`, and each version's `bundle_checksum`.
+- `.gitattributes` sets `content/published/** -text` so line endings never alter SHA-256 digests between Windows and Linux if synced via a private Git content repo.
 - `npm run lecture:release` refuses to overwrite an existing `v<N>` directory and is a no-op if the built checksum matches the latest released version.
-- CI runs `npm run lecture:verify-published` and `npm run content:assets` on every push/PR to `main`.
+- Public CI runs a deterministic synthetic lecture roundtrip (`lecture:new` → `validate` → `build` → `release` → `verify-published` → `worker-assets`) plus Worker contract tests (`tests/test_worker_static_assets_gateway.py`), while private production bundles are verified locally/in protected release environments prior to `worker:deploy`.
 
 ---
 

@@ -80,39 +80,23 @@ def rollback_lecture_version(
     """Switches `html_package.current_version` to an existing immutable version without deleting artifacts."""
     validate_csrf(request, expected_sub=user["google_sub_id"])
     clean_id = note_id.lower().strip()
-    doc = repos.notes.get_by_id(clean_id)
-    if not doc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lecture not found.")
-
-    if doc.get("content_format") != "html_package" or not doc.get("html_package"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Lecture does not have an HTML package to roll back.",
-        )
-
-    pkg = dict(doc["html_package"])
-    versions = pkg.get("versions", [])
-    target = next((v for v in versions if int(v.get("version", -1)) == version), None)
-    if not target:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Version {version} not found in lecture version history.",
-        )
-
     now_iso = datetime.now(timezone.utc).isoformat()
-    pkg["current_version"] = version
-    pkg["storage_prefix"] = target["storage_prefix"]
-    pkg["content_checksum"] = target["checksum"]
-    pkg["entry_file"] = target.get("entry_file", "index.html")
-    pkg["bridge_protocol_version"] = int(target.get("bridge_protocol_version", 1))
-    pkg["published_at"] = now_iso
-    pkg["published_by"] = user.get("email") or user.get("user_id")
+    actor = user.get("email") or user.get("user_id")
+    try:
+        updated = repos.notes.rollback_html_package_version(
+            clean_id,
+            version,
+            actor=actor,
+            now_iso=now_iso,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lecture not found.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
-    updated_doc = dict(doc)
-    updated_doc.pop("_id", None)
-    updated_doc["html_package"] = pkg
-    updated_doc["last_updated"] = now_iso
-    repos.notes.upsert(clean_id, updated_doc)
+    pkg = updated["html_package"]
 
     repos.comments.add_audit_log(
         action="lecture_version_rollback",

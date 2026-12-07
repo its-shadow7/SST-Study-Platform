@@ -1,6 +1,7 @@
 """MongoDB notes and bookmarks repository implementations."""
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from api.repositories.collections import Collections
@@ -102,9 +103,200 @@ class _MongoNotesRepo:
     def upsert(self, note_id: str, note_data: dict) -> dict:
         payload = dict(note_data)
         payload["note_id"] = note_id
-        self._col.update_one({"note_id": note_id}, {"$set": payload}, upsert=True)
         payload.pop("_id", None)
-        return payload
+        on_insert: Dict[str, Any] = {}
+        if "schema_version" not in payload:
+            on_insert["schema_version"] = 1
+        if "content_format" not in payload:
+            on_insert["content_format"] = "legacy_json"
+        update_doc: Dict[str, Any] = {"$set": payload}
+        if on_insert:
+            update_doc["$setOnInsert"] = on_insert
+        saved = self._col.find_one_and_update(
+            {"note_id": note_id},
+            update_doc,
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+            projection={"_id": 0},
+        )
+        return dict(saved or payload)
+
+    def publish_html_package_version(
+        self,
+        note_id: str,
+        *,
+        term: str,
+        term_number: int,
+        subject_code: str,
+        topic_title: str,
+        version_entry: dict,
+        now_iso: str,
+        actor: str,
+    ) -> dict:
+        target_version = int(version_entry["version"])
+        for _ in range(8):
+            existing = self._col.find_one({"note_id": note_id}, {"_id": 0})
+            if existing is None:
+                new_doc = {
+                    "schema_version": 2,
+                    "note_id": note_id,
+                    "term": term,
+                    "term_number": term_number,
+                    "subject_code": subject_code,
+                    "topic_title": topic_title,
+                    "tags": [],
+                    "learning_objectives": [],
+                    "summary": "",
+                    "key_takeaways": [],
+                    "sections": [],
+                    "approval_status": "approved",
+                    "content_format": "html_package",
+                    "html_package": {
+                        "current_version": target_version,
+                        "storage_prefix": version_entry["storage_prefix"],
+                        "entry_file": version_entry["entry_file"],
+                        "content_checksum": version_entry["checksum"],
+                        "bridge_protocol_version": int(version_entry["bridge_protocol_version"]),
+                        "published_at": now_iso,
+                        "published_by": actor,
+                        "revision": 1,
+                        "versions": [dict(version_entry)],
+                    },
+                    "last_updated": now_iso,
+                }
+                try:
+                    self._col.insert_one(dict(new_doc))
+                    return new_doc
+                except DuplicateKeyError:
+                    continue
+
+            existing_pkg = existing.get("html_package")
+            if existing_pkg is None:
+                cas_filter: Dict[str, Any] = {
+                    "note_id": note_id,
+                    "$or": [{"html_package": None}, {"html_package": {"$exists": False}}],
+                }
+                saved = self._col.find_one_and_update(
+                    cas_filter,
+                    {
+                        "$set": {
+                            "schema_version": 2,
+                            "term": term,
+                            "term_number": term_number,
+                            "subject_code": subject_code,
+                            "topic_title": topic_title,
+                            "content_format": "html_package",
+                            "last_updated": now_iso,
+                            "html_package": {
+                                "current_version": target_version,
+                                "storage_prefix": version_entry["storage_prefix"],
+                                "entry_file": version_entry["entry_file"],
+                                "content_checksum": version_entry["checksum"],
+                                "bridge_protocol_version": int(version_entry["bridge_protocol_version"]),
+                                "published_at": now_iso,
+                                "published_by": actor,
+                                "revision": 1,
+                                "versions": [dict(version_entry)],
+                            },
+                        }
+                    },
+                    return_document=ReturnDocument.AFTER,
+                    projection={"_id": 0},
+                )
+                if saved is not None:
+                    return dict(saved)
+                continue
+
+            versions = list(existing_pkg.get("versions") or [])
+            matched = next((v for v in versions if int(v.get("version", -1)) == target_version), None)
+            if matched is not None and matched.get("checksum") != version_entry["checksum"]:
+                raise ValueError(
+                    f"Version {target_version} is already registered for '{note_id}' with a different checksum."
+                )
+
+            if "revision" in existing_pkg and existing_pkg["revision"] is not None:
+                next_rev = int(existing_pkg["revision"]) + 1
+                cas_filter = {"note_id": note_id, "html_package.revision": int(existing_pkg["revision"])}
+            else:
+                next_rev = 1
+                cas_filter = {"note_id": note_id, "html_package.revision": {"$exists": False}}
+
+            update_doc: Dict[str, Any] = {
+                "$set": {
+                    "schema_version": 2,
+                    "term": term,
+                    "term_number": term_number,
+                    "subject_code": subject_code,
+                    "topic_title": topic_title,
+                    "content_format": "html_package",
+                    "last_updated": now_iso,
+                    "html_package.current_version": target_version,
+                    "html_package.storage_prefix": version_entry["storage_prefix"],
+                    "html_package.entry_file": version_entry["entry_file"],
+                    "html_package.content_checksum": version_entry["checksum"],
+                    "html_package.bridge_protocol_version": int(version_entry["bridge_protocol_version"]),
+                    "html_package.published_at": now_iso,
+                    "html_package.published_by": actor,
+                    "html_package.revision": next_rev,
+                }
+            }
+            if matched is None:
+                update_doc["$push"] = {"html_package.versions": dict(version_entry)}
+
+            saved = self._col.find_one_and_update(
+                cas_filter,
+                update_doc,
+                return_document=ReturnDocument.AFTER,
+                projection={"_id": 0},
+            )
+            if saved is not None:
+                return dict(saved)
+
+        raise RuntimeError(f"Concurrent publication conflict for '{note_id}'; please retry.")
+
+    def rollback_html_package_version(
+        self,
+        note_id: str,
+        version: int,
+        *,
+        actor: str,
+        now_iso: str,
+    ) -> dict:
+        doc = self._col.find_one({"note_id": note_id}, {"_id": 0, "content_format": 1, "html_package": 1})
+        if not doc:
+            raise KeyError(note_id)
+        if doc.get("content_format") != "html_package" or not doc.get("html_package"):
+            raise ValueError("Lecture does not have an HTML package to roll back.")
+        versions = doc["html_package"].get("versions") or []
+        target = next((v for v in versions if int(v.get("version", -1)) == version), None)
+        if not target:
+            raise LookupError(f"Version {version} not found in lecture version history.")
+
+        saved = self._col.find_one_and_update(
+            {
+                "note_id": note_id,
+                "content_format": "html_package",
+                "html_package.versions": {"$elemMatch": {"version": version}},
+            },
+            {
+                "$set": {
+                    "html_package.current_version": version,
+                    "html_package.storage_prefix": target["storage_prefix"],
+                    "html_package.content_checksum": target["checksum"],
+                    "html_package.entry_file": target.get("entry_file", "index.html"),
+                    "html_package.bridge_protocol_version": int(target.get("bridge_protocol_version", 1)),
+                    "html_package.published_at": now_iso,
+                    "html_package.published_by": actor,
+                    "last_updated": now_iso,
+                },
+                "$inc": {"html_package.revision": 1},
+            },
+            return_document=ReturnDocument.AFTER,
+            projection={"_id": 0},
+        )
+        if not saved:
+            raise LookupError(f"Version {version} not found in lecture version history.")
+        return dict(saved)
 
     def delete(self, note_id: str) -> bool:
         res = self._col.delete_one({"note_id": note_id})

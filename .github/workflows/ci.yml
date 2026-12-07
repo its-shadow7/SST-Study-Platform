@@ -6,10 +6,18 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   backend-test:
     name: Backend Tests (FastAPI + Pytest)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Check out repository
@@ -32,8 +40,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r api/requirements.txt
-          pip install pytest httpx ruff
+          pip install -r api/requirements.txt -r requirements-dev.txt
 
       - name: Install frontend build dependencies (lecture CLI Vite)
         working-directory: web
@@ -41,7 +48,7 @@ jobs:
 
       - name: Lint backend Python code
         run: |
-          ruff check api tests scripts --select E9,F63,F7,F82
+          ruff check api tests scripts
 
       - name: Validate note fixtures and schemas
         run: |
@@ -126,10 +133,9 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r api/requirements.txt
-          pip install pytest httpx redis
+          pip install -r api/requirements.txt -r requirements-dev.txt
 
-      - name: Run real Redis 7 Lua & nonce integration tests
+      - name: Run real Redis 7 Lua & Nonce Integration Tests
         env:
           RUN_LIVE_DB_TESTS: "1"
           REDIS_URL: "redis://127.0.0.1:6379/0"
@@ -188,6 +194,7 @@ jobs:
   frontend-test-and-build:
     name: Frontend Tests & Build (React 19 + Vitest + Vite)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Check out repository
@@ -220,20 +227,42 @@ jobs:
           cd web
           npm run build
 
-      - name: Validate and build pilot HTML lecture
+      - name: Verify lecture toolchain roundtrip (synthetic temp bundle)
         run: |
-          if [ -d content/lectures/cn-t5-l06 ]; then
-            npm run lecture:validate -- --id cn-t5-l06
-            npm run lecture:build -- --id cn-t5-l06
-          else
-            echo "Skipping private content/lectures validation in CI"
-          fi
+          TMP_BASE="$(mktemp -d)"
+          node scripts/lectures/cli.mjs new --id ci-smoke-l01 --template interactive --title "CI Smoke Lecture" --subject CS --term "Term 5" --lectures-dir "$TMP_BASE/lectures"
+          node scripts/lectures/cli.mjs validate --id ci-smoke-l01 --lectures-dir "$TMP_BASE/lectures"
+          node scripts/lectures/cli.mjs build --id ci-smoke-l01 --lectures-dir "$TMP_BASE/lectures"
+          node scripts/lectures/cli.mjs release --id ci-smoke-l01 --lectures-dir "$TMP_BASE/lectures" --published-dir "$TMP_BASE/published"
+          node scripts/lectures/cli.mjs verify-published --published-dir "$TMP_BASE/published"
+          node scripts/lectures/cli.mjs worker-assets --published-dir "$TMP_BASE/published" --out "$TMP_BASE/public"
+          test -f "$TMP_BASE/public/release-provenance.json"
+          rm -rf "$TMP_BASE"
+          echo "Note: Private content/lectures/ and content/published/ are intentionally excluded from public Git and verified during protected release."
 
-      - name: Verify immutable published lectures and assemble Worker assets
+  ci-gate:
+    name: CI Required Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - backend-test
+      - mongodb-integration
+      - redis-integration
+      - playwright-e2e
+      - frontend-test-and-build
+    steps:
+      - name: Verify all required CI jobs succeeded
         run: |
-          if [ -f content/published/index.json ]; then
-            npm run lecture:verify-published
-            npm run content:assets
-          else
-            echo "Skipping private content/published verification in CI"
+          echo "backend-test: ${{ needs.backend-test.result }}"
+          echo "mongodb-integration: ${{ needs.mongodb-integration.result }}"
+          echo "redis-integration: ${{ needs.redis-integration.result }}"
+          echo "playwright-e2e: ${{ needs.playwright-e2e.result }}"
+          echo "frontend-test-and-build: ${{ needs.frontend-test-and-build.result }}"
+          if [ "${{ needs.backend-test.result }}" != "success" ] || \
+             [ "${{ needs.mongodb-integration.result }}" != "success" ] || \
+             [ "${{ needs.redis-integration.result }}" != "success" ] || \
+             [ "${{ needs.playwright-e2e.result }}" != "success" ] || \
+             [ "${{ needs.frontend-test-and-build.result }}" != "success" ]; then
+            echo "One or more required CI checks failed."
+            exit 1
           fi

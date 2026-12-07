@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Note } from '@/types/note';
 import { api } from '@/services/apiClient';
+import { clearNotesCache } from '@/services/notesService';
 import { Badge, Button, Card } from '@/shared/ui';
 import { IsolatedLectureFrame } from '@/features/lecture-bridge/IsolatedLectureFrame';
 import { Eye, GitBranch, RotateCcw, X } from 'lucide-react';
@@ -18,6 +19,10 @@ export const StudioVersionManager: React.FC<StudioVersionManagerProps> = ({
   const [previewVersion, setPreviewVersion] = useState<number | null>(null);
   const [rollingBackVersion, setRollingBackVersion] = useState<number | null>(null);
 
+  useEffect(() => {
+    setPreviewVersion(null);
+  }, [note.note_id]);
+
   const isHtmlPackage = note.content_format === 'html_package' && Boolean(note.html_package);
   const pkg = note.html_package;
 
@@ -25,6 +30,7 @@ export const StudioVersionManager: React.FC<StudioVersionManagerProps> = ({
     setRollingBackVersion(version);
     try {
       await api.post(`/api/notes/${encodeURIComponent(note.note_id)}/versions/${version}/rollback`);
+      clearNotesCache();
       toast.success(`Rolled back "${note.note_id}" to version ${version}`);
       onRolledBack();
     } catch (err: any) {

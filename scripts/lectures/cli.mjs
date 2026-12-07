@@ -479,6 +479,32 @@ function cmdPreview(opts) {
   });
 }
 
+function computeDirSha256(dirPath, { excludeNames = new Set(['dist', 'node_modules']) } = {}) {
+  const hasher = crypto.createHash('sha256');
+  const entries = [];
+  function walk(curDir) {
+    for (const entry of fs.readdirSync(curDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (excludeNames.has(entry.name)) continue;
+      const full = path.join(curDir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else {
+        const rel = path.relative(dirPath, full).replace(/\\/g, '/');
+        entries.push({ rel, full });
+      }
+    }
+  }
+  if (fs.existsSync(dirPath)) {
+    walk(dirPath);
+  }
+  for (const { rel, full } of entries) {
+    const buf = fs.readFileSync(full);
+    const sha = crypto.createHash('sha256').update(buf).digest('hex');
+    hasher.update(`${rel}:${buf.length}:${sha}\n`);
+  }
+  return hasher.digest('hex');
+}
+
 function cmdRelease(opts) {
   const id = requireLectureId(opts);
   const distDir = path.join(getLecturesDir(opts), id, 'dist');
@@ -525,6 +551,8 @@ function cmdRelease(opts) {
     sourceCommit = null;
   }
 
+  const lectureDir = path.join(getLecturesDir(opts), id);
+  const sourceSha256 = computeDirSha256(lectureDir);
   const manifestBytes = fs.statSync(path.join(targetDir, 'manifest.json')).size;
   const totalBytes = manifest.files.reduce((acc, f) => acc + Number(f.bytes), 0) + manifestBytes;
 
@@ -537,13 +565,16 @@ function cmdRelease(opts) {
       total_bytes: totalBytes,
       released_at: new Date().toISOString(),
       source_commit: sourceCommit,
+      tool_commit: sourceCommit,
+      source_sha256: sourceSha256,
+      node_version: process.version,
     },
   ];
   writePublishedIndex(publishedDir, index);
 
   console.log(`Released "${id}" v${nextVersion} -> ${targetDir} (checksum: ${manifest.bundle_checksum})`);
   console.log('Next steps:');
-  console.log(`  1. Commit content/published/${id}/v${nextVersion} and content/published/index.json`);
+  console.log(`  1. Back up private content/published/${id}/v${nextVersion} and content/published/index.json to your private content store`);
   console.log('  2. Run: npm run content:assets');
   console.log('  3. Run: npm run worker:deploy');
   console.log(`  4. Run: npm run lecture:publish -- --id ${id}`);
@@ -570,6 +601,13 @@ function cmdWorkerAssets(opts) {
   const maxFileBytes = opts['max-file-bytes'] ? Number(opts['max-file-bytes']) : MAX_FILE_BYTES;
 
   const summary = verifyPublished(publishedDir, { maxFiles, maxFileBytes });
+  const minLectures = opts['min-lectures'] ? Number(opts['min-lectures']) : 1;
+  if (!opts['allow-empty'] && summary.lectures < minLectures) {
+    throw new Error(
+      `Refusing to assemble Worker assets with ${summary.lectures} lecture(s) (minimum required: ${minLectures}). ` +
+      'Sync private content/published/ first or pass --allow-empty explicitly.'
+    );
+  }
   const outDir = opts.out ? path.resolve(String(opts.out)) : WORKER_ASSETS_DIR;
   const contentRoot = path.join(REPO_ROOT, 'content');
 
@@ -602,6 +640,38 @@ function cmdWorkerAssets(opts) {
       fs.copyFileSync(path.join(vDir, 'manifest.json'), path.join(destBase, 'manifest.json'));
     }
   }
+
+  let toolCommit = null;
+  try {
+    const gitRes = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' });
+    if (gitRes.status === 0 && gitRes.stdout) {
+      toolCommit = gitRes.stdout.trim() || null;
+    }
+  } catch {
+    toolCommit = null;
+  }
+
+  const provenance = {
+    schema_version: 1,
+    generated_at: new Date().toISOString(),
+    tool_commit: toolCommit,
+    node_version: process.version,
+    summary,
+    lectures: Object.fromEntries(
+      Object.entries(index.lectures).map(([nid, entries]) => {
+        const latest = entries[entries.length - 1];
+        return [
+          nid,
+          {
+            latest_version: latest.version,
+            bundle_checksum: latest.bundle_checksum,
+            source_sha256: latest.source_sha256 || null,
+          },
+        ];
+      })
+    ),
+  };
+  fs.writeFileSync(path.join(outDir, 'release-provenance.json'), JSON.stringify(provenance, null, 2) + '\n', 'utf8');
 
   const pct = ((summary.files / maxFiles) * 100).toFixed(2);
   const mib = (summary.bytes / (1024 * 1024)).toFixed(2);

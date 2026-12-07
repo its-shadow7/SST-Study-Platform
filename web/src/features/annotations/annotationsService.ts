@@ -31,6 +31,7 @@ export interface AnnotationListResponse {
   limit: number;
   offset: number;
   has_more: boolean;
+  next_cursor?: string | null;
 }
 
 export interface AnnotationCollection {
@@ -77,6 +78,7 @@ export interface ListAnnotationsFilters {
   sort?: 'newest' | 'oldest';
   limit?: number;
   offset?: number;
+  cursor?: string;
 }
 
 export async function fetchAnnotations(
@@ -92,8 +94,41 @@ export async function fetchAnnotations(
   return api.get<AnnotationListResponse>(`/api/annotations${qs ? `?${qs}` : ''}`);
 }
 
-export async function fetchLectureAnnotations(noteId: string): Promise<AnnotationListResponse> {
-  return api.get<AnnotationListResponse>(`/api/notes/${encodeURIComponent(noteId)}/annotations`);
+export async function fetchLectureAnnotations(
+  noteId: string,
+  options: { limit?: number; cursor?: string } = {}
+): Promise<AnnotationListResponse> {
+  const params = new URLSearchParams();
+  if (options.limit) params.set('limit', String(options.limit));
+  if (options.cursor) params.set('cursor', options.cursor);
+  const qs = params.toString();
+  return api.get<AnnotationListResponse>(
+    `/api/notes/${encodeURIComponent(noteId)}/annotations${qs ? `?${qs}` : ''}`
+  );
+}
+
+export async function fetchAllLectureAnnotations(
+  noteId: string,
+  maxPages = 5
+): Promise<AnnotationItem[]> {
+  const all: AnnotationItem[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const res = await fetchLectureAnnotations(noteId, { limit: 100, cursor });
+    for (const item of res.items || []) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        all.push(item);
+      }
+    }
+    if (!res.has_more || !res.next_cursor) {
+      break;
+    }
+    cursor = res.next_cursor;
+  }
+  return all;
 }
 
 export async function createAnnotation(payload: CreateAnnotationPayload): Promise<AnnotationItem> {

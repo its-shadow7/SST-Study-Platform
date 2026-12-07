@@ -5,7 +5,7 @@ import {
   LectureOutlineItem,
   LectureToParentMessage,
   ParentToLectureMessage,
-  isValidBridgeMessage,
+  isParentToLectureMessage,
 } from './protocol';
 
 export interface LectureBridgeOptions {
@@ -271,8 +271,8 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
   };
 
   const handleParentMessage = (raw: unknown) => {
-    if (!isValidBridgeMessage(raw)) return;
-    const msg = raw as ParentToLectureMessage;
+    if (!isParentToLectureMessage(raw)) return;
+    const msg = raw;
 
     switch (msg.type) {
       case 'sst:bridge:init':
@@ -289,16 +289,18 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
         break;
       case 'sst:bridge:navigate_section': {
         if (!rootEl) break;
+        const escapedSec = CSS?.escape ? CSS.escape(msg.sectionId) : msg.sectionId;
         const sec = rootEl.querySelector<HTMLElement>(
-          `[data-sst-section-id="${msg.sectionId}"]`
+          `[data-sst-section-id="${escapedSec}"]`
         );
         sec?.scrollIntoView({ behavior: 'smooth', block: 'start' });
         break;
       }
       case 'sst:bridge:jump_annotation': {
         if (!rootEl) break;
+        const escapedAnn = CSS?.escape ? CSS.escape(msg.annotationId) : msg.annotationId;
         const mark = rootEl.querySelector<HTMLElement>(
-          `mark.sst-highlight[data-sst-annotation-id="${msg.annotationId}"]`
+          `mark.sst-highlight[data-sst-annotation-id="${escapedAnn}"]`
         );
         if (mark) {
           mark.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -331,7 +333,7 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
 
   const onWindowMessage = (event: MessageEvent) => {
     if (event.source !== window.parent) return;
-    if (!isValidBridgeMessage(event.data)) return;
+    if (!isParentToLectureMessage(event.data)) return;
     if (event.data.type === 'sst:bridge:init' && event.ports && event.ports[0]) {
       port = event.ports[0];
       port.onmessage = (portEvent) => handleParentMessage(portEvent.data);

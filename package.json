@@ -27,7 +27,7 @@
     "lecture:verify-published": "node scripts/lectures/cli.mjs verify-published",
     "lecture:publish": "node scripts/lectures/cli.mjs publish",
     "content:assets": "node scripts/lectures/cli.mjs worker-assets",
-    "worker:install": "npm --prefix infra/cloudflare-worker install",
+    "worker:install": "npm --prefix infra/cloudflare-worker ci",
     "worker:dev": "npm --prefix infra/cloudflare-worker run dev",
     "worker:deploy": "npm run content:assets && npm --prefix infra/cloudflare-worker run deploy"
   }

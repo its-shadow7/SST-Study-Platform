@@ -139,6 +139,8 @@ class ResolveModerationResponse(BaseModel):
 class ModerationQueueResponse(BaseModel):
     queue: List[ModerationCommentResponse]
     total: int
+    next_cursor: Optional[str] = None
+    has_more: bool = False
 
 class ModerationAuditLogItem(BaseModel):
     id: str = Field(..., description="Audit log ID")
@@ -150,6 +152,8 @@ class ModerationAuditLogItem(BaseModel):
         "created_note",
         "updated_note",
         "deleted_note",
+        "lecture_version_publish",
+        "lecture_version_rollback",
     ] = Field(..., description="Action performed")
     comment_id: str = Field(..., description="Target comment ID")
     note_id: Optional[str] = Field(None, description="Course note ID")
@@ -163,6 +167,8 @@ class ModerationAuditLogItem(BaseModel):
 class ModerationAuditLogResponse(BaseModel):
     logs: List[ModerationAuditLogItem]
     total: int
+    next_cursor: Optional[str] = None
+    has_more: bool = False
 
 class NotificationItem(BaseModel):
     id: str = Field(..., description="Notification ID")

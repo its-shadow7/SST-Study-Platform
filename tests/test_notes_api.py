@@ -750,6 +750,28 @@ def test_mongo_notes_repo_isolated_from_in_memory_store(monkeypatch):
             if "$set" in update:
                 mongo_docs[nid] = copy.deepcopy(update["$set"])
 
+        def find_one_and_update(self, query, update, upsert=False, return_document=None, projection=None):
+            nid = query["note_id"]
+            existing = mongo_docs.get(nid)
+            if existing is None:
+                if not upsert:
+                    return None
+                doc = {}
+                if "$setOnInsert" in update:
+                    doc.update(copy.deepcopy(update["$setOnInsert"]))
+                if "$set" in update:
+                    doc.update(copy.deepcopy(update["$set"]))
+                mongo_docs[nid] = doc
+            else:
+                if "$set" in update:
+                    existing.update(copy.deepcopy(update["$set"]))
+            out = copy.deepcopy(mongo_docs[nid])
+            if projection:
+                for k, v in projection.items():
+                    if v == 0:
+                        out.pop(k, None)
+            return out
+
         def delete_one(self, query):
             nid = query["note_id"]
             deleted = 1 if mongo_docs.pop(nid, None) is not None else 0

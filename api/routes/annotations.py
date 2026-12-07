@@ -5,10 +5,14 @@ from __future__ import annotations
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.concurrency import run_in_threadpool
 
+from api.core.config import settings
 from api.core.dependencies import get_current_student, require_note_access
+from api.core.rate_limiter import enforce_rate_limit
 from api.core.security import validate_csrf
 from api.repositories import RepositoryBundle, get_repositories
+from api.repositories.base import QuotaExceededError
 from api.schemas.annotation import (
     AnnotationCollectionListResponse,
     AnnotationCollectionResponse,
@@ -36,28 +40,34 @@ def list_user_annotations(
     sort: Literal["newest", "oldest"] = Query("newest"),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    cursor: Optional[str] = Query(None, max_length=512),
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    items, total = repos.annotations.list_for_user(
-        user_id=user["user_id"],
-        lecture_id=lecture_id.lower().strip() if lecture_id else None,
-        q=q,
-        color=color,
-        tag=tag,
-        collection_id=collection_id,
-        status=ann_status,
-        has_note=has_note,
-        sort=sort,
-        limit=limit,
-        offset=offset,
-    )
+    try:
+        items, total, next_cursor, has_more = repos.annotations.list_for_user_cursor(
+            user_id=user["user_id"],
+            lecture_id=lecture_id.lower().strip() if lecture_id else None,
+            q=q,
+            color=color,
+            tag=tag,
+            collection_id=collection_id,
+            status=ann_status,
+            has_note=has_note,
+            sort=sort,
+            limit=limit,
+            offset=offset,
+            cursor=cursor,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return AnnotationListResponse(
         items=[AnnotationResponse(**item) for item in items],
         total=total,
         limit=limit,
         offset=offset,
-        has_more=(offset + len(items)) < total,
+        has_more=has_more,
+        next_cursor=next_cursor,
     )
 
 
@@ -66,72 +76,116 @@ def list_lecture_annotations(
     note_id: str,
     limit: int = Query(100, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    cursor: Optional[str] = Query(None, max_length=512),
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     clean_id = note_id.lower().strip()
     require_note_access(clean_id, user, repos, metadata_only=True)
-    items, total = repos.annotations.list_for_user(
-        user_id=user["user_id"],
-        lecture_id=clean_id,
-        sort="oldest",
-        limit=limit,
-        offset=offset,
-    )
+    try:
+        items, total, next_cursor, has_more = repos.annotations.list_for_user_cursor(
+            user_id=user["user_id"],
+            lecture_id=clean_id,
+            sort="oldest",
+            limit=limit,
+            offset=offset,
+            cursor=cursor,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return AnnotationListResponse(
         items=[AnnotationResponse(**item) for item in items],
         total=total,
         limit=limit,
         offset=offset,
-        has_more=(offset + len(items)) < total,
+        has_more=has_more,
+        next_cursor=next_cursor,
     )
 
 
 @router.post("/api/annotations", response_model=AnnotationResponse, status_code=status.HTTP_201_CREATED)
-def create_annotation(
+async def create_annotation(
     body: CreateAnnotationRequest,
     request: Request,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    validate_csrf(request, expected_sub=user["google_sub_id"])
+    await run_in_threadpool(validate_csrf, request, expected_sub=user["google_sub_id"])
+    await enforce_rate_limit(
+        limiter_key=f"annotation_write:{user['user_id']}",
+        max_requests=settings.RATE_LIMIT_ANNOTATION_WRITE_MAX,
+        window_seconds=settings.RATE_LIMIT_ANNOTATION_WRITE_WINDOW,
+        detail="Too many annotation changes. Please slow down.",
+    )
     clean_lecture_id = body.lecture_id.lower().strip()
-    require_note_access(clean_lecture_id, user, repos, metadata_only=True)
+    await run_in_threadpool(require_note_access, clean_lecture_id, user, repos, metadata_only=True)
 
     payload = body.model_dump()
     payload["lecture_id"] = clean_lecture_id
-    created = repos.annotations.create(user_id=user["user_id"], payload=payload)
+    try:
+        created = await run_in_threadpool(
+            lambda: repos.annotations.create(
+                user_id=user["user_id"],
+                payload=payload,
+                max_per_user=settings.MAX_ANNOTATIONS_PER_USER,
+                max_per_lecture=settings.MAX_ANNOTATIONS_PER_LECTURE,
+            )
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Collection not found.") from exc
+    except QuotaExceededError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return AnnotationResponse(**created)
 
 
 @router.patch("/api/annotations/{annotation_id}", response_model=AnnotationResponse)
-def update_annotation(
+async def update_annotation(
     annotation_id: str,
     body: UpdateAnnotationRequest,
     request: Request,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    validate_csrf(request, expected_sub=user["google_sub_id"])
+    await run_in_threadpool(validate_csrf, request, expected_sub=user["google_sub_id"])
+    await enforce_rate_limit(
+        limiter_key=f"annotation_write:{user['user_id']}",
+        max_requests=settings.RATE_LIMIT_ANNOTATION_WRITE_MAX,
+        window_seconds=settings.RATE_LIMIT_ANNOTATION_WRITE_WINDOW,
+        detail="Too many annotation changes. Please slow down.",
+    )
     updates = body.model_dump(exclude_unset=True)
     if not updates:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No fields provided to update.")
 
-    updated = repos.annotations.update(annotation_id=annotation_id, user_id=user["user_id"], updates=updates)
+    try:
+        updated = await run_in_threadpool(
+            repos.annotations.update,
+            annotation_id=annotation_id,
+            user_id=user["user_id"],
+            updates=updates,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Collection not found.") from exc
     if not updated:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Annotation not found.")
     return AnnotationResponse(**updated)
 
 
 @router.delete("/api/annotations/{annotation_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_annotation(
+async def delete_annotation(
     annotation_id: str,
     request: Request,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    validate_csrf(request, expected_sub=user["google_sub_id"])
-    deleted = repos.annotations.delete(annotation_id=annotation_id, user_id=user["user_id"])
+    await run_in_threadpool(validate_csrf, request, expected_sub=user["google_sub_id"])
+    await enforce_rate_limit(
+        limiter_key=f"annotation_write:{user['user_id']}",
+        max_requests=settings.RATE_LIMIT_ANNOTATION_WRITE_MAX,
+        window_seconds=settings.RATE_LIMIT_ANNOTATION_WRITE_WINDOW,
+        detail="Too many annotation changes. Please slow down.",
+    )
+    deleted = await run_in_threadpool(repos.annotations.delete, annotation_id=annotation_id, user_id=user["user_id"])
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Annotation not found.")
     return None
@@ -153,33 +207,52 @@ def list_annotation_collections(
     response_model=AnnotationCollectionResponse,
     status_code=status.HTTP_201_CREATED,
 )
-def create_annotation_collection(
+async def create_annotation_collection(
     body: CreateCollectionRequest,
     request: Request,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    validate_csrf(request, expected_sub=user["google_sub_id"])
+    await run_in_threadpool(validate_csrf, request, expected_sub=user["google_sub_id"])
+    await enforce_rate_limit(
+        limiter_key=f"annotation_collection_write:{user['user_id']}",
+        max_requests=settings.RATE_LIMIT_COLLECTION_WRITE_MAX,
+        window_seconds=settings.RATE_LIMIT_COLLECTION_WRITE_WINDOW,
+        detail="Too many collection changes. Please slow down.",
+    )
     try:
-        col = repos.annotations.create_collection(
-            user_id=user["user_id"],
-            name=body.name,
-            description=body.description,
+        col = await run_in_threadpool(
+            lambda: repos.annotations.create_collection(
+                user_id=user["user_id"],
+                name=body.name,
+                description=body.description,
+                max_collections=settings.MAX_ANNOTATION_COLLECTIONS_PER_USER,
+            )
         )
+    except QuotaExceededError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return AnnotationCollectionResponse(**col)
 
 
 @router.delete("/api/annotation-collections/{collection_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_annotation_collection(
+async def delete_annotation_collection(
     collection_id: str,
     request: Request,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    validate_csrf(request, expected_sub=user["google_sub_id"])
-    deleted = repos.annotations.delete_collection(collection_id=collection_id, user_id=user["user_id"])
+    await run_in_threadpool(validate_csrf, request, expected_sub=user["google_sub_id"])
+    await enforce_rate_limit(
+        limiter_key=f"annotation_collection_write:{user['user_id']}",
+        max_requests=settings.RATE_LIMIT_COLLECTION_WRITE_MAX,
+        window_seconds=settings.RATE_LIMIT_COLLECTION_WRITE_WINDOW,
+        detail="Too many collection changes. Please slow down.",
+    )
+    deleted = await run_in_threadpool(
+        repos.annotations.delete_collection, collection_id=collection_id, user_id=user["user_id"]
+    )
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Collection not found.")
     return None

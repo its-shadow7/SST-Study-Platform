@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
   BRIDGE_PROTOCOL_VERSION,
+  isLectureToParentMessage,
+  isParentToLectureMessage,
   isValidBridgeMessage,
   restoreHighlightsInRoot,
   HighlightRestoreItem,
@@ -98,5 +100,105 @@ describe('SST Lecture Bridge Protocol & Anchoring', () => {
     expect(marks[0].getAttribute('data-sst-annotation-id')).toBe('ann-second');
     expect(marks[0].getAttribute('data-sst-hl-color')).toBe('blue');
     expect(marks[0].nextSibling?.textContent).toContain('at router B.');
+  });
+
+  it('enforces runtime payload schemas and directionality for all bridge message types', () => {
+    // Valid Lecture -> Parent messages
+    expect(
+      isLectureToParentMessage({
+        type: 'sst:bridge:toc',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        sections: [{ sectionId: 's1', title: 'Intro', level: 2 }],
+      })
+    ).toBe(true);
+    expect(
+      isLectureToParentMessage({
+        type: 'sst:bridge:highlight_hover',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        annotationId: 'ann-1',
+        rect: { top: 10, left: 20, width: 50, height: 18 },
+      })
+    ).toBe(true);
+    expect(
+      isLectureToParentMessage({
+        type: 'sst:bridge:resize',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        height: 1200,
+      })
+    ).toBe(true);
+
+    // Invalid Lecture -> Parent payloads
+    expect(
+      isLectureToParentMessage({
+        type: 'sst:bridge:highlight_hover',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        annotationId: '',
+        rect: { top: 10, left: 20, width: 50, height: 18 },
+      })
+    ).toBe(false);
+    expect(
+      isLectureToParentMessage({
+        type: 'sst:bridge:selection',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        anchor: { sectionId: 's1', blockId: 'b1', selectedText: 'hi', prefix: '', suffix: '', startOffset: -1, endOffset: 2 },
+        rect: { top: 0, left: 0, width: 10, height: 10 },
+      })
+    ).toBe(false);
+    expect(
+      isLectureToParentMessage({
+        type: 'sst:bridge:resize',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        height: 999_999,
+      })
+    ).toBe(false);
+    expect(
+      isLectureToParentMessage({
+        type: 'sst:bridge:toc',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        sections: Array.from({ length: 501 }, (_, i) => ({ sectionId: `s${i}`, title: 'T', level: 2 })),
+      })
+    ).toBe(false);
+
+    // Directionality check + Parent -> Lecture validation
+    expect(
+      isLectureToParentMessage({
+        type: 'sst:bridge:set_theme',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        theme: 'dark',
+      })
+    ).toBe(false);
+    expect(
+      isParentToLectureMessage({
+        type: 'sst:bridge:set_theme',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        theme: 'dark',
+      })
+    ).toBe(true);
+    expect(
+      isParentToLectureMessage({
+        type: 'sst:bridge:set_theme',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        theme: 'neon',
+      })
+    ).toBe(false);
+    expect(
+      isParentToLectureMessage({
+        type: 'sst:bridge:restore_highlights',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        highlights: [
+          {
+            annotationId: 'ann-1',
+            sectionId: 's1',
+            blockId: 'b1',
+            selectedText: 'ok',
+            prefix: '',
+            suffix: '',
+            startOffset: 0,
+            endOffset: 2,
+            color: 'purple',
+          },
+        ],
+      })
+    ).toBe(false);
   });
 });

@@ -21,6 +21,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from api.core.config import settings
+from api.core.content_capability import mint_content_capability
 from api.core.database import get_mongo_db
 from api.repositories import get_repositories
 from api.schemas.note import extract_term_number
@@ -32,11 +33,36 @@ from api.storage import (
 )
 
 
+def _verify_worker_assets_live(note_id: str, version: int, expected_checksum: str) -> None:
+    origin = (settings.CONTENT_ORIGIN or "").rstrip("/")
+    secret = (settings.CONTENT_CAPABILITY_SECRET or "").strip()
+    if not origin or not secret:
+        return
+    if "127.0.0.1" in origin or "localhost" in origin:
+        return
+    import requests
+
+    token, _ = mint_content_capability(note_id, version, ttl_seconds=120)
+    manifest_url = f"{origin}/c/{token}/lectures/{note_id}/versions/{version}/manifest.json"
+    res = requests.get(manifest_url, timeout=10)
+    if res.status_code != 200:
+        raise BundleValidationError(
+            f"Worker live verification failed for '{note_id}' v{version}: HTTP {res.status_code} from {origin}."
+        )
+    remote_manifest = res.json()
+    if remote_manifest.get("bundle_checksum") != expected_checksum:
+        raise BundleValidationError(
+            f"Worker live manifest checksum mismatch for '{note_id}' v{version} "
+            f"(expected {expected_checksum}, got {remote_manifest.get('bundle_checksum')})."
+        )
+
+
 def publish_lecture(
     note_id: str,
     version: Optional[int] = None,
     actor: str = "cli-publisher",
     published_dir: Optional[Path] = None,
+    verify_live_worker: bool = False,
 ) -> dict:
     clean_id = note_id.lower().strip()
     pub_root = Path(published_dir) if published_dir is not None else (ROOT_DIR / "content" / "published")
@@ -92,6 +118,10 @@ def publish_lecture(
                 created_by=actor,
             )
 
+    else:
+        if verify_live_worker:
+            _verify_worker_assets_live(clean_id, target_version, manifest["bundle_checksum"])
+
     now_iso = datetime.now(timezone.utc).isoformat()
     new_version_entry = {
         "version": target_version,
@@ -106,64 +136,54 @@ def publish_lecture(
 
     repos = get_repositories()
     existing = repos.notes.get_by_id(clean_id) or {}
-    existing_pkg = existing.get("html_package") or {}
-    existing_versions = list(existing_pkg.get("versions") or [])
-
-    matched = next((v for v in existing_versions if int(v.get("version", -1)) == target_version), None)
-    if matched is not None:
-        if matched.get("checksum") != manifest["bundle_checksum"]:
-            raise BundleValidationError(
-                f"Version {target_version} is already registered for '{clean_id}' with a different checksum."
-            )
-        versions_list = existing_versions
-    else:
-        versions_list = [*existing_versions, new_version_entry]
-
     term_label = manifest.get("term") or existing.get("term") or "Term 5"
-    updated_doc = dict(existing)
-    updated_doc.pop("_id", None)
-    updated_doc.update(
-        {
-            "schema_version": 2,
-            "note_id": clean_id,
-            "term": term_label,
-            "term_number": extract_term_number(term_label),
-            "subject_code": manifest.get("subject_code") or existing.get("subject_code") or "CS",
-            "topic_title": manifest.get("title") or existing.get("topic_title") or clean_id,
-            "tags": existing.get("tags", []),
-            "learning_objectives": existing.get("learning_objectives", []),
-            "summary": existing.get("summary", ""),
-            "key_takeaways": existing.get("key_takeaways", []),
-            "sections": existing.get("sections", []),
-            "approval_status": existing.get("approval_status", "approved"),
-            "content_format": "html_package",
-            "html_package": {
-                "current_version": target_version,
-                "storage_prefix": storage_prefix,
-                "entry_file": new_version_entry["entry_file"],
-                "content_checksum": manifest["bundle_checksum"],
-                "bridge_protocol_version": new_version_entry["bridge_protocol_version"],
-                "published_at": now_iso,
-                "published_by": actor,
-                "versions": versions_list,
-            },
-            "last_updated": now_iso,
-        }
-    )
+    try:
+        saved = repos.notes.publish_html_package_version(
+            clean_id,
+            term=term_label,
+            term_number=extract_term_number(term_label),
+            subject_code=manifest.get("subject_code") or existing.get("subject_code") or "CS",
+            topic_title=manifest.get("title") or existing.get("topic_title") or clean_id,
+            version_entry=new_version_entry,
+            now_iso=now_iso,
+            actor=actor,
+        )
+    except ValueError as exc:
+        raise BundleValidationError(str(exc)) from exc
 
-    repos.notes.upsert(clean_id, updated_doc)
-    return updated_doc
+    try:
+        repos.comments.add_audit_log(
+            action="lecture_version_publish",
+            comment_id=f"lecture:{clean_id}:v{target_version}",
+            moderator_id=actor,
+            moderator_name=actor,
+            moderator_role="publisher",
+            note_id=clean_id,
+            reason=f"Activated HTML lecture v{target_version} (checksum={manifest['bundle_checksum'][:12]}, backend={backend})",
+        )
+    except Exception:
+        pass
+    return saved
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Register/activate a Git-released HTML lecture version.")
+    parser = argparse.ArgumentParser(description="Register/activate a released HTML lecture version.")
     parser.add_argument("--id", required=True, help="Lecture note_id (e.g. cn-t5-l06)")
     parser.add_argument("--version", type=int, default=None, help="Version number to activate (defaults to latest in content/published/index.json)")
     parser.add_argument("--actor", default="cli-publisher", help="Publisher identifier")
+    parser.add_argument("--published-dir", default=None, help="Override path to published bundles directory")
+    parser.add_argument("--skip-live-check", action="store_true", help="Skip live Worker manifest checksum verification in worker_assets mode")
     args = parser.parse_args()
 
     get_mongo_db()
-    result = publish_lecture(args.id, version=args.version, actor=args.actor)
+    pub_dir = Path(args.published_dir) if args.published_dir else None
+    result = publish_lecture(
+        args.id,
+        version=args.version,
+        actor=args.actor,
+        published_dir=pub_dir,
+        verify_live_worker=not args.skip_live_check,
+    )
     pkg = result["html_package"]
     print(
         f"Activated '{result['note_id']}' version {pkg['current_version']} "

@@ -92,7 +92,7 @@ text{font-family:'Inter', 'Segoe UI', 'Helvetica Neue', system-ui, -apple-system
 <text x="199" y="66.5" text-anchor="middle" font-size="11.5" font-weight="700" letter-spacing="1.4" fill="#93c5fd">SCALER SCHOOL OF TECHNOLOGY · v1.1</text>
 <text x="54" y="148" font-size="62" font-weight="800" fill="#f8fafc" letter-spacing="-1.5">SST Study Platform</text>
 <text x="58" y="196" font-size="22" font-weight="700" class="b">Structured CS &amp; ML Curriculum Portal</text>
-<text x="58" y="236" font-size="15.5" class="s">Term-gated lecture notes, interactive quizzes, personal scratchpads, and Note Studio.</text>
+<text x="58" y="236" font-size="15.5" class="s">Term-gated lecture notes, interactive quizzes, personal highlights, and Note Studio.</text>
 <text x="58" y="264" font-size="14.5" class="s">Built with React 19 + FastAPI + RS256 Google Workspace SSO.</text>
 <text x="58" y="334" font-size="16" class="s">Built for</text>
 <text x="130" y="334" font-size="18" font-weight="700" class="b mode0 rm-show">Term-Gated Lectures</text><text x="130" y="334" font-size="18" font-weight="700" class="b mode1">Server-Graded Quizzes</text><text x="130" y="334" font-size="18" font-weight="700" class="b mode2">Live Note Studio</text><text x="130" y="334" font-size="18" font-weight="700" class="b mode3">Auto-Save Scratchpads</text><text x="130" y="334" font-size="18" font-weight="700" class="b mode4">Threaded Discussions</text><text x="130" y="334" font-size="18" font-weight="700" class="b mode5">RS256 + CSRF Security</text>

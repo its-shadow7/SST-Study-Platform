@@ -203,7 +203,7 @@
           {
             "id": "opt-2",
             "is_correct": true,
-            "text": "It assumes Blue is mathematically twice as high as Green and three times as high as Red, inventing a non-existent metric hierarchy."
+            "text": "It assumes Green is mathematically twice as high as Red and Blue is three times as high as Red (and 1.5 times Green), inventing a non-existent metric hierarchy."
           },
           {
             "id": "opt-3",
@@ -718,7 +718,7 @@
             "text": "Any form of discretization is mathematically illegal in classical machine learning."
           }
         ],
-        "question": "An engineer uses pandas to discretize a continuous income feature into four income bands ('low', 'mid', 'high', 'very_high') before splitting the dataset. Which of the following approaches causes LEAKAGE and why? (Select all that apply)",
+        "question": "An engineer uses pandas to discretize a continuous income feature into four income bands ('low', 'mid', 'high', 'very_high'). Which of the following statements regarding discretization and data leakage are TRUE? (Select all that apply)",
         "subtopic": "Categorical Quantile Binning Leakage",
         "type": "multiple_choice"
       },

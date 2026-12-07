@@ -1,6 +1,6 @@
 import React from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Code, Columns, Eye, Save, ShieldAlert, Trash2 } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Code, Columns, Eye, RotateCcw, Save, ShieldAlert, Trash2 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { useNoteStudio } from '@/components/studio/useNoteStudio';
 import { StudioMetadataForm } from '@/components/studio/StudioMetadataForm';
@@ -25,6 +25,8 @@ export const NoteStudioPage: React.FC = () => {
     note,
     setNote,
     loading,
+    loadError,
+    reloadNote,
     saving,
     activeTab,
     setActiveTab,
@@ -77,6 +79,39 @@ export const NoteStudioPage: React.FC = () => {
         <div className="flex flex-col items-center gap-3">
           <div className="w-6 h-6 border-2 border-blue-600 border-t-transparent rounded-full animate-spin" />
           <p className="text-xs text-zinc-500 dark:text-zinc-400">Loading lecture note into Studio...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="min-h-[calc(100vh-3.5rem)] bg-slate-50 dark:bg-[#09090b] text-zinc-800 dark:text-zinc-200 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white dark:bg-[#0e0e11] border border-zinc-200 dark:border-white/[0.08] rounded-xl p-8 text-center space-y-4 shadow-sm">
+          <div className="w-12 h-12 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 flex items-center justify-center mx-auto">
+            <AlertTriangle className="w-6 h-6" />
+          </div>
+          <h2 className="text-lg font-bold text-zinc-900 dark:text-zinc-100">Unable to Load Lecture</h2>
+          <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+            {loadError}
+          </p>
+          <div className="flex items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={reloadNote}
+              className="inline-flex items-center gap-1.5 py-2 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium text-xs transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/terms')}
+              className="py-2 px-4 rounded-lg border border-zinc-200 dark:border-white/10 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.06] transition-colors"
+            >
+              Back to Curriculum
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -173,9 +208,14 @@ export const NoteStudioPage: React.FC = () => {
             <div className="w-full lg:w-1/2 border-r border-zinc-200 dark:border-white/[0.08] overflow-y-auto p-4 sm:p-6 space-y-6">
               <StudioVersionManager
                 note={note}
-                onRolledBack={() => window.location.reload()}
+                onRolledBack={reloadNote}
               />
-              <StudioMetadataForm note={note} onChange={setNote} />
+              <StudioMetadataForm note={note} onChange={setNote} isEditing={isEditing} />
+              {note.content_format === 'html_package' && (
+                <div className="rounded-lg border border-blue-500/20 bg-blue-500/5 px-3.5 py-2.5 text-xs text-zinc-600 dark:text-zinc-300">
+                  Interactive HTML body content is managed via the lecture CLI (`lecture:publish`). Saving here updates metadata, tags, quiz questions, and approval status without altering your HTML package versions.
+                </div>
+              )}
               <StudioSectionsEditor
                 sections={note.sections}
                 activeSectionIdx={activeSectionIdx}

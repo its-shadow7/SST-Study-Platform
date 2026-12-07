@@ -9,7 +9,7 @@ import {
   LectureOutlineItem,
   LectureToParentMessage,
   ParentToLectureMessage,
-  isValidBridgeMessage,
+  isLectureToParentMessage,
 } from '@sst/lecture-bridge';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
 import { Skeleton } from '@/shared/ui';
@@ -162,8 +162,8 @@ export const IsolatedLectureFrame = React.forwardRef<
       };
 
       const handleBridgePayload = (data: unknown) => {
-        if (!isValidBridgeMessage(data)) return;
-        const msg = data as LectureToParentMessage;
+        if (!isLectureToParentMessage(data)) return;
+        const msg = data;
 
         switch (msg.type) {
           case 'sst:bridge:toc':
@@ -186,7 +186,7 @@ export const IsolatedLectureFrame = React.forwardRef<
             break;
           case 'sst:bridge:resize':
             if (typeof msg.height === 'number' && Number.isFinite(msg.height)) {
-              setFrameHeight(Math.max(480, Math.ceil(msg.height)));
+              setFrameHeight(Math.min(200_000, Math.max(480, Math.ceil(msg.height))));
             }
             break;
           default:
@@ -199,7 +199,7 @@ export const IsolatedLectureFrame = React.forwardRef<
         if (!win || event.source !== win) {
           return;
         }
-        if (!isValidBridgeMessage(event.data)) {
+        if (!isLectureToParentMessage(event.data)) {
           return;
         }
 

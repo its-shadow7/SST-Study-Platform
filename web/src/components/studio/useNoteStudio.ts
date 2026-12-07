@@ -1,12 +1,12 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
-import { fetchNoteById, saveNote, deleteNote } from '@/services/notesService';
+import { clearNotesCache, fetchNoteById, saveNote, deleteNote } from '@/services/notesService';
 import { Note } from '@/types/note';
 import {
   createBlankQuestion,
   createBlankSection,
-  DEFAULT_NOTE_STATE,
+  createDefaultNoteState,
   normalizeLoadedNote,
 } from './studioDefaults';
 
@@ -16,8 +16,10 @@ export function useNoteStudio(noteId?: string) {
   const navigate = useNavigate();
   const isEditing = Boolean(noteId);
 
-  const [note, setNote] = useState<Note>(DEFAULT_NOTE_STATE);
+  const [note, setNote] = useState<Note>(() => createDefaultNoteState());
   const [loading, setLoading] = useState<boolean>(isEditing);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState<number>(0);
   const [saving, setSaving] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<StudioTab>('editor');
   const [activeSectionIdx, setActiveSectionIdx] = useState<number>(0);
@@ -26,10 +28,44 @@ export function useNoteStudio(noteId?: string) {
   const [copiedJson, setCopiedJson] = useState<boolean>(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState<boolean>(false);
 
+  const skipNextFetchForIdRef = useRef<string | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
-    if (!isEditing || !noteId) return;
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const reloadNote = useCallback(() => {
+    clearNotesCache();
+    setReloadNonce((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    setActiveSectionIdx(0);
+    setActiveQuestionIdx(0);
+    setDeleteConfirmOpen(false);
+    setLoadError(null);
+
+    if (!isEditing || !noteId) {
+      setNote(createDefaultNoteState());
+      setRawJsonText('');
+      setLoading(false);
+      return;
+    }
+
+    if (skipNextFetchForIdRef.current === noteId) {
+      skipNextFetchForIdRef.current = null;
+      setLoading(false);
+      return;
+    }
 
     let mounted = true;
+    setNote(createDefaultNoteState());
+    setRawJsonText('');
     setLoading(true);
 
     fetchNoteById(noteId)
@@ -40,7 +76,10 @@ export function useNoteStudio(noteId?: string) {
         setRawJsonText(JSON.stringify(normalized, null, 2));
       })
       .catch((err) => {
-        toast.error(`Could not load lecture: ${err.message}`);
+        if (!mounted) return;
+        const message = err?.message || 'Failed to load lecture note.';
+        setLoadError(message);
+        toast.error(`Could not load lecture: ${message}`);
       })
       .finally(() => {
         if (mounted) setLoading(false);
@@ -49,7 +88,7 @@ export function useNoteStudio(noteId?: string) {
     return () => {
       mounted = false;
     };
-  }, [noteId, isEditing]);
+  }, [noteId, isEditing, reloadNonce]);
 
   useEffect(() => {
     if (activeTab === 'json') {
@@ -58,6 +97,7 @@ export function useNoteStudio(noteId?: string) {
   }, [activeTab, note]);
 
   const handleSave = async (status: 'draft' | 'approved' = note.approval_status as any) => {
+    if (loading || loadError) return;
     if (!note.note_id.trim()) {
       toast.error('Note ID is required (e.g. cml-t5-l02)');
       return;
@@ -75,14 +115,16 @@ export function useNoteStudio(noteId?: string) {
     };
 
     try {
-      const saved = await saveNote(payload);
+      const saved = normalizeLoadedNote(await saveNote(payload));
       setNote(saved);
+      setRawJsonText(JSON.stringify(saved, null, 2));
       toast.success(
         status === 'approved'
           ? 'Lecture note published to catalogue.'
           : 'Lecture draft saved successfully.'
       );
       if (!isEditing) {
+        skipNextFetchForIdRef.current = saved.note_id;
         navigate(`/studio/${saved.note_id}`, { replace: true });
       }
     } catch (err: any) {
@@ -93,11 +135,12 @@ export function useNoteStudio(noteId?: string) {
   };
 
   const handleDelete = async () => {
-    if (!note.note_id) return;
+    const targetId = noteId || note.note_id;
+    if (!targetId || loading || loadError) return;
     setSaving(true);
     try {
-      await deleteNote(note.note_id);
-      toast.success(`Note '${note.note_id}' permanently deleted.`);
+      await deleteNote(targetId);
+      toast.success(`Note '${targetId}' permanently deleted.`);
       navigate('/terms');
     } catch (err: any) {
       toast.error(`Delete failed: ${err.message}`);
@@ -113,7 +156,13 @@ export function useNoteStudio(noteId?: string) {
       if (!parsed.note_id) {
         throw new Error("JSON must contain at least a 'note_id' string.");
       }
-      setNote(parsed);
+      const normalized = normalizeLoadedNote(parsed);
+      if (note.content_format === 'html_package' && note.html_package && !normalized.html_package) {
+        normalized.content_format = 'html_package';
+        normalized.html_package = note.html_package;
+        normalized.schema_version = Math.max(normalized.schema_version || 1, note.schema_version || 2);
+      }
+      setNote(normalized);
       setActiveTab('editor');
       toast.success('Imported note JSON into Studio.');
     } catch (err: any) {
@@ -125,7 +174,13 @@ export function useNoteStudio(noteId?: string) {
     navigator.clipboard.writeText(rawJsonText);
     setCopiedJson(true);
     toast.success('Note JSON copied to clipboard.');
-    setTimeout(() => setCopiedJson(false), 2000);
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      setCopiedJson(false);
+      copiedTimerRef.current = null;
+    }, 2000);
   };
 
   const addSection = () => {
@@ -187,6 +242,8 @@ export function useNoteStudio(noteId?: string) {
     note,
     setNote,
     loading,
+    loadError,
+    reloadNote,
     saving,
     activeTab,
     setActiveTab,

@@ -66,7 +66,20 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
   const [collectionFilter, setCollectionFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<'' | 'anchored' | 'detached'>('');
   const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest');
-  const [offset, setOffset] = useState(0);
+  const [cursorStack, setCursorStack] = useState<Array<string | null>>([null]);
+  const [fallbackOffset, setFallbackOffset] = useState(0);
+  const currentCursor = cursorStack[cursorStack.length - 1] || undefined;
+  const pageIndex = cursorStack.length - 1;
+  const offset = currentCursor ? pageIndex * PAGE_LIMIT : fallbackOffset;
+  const setOffset = (updater: number | ((prev: number) => number)) => {
+    const nextOffset = typeof updater === 'function' ? updater(offset) : updater;
+    if (nextOffset === 0) {
+      setCursorStack([null]);
+      setFallbackOffset(0);
+    } else {
+      setFallbackOffset(nextOffset);
+    }
+  };
 
   // Inline annotation edit state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -95,14 +108,15 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
       has_note: activeTab === 'notes' ? true : undefined,
       sort: sortOrder,
       limit: PAGE_LIMIT,
-      offset,
+      ...(currentCursor ? { cursor: currentCursor } : { offset: fallbackOffset }),
     }),
     [
       activeTab,
       collectionFilter,
       colorFilter,
+      currentCursor,
+      fallbackOffset,
       lectureFilter,
-      offset,
       searchQuery,
       sortOrder,
       statusFilter,
@@ -537,8 +551,14 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
                   <Button
                     size="sm"
                     variant="secondary"
-                    disabled={offset === 0}
-                    onClick={() => setOffset((prev) => Math.max(0, prev - PAGE_LIMIT))}
+                    disabled={cursorStack.length <= 1 && fallbackOffset === 0}
+                    onClick={() => {
+                      if (cursorStack.length > 1) {
+                        setCursorStack((prev) => prev.slice(0, -1));
+                      } else {
+                        setFallbackOffset((prev) => Math.max(0, prev - PAGE_LIMIT));
+                      }
+                    }}
                   >
                     Previous
                   </Button>
@@ -546,7 +566,14 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
                     size="sm"
                     variant="secondary"
                     disabled={!hasMore}
-                    onClick={() => setOffset((prev) => prev + PAGE_LIMIT)}
+                    onClick={() => {
+                      const next = annotationsQuery.data?.next_cursor;
+                      if (next) {
+                        setCursorStack((prev) => [...prev, next]);
+                      } else {
+                        setFallbackOffset((prev) => prev + PAGE_LIMIT);
+                      }
+                    }}
                   >
                     Next
                   </Button>

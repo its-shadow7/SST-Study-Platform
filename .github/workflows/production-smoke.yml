@@ -1,6 +1,7 @@
 name: Production Read-Only Smoke Test
 
 on:
+  deployment_status:
   workflow_dispatch:
     inputs:
       note_id:
@@ -16,6 +17,7 @@ jobs:
   smoke-test:
     name: Read-Only Live Smoke Check
     runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || (github.event.deployment_status.state == 'success' && github.event.deployment.environment == 'Production')
     environment: production
     timeout-minutes: 5
 

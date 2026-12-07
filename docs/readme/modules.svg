@@ -50,5 +50,5 @@ text{font-family:'Inter', 'Segoe UI', 'Helvetica Neue', system-ui, -apple-system
 <text x="92" y="532" font-size="12.5" fill="#c7d2fe">MongoDB Atlas (11 collections, fail-closed prod)  ·  InMemoryStore (offline dev/tests)</text>
 <line x1="560" y1="488" x2="560" y2="542" stroke="#60a5fa" stroke-opacity=".35"/>
 <g class="row0"><text x="582" y="508" font-size="13" class="mono" fill="#f8fafc">notes: cml-t5-l03 (approved)   quiz_attempts: 24/25 (96%)</text></g>
-<g class="row1"><text x="582" y="531" font-size="13" class="mono" fill="#10b981">scratchpads: saved (342 chars)  moderation_logs: audited</text></g>
+<g class="row1"><text x="582" y="531" font-size="13" class="mono" fill="#10b981">annotations: 12 highlights  moderation_logs: audited</text></g>
 </svg>

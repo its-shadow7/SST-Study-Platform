@@ -44,6 +44,30 @@ export const DEFAULT_NOTE_STATE: Note = {
   approval_status: 'approved',
 };
 
+export function createDefaultNoteState(): Note {
+  return {
+    ...DEFAULT_NOTE_STATE,
+    tags: [...DEFAULT_NOTE_STATE.tags],
+    learning_objectives: [...DEFAULT_NOTE_STATE.learning_objectives],
+    key_takeaways: [...DEFAULT_NOTE_STATE.key_takeaways],
+    sections: DEFAULT_NOTE_STATE.sections.map((s) => ({
+      ...s,
+      citations: s.citations ? [...s.citations] : [],
+    })),
+    quiz: DEFAULT_NOTE_STATE.quiz
+      ? {
+          ...DEFAULT_NOTE_STATE.quiz,
+          questions: DEFAULT_NOTE_STATE.quiz.questions.map((q) => ({
+            ...q,
+            options: q.options.map((o) => ({ ...o })),
+            correctOptionIds: q.correctOptionIds ? [...q.correctOptionIds] : [],
+          })),
+        }
+      : undefined,
+    last_updated: new Date().toISOString(),
+  };
+}
+
 export function createBlankSection(indexOneBased: number): NoteSection {
   return {
     section_id: `sec-${String(indexOneBased).padStart(2, '0')}`,

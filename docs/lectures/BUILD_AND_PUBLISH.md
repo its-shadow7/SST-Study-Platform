@@ -16,13 +16,15 @@ npm run lecture:build -- --id cn-t5-l06
 
 Outputs `content/lectures/<id>/dist/` with `base: './'`, content-hashed assets, and `dist/manifest.json` containing sorted file SHA-256 hashes and a deterministic `bundle_checksum` (no current timestamps or random IDs).
 
-## 3. Publish an Explicit Version
+## 3. Release & Publish an Explicit Version
 
 ```bash
+npm run lecture:release -- --id cn-t5-l06
+npm run worker:deploy
 npm run lecture:publish -- --id cn-t5-l06
 ```
 
-Builds, validates, uploads to `lectures/<note_id>/versions/<version>/` in the configured storage adapter (`local` in dev, private R2/S3 in prod), and updates `html_package.current_version` in MongoDB.
+`lecture:release` freezes an immutable version (`content/published/<id>/v<N>/`) with `source_sha256` and `bundle_checksum`. `worker:deploy` verifies all published bundles and deploys `infra/cloudflare-worker/public/` to Cloudflare Workers Static Assets. `lecture:publish` verifies the live Worker manifest checksum (when `CONTENT_ORIGIN` is configured) and atomically updates `html_package.current_version` in MongoDB.
 
 ## 4. Versioning & Rollback
 

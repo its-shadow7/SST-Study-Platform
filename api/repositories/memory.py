@@ -1,9 +1,11 @@
 """In-memory repository adapter wrapping api.core.database.InMemoryStore."""
+import copy
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from api.core.database import InMemoryStore
-from api.repositories.base import RepositoryBundle
+from api.repositories.base import QuotaExceededError, RepositoryBundle
+from api.repositories.pagination import decode_keyset_cursor, encode_keyset_cursor
 
 
 class _InMemoryUsersRepo:
@@ -144,9 +146,120 @@ class _InMemoryNotesRepo:
         return dict(self._store.save_note(dict(note_data)))
 
     def upsert(self, note_id: str, note_data: dict) -> dict:
-        payload = dict(note_data)
-        payload["note_id"] = note_id
-        return dict(self._store.save_note(payload))
+        with self._store._note_lock:
+            existing = self._store.get_note(note_id)
+            payload = dict(note_data)
+            payload["note_id"] = note_id
+            if existing is not None:
+                merged = copy.deepcopy(existing)
+                merged.update(payload)
+                if "html_package" not in payload and existing.get("html_package") is not None:
+                    merged["html_package"] = copy.deepcopy(existing["html_package"])
+                if "content_format" not in payload and existing.get("content_format"):
+                    merged["content_format"] = existing["content_format"]
+                if "schema_version" not in payload:
+                    merged["schema_version"] = existing.get("schema_version", 1)
+                else:
+                    merged["schema_version"] = max(
+                        int(existing.get("schema_version", 1)),
+                        int(payload["schema_version"]),
+                    )
+                return copy.deepcopy(self._store.save_note(merged))
+            payload.setdefault("schema_version", 1)
+            payload.setdefault("content_format", "legacy_json")
+            return copy.deepcopy(self._store.save_note(payload))
+
+    def publish_html_package_version(
+        self,
+        note_id: str,
+        *,
+        term: str,
+        term_number: int,
+        subject_code: str,
+        topic_title: str,
+        version_entry: dict,
+        now_iso: str,
+        actor: str,
+    ) -> dict:
+        target_version = int(version_entry["version"])
+        with self._store._note_lock:
+            existing = copy.deepcopy(self._store.get_note(note_id) or {})
+            existing_pkg = existing.get("html_package") or {}
+            versions = list(existing_pkg.get("versions") or [])
+            matched = next((v for v in versions if int(v.get("version", -1)) == target_version), None)
+            if matched is not None:
+                if matched.get("checksum") != version_entry["checksum"]:
+                    raise ValueError(
+                        f"Version {target_version} is already registered for '{note_id}' with a different checksum."
+                    )
+                versions_list = versions
+            else:
+                versions_list = [*versions, dict(version_entry)]
+
+            updated_doc = dict(existing)
+            updated_doc.pop("_id", None)
+            updated_doc.update(
+                {
+                    "schema_version": 2,
+                    "note_id": note_id,
+                    "term": term,
+                    "term_number": term_number,
+                    "subject_code": subject_code,
+                    "topic_title": topic_title,
+                    "tags": existing.get("tags", []),
+                    "learning_objectives": existing.get("learning_objectives", []),
+                    "summary": existing.get("summary", ""),
+                    "key_takeaways": existing.get("key_takeaways", []),
+                    "sections": existing.get("sections", []),
+                    "approval_status": existing.get("approval_status", "approved"),
+                    "content_format": "html_package",
+                    "html_package": {
+                        "current_version": target_version,
+                        "storage_prefix": version_entry["storage_prefix"],
+                        "entry_file": version_entry["entry_file"],
+                        "content_checksum": version_entry["checksum"],
+                        "bridge_protocol_version": int(version_entry["bridge_protocol_version"]),
+                        "published_at": now_iso,
+                        "published_by": actor,
+                        "revision": int(existing_pkg.get("revision") or 0) + 1,
+                        "versions": versions_list,
+                    },
+                    "last_updated": now_iso,
+                }
+            )
+            return copy.deepcopy(self._store.save_note(updated_doc))
+
+    def rollback_html_package_version(
+        self,
+        note_id: str,
+        version: int,
+        *,
+        actor: str,
+        now_iso: str,
+    ) -> dict:
+        with self._store._note_lock:
+            existing = self._store.get_note(note_id)
+            if not existing:
+                raise KeyError(note_id)
+            if existing.get("content_format") != "html_package" or not existing.get("html_package"):
+                raise ValueError("Lecture does not have an HTML package to roll back.")
+            updated_doc = copy.deepcopy(existing)
+            pkg = updated_doc["html_package"]
+            versions = pkg.get("versions") or []
+            target = next((v for v in versions if int(v.get("version", -1)) == version), None)
+            if not target:
+                raise LookupError(f"Version {version} not found in lecture version history.")
+
+            pkg["current_version"] = version
+            pkg["storage_prefix"] = target["storage_prefix"]
+            pkg["content_checksum"] = target["checksum"]
+            pkg["entry_file"] = target.get("entry_file", "index.html")
+            pkg["bridge_protocol_version"] = int(target.get("bridge_protocol_version", 1))
+            pkg["published_at"] = now_iso
+            pkg["published_by"] = actor
+            pkg["revision"] = int(pkg.get("revision") or 0) + 1
+            updated_doc["last_updated"] = now_iso
+            return copy.deepcopy(self._store.save_note(updated_doc))
 
     def delete(self, note_id: str) -> bool:
         return self._store.delete_note(note_id)
@@ -293,8 +406,48 @@ class _InMemoryCommentsRepo:
                 item["avatar_url"] = author.get("avatar_url") or item.get("avatar_url")
                 item["author_role"] = author.get("role", "student")
             items.append(item)
-        items.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
+        items.sort(
+            key=lambda x: (x.get("updated_at") or x.get("created_at") or "", x.get("created_at") or "", x.get("id") or ""),
+            reverse=True,
+        )
         return items
+
+    def list_moderation_queue_paginated(
+        self,
+        status: Optional[str] = None,
+        limit: int = 25,
+        cursor: Optional[str] = None,
+    ) -> Tuple[List[dict], int, Optional[str], bool]:
+        items = self.list_moderation_queue()
+        if status in ("reported", "quarantined"):
+            items = [i for i in items if i.get("status") == status]
+        total = len(items)
+        safe_limit = max(1, min(limit, 100))
+        scope = f"modq:{status or 'all'}"
+        if cursor:
+            c_data = decode_keyset_cursor(cursor, scope)
+            c_key = (str(c_data.get("u") or ""), str(c_data.get("c") or ""), str(c_data.get("id") or ""))
+            items = [
+                i
+                for i in items
+                if (i.get("updated_at") or i.get("created_at") or "", i.get("created_at") or "", i.get("id") or "")
+                < c_key
+            ]
+        has_more = len(items) > safe_limit
+        page = items[:safe_limit]
+        next_cursor = (
+            encode_keyset_cursor(
+                scope,
+                {
+                    "u": str(page[-1].get("updated_at") or page[-1].get("created_at") or ""),
+                    "c": str(page[-1].get("created_at") or ""),
+                    "id": str(page[-1].get("id") or ""),
+                },
+            )
+            if has_more and page
+            else None
+        )
+        return page, total, next_cursor, has_more
 
     def resolve_moderation(self, comment_id: str, action: str) -> dict:
         c = self._store.get_comment_by_id(comment_id)
@@ -337,6 +490,33 @@ class _InMemoryCommentsRepo:
 
     def list_audit_logs(self, limit: int = 50) -> List[dict]:
         return self._store.get_audit_logs(limit=limit)
+
+    def list_audit_logs_paginated(
+        self,
+        limit: int = 50,
+        cursor: Optional[str] = None,
+    ) -> Tuple[List[dict], int, Optional[str], bool]:
+        all_logs = sorted(
+            [dict(e) for e in self._store.audit_logs],
+            key=lambda x: (x.get("created_at") or "", x.get("id") or ""),
+            reverse=True,
+        )
+        total = len(all_logs)
+        safe_limit = max(1, min(limit, 100))
+        if cursor:
+            c_data = decode_keyset_cursor(cursor, "modlog")
+            c_key = (str(c_data.get("c") or ""), str(c_data.get("id") or ""))
+            all_logs = [
+                e for e in all_logs if (e.get("created_at") or "", e.get("id") or "") < c_key
+            ]
+        has_more = len(all_logs) > safe_limit
+        page = all_logs[:safe_limit]
+        next_cursor = (
+            encode_keyset_cursor("modlog", {"c": str(page[-1].get("created_at") or ""), "id": str(page[-1].get("id") or "")})
+            if has_more and page
+            else None
+        )
+        return page, total, next_cursor, has_more
 
     def get_user_comment_stats(
         self,
@@ -436,35 +616,78 @@ class _InMemoryAnnotationsRepo:
     def __init__(self, store: InMemoryStore):
         self._store = store
 
-    def create(self, user_id: str, payload: dict) -> dict:
+    def _enforce_collection_ownership(self, collection_id: Optional[str], user_id: str) -> None:
+        if collection_id is None:
+            return
+        col = self._store.annotation_collections.get(collection_id)
+        if not col or col.get("user_id") != user_id:
+            raise LookupError("Collection not found.")
+
+    def count_for_user(self, user_id: str, lecture_id: Optional[str] = None) -> int:
+        with self._store._annotation_lock:
+            return sum(
+                1
+                for a in self._store.annotations.values()
+                if a.get("user_id") == user_id
+                and (lecture_id is None or a.get("lecture_id") == lecture_id)
+            )
+
+    def create(
+        self,
+        user_id: str,
+        payload: dict,
+        *,
+        max_per_user: Optional[int] = None,
+        max_per_lecture: Optional[int] = None,
+    ) -> dict:
         import uuid
         from datetime import datetime, timezone
 
-        now_iso = datetime.now(timezone.utc).isoformat()
-        ann_id = f"ann_{uuid.uuid4().hex[:12]}"
-        doc = {
-            "id": ann_id,
-            "user_id": user_id,
-            "lecture_id": payload["lecture_id"],
-            "source_type": payload.get("source_type", "html_package"),
-            "section_id": payload["section_id"],
-            "block_id": payload["block_id"],
-            "selected_text": payload["selected_text"],
-            "prefix": payload.get("prefix", ""),
-            "suffix": payload.get("suffix", ""),
-            "start_offset": int(payload.get("start_offset", 0)),
-            "end_offset": int(payload.get("end_offset", 0)),
-            "content_version": int(payload.get("content_version", 1)),
-            "color": payload.get("color", "yellow"),
-            "note": payload.get("note", ""),
-            "tags": list(payload.get("tags", [])),
-            "collection_id": payload.get("collection_id"),
-            "status": "anchored",
-            "created_at": now_iso,
-            "updated_at": now_iso,
-        }
-        self._store.annotations[ann_id] = doc
-        return dict(doc)
+        with self._store._annotation_lock:
+            collection_id = payload.get("collection_id")
+            self._enforce_collection_ownership(collection_id, user_id)
+
+            lecture_id = payload["lecture_id"]
+            if max_per_user is not None:
+                total_user = sum(1 for a in self._store.annotations.values() if a.get("user_id") == user_id)
+                if total_user >= max_per_user:
+                    raise QuotaExceededError(f"Annotation quota exceeded (max {max_per_user} per account).")
+            if max_per_lecture is not None:
+                total_lec = sum(
+                    1
+                    for a in self._store.annotations.values()
+                    if a.get("user_id") == user_id and a.get("lecture_id") == lecture_id
+                )
+                if total_lec >= max_per_lecture:
+                    raise QuotaExceededError(
+                        f"Lecture annotation quota exceeded (max {max_per_lecture} per lecture)."
+                    )
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            ann_id = f"ann_{uuid.uuid4().hex[:12]}"
+            doc = {
+                "id": ann_id,
+                "user_id": user_id,
+                "lecture_id": lecture_id,
+                "source_type": payload.get("source_type", "html_package"),
+                "section_id": payload["section_id"],
+                "block_id": payload["block_id"],
+                "selected_text": payload["selected_text"],
+                "prefix": payload.get("prefix", ""),
+                "suffix": payload.get("suffix", ""),
+                "start_offset": int(payload.get("start_offset", 0)),
+                "end_offset": int(payload.get("end_offset", 0)),
+                "content_version": int(payload.get("content_version", 1)),
+                "color": payload.get("color", "yellow"),
+                "note": payload.get("note", ""),
+                "tags": list(payload.get("tags", [])),
+                "collection_id": collection_id,
+                "status": "anchored",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+            self._store.annotations[ann_id] = doc
+            return dict(doc)
 
     def list_for_user(
         self,
@@ -504,63 +727,155 @@ class _InMemoryAnnotationsRepo:
                 if needle in (a.get("selected_text") or "").lower()
                 or needle in (a.get("note") or "").lower()
             ]
-        items.sort(key=lambda x: x.get("created_at", ""), reverse=(sort != "oldest"))
+        items.sort(
+            key=lambda x: (x.get("created_at", ""), x.get("id", "")),
+            reverse=(sort != "oldest"),
+        )
         total = len(items)
         sliced = items[max(0, offset) : max(0, offset) + max(1, min(limit, 100))]
         return sliced, total
 
+    def list_for_user_cursor(
+        self,
+        user_id: str,
+        lecture_id: Optional[str] = None,
+        q: Optional[str] = None,
+        color: Optional[str] = None,
+        tag: Optional[str] = None,
+        collection_id: Optional[str] = None,
+        status: Optional[str] = None,
+        has_note: Optional[bool] = None,
+        sort: str = "newest",
+        limit: int = 50,
+        offset: int = 0,
+        cursor: Optional[str] = None,
+    ) -> Tuple[List[dict], int, Optional[str], bool]:
+        items, total = self.list_for_user(
+            user_id=user_id,
+            lecture_id=lecture_id,
+            q=q,
+            color=color,
+            tag=tag,
+            collection_id=collection_id,
+            status=status,
+            has_note=has_note,
+            sort=sort,
+            limit=max(len(self._store.annotations), 10000),
+            offset=0,
+        )
+        safe_limit = max(1, min(limit, 100))
+        scope = f"ann:{sort}"
+        if cursor:
+            c_data = decode_keyset_cursor(cursor, scope)
+            c_at = c_data.get("c")
+            c_id = c_data.get("id")
+            if not isinstance(c_at, str) or not c_at or not isinstance(c_id, str) or not c_id:
+                raise ValueError("Invalid pagination cursor payload.")
+            c_key = (c_at, c_id)
+            if sort == "oldest":
+                filtered = [a for a in items if (a.get("created_at", ""), a.get("id", "")) > c_key]
+            else:
+                filtered = [a for a in items if (a.get("created_at", ""), a.get("id", "")) < c_key]
+            has_more = len(filtered) > safe_limit
+            page = filtered[:safe_limit]
+        else:
+            start = max(0, offset)
+            has_more = (start + safe_limit) < len(items)
+            page = items[start : start + safe_limit]
+
+        next_cursor = (
+            encode_keyset_cursor(scope, {"c": page[-1]["created_at"], "id": page[-1]["id"]})
+            if has_more and page
+            else None
+        )
+        return page, total, next_cursor, has_more
+
     def update(self, annotation_id: str, user_id: str, updates: dict) -> Optional[dict]:
         from datetime import datetime, timezone
 
-        doc = self._store.annotations.get(annotation_id)
-        if not doc or doc.get("user_id") != user_id:
-            return None
-        for k, v in updates.items():
-            if k != "user_id":
-                doc[k] = v
-        doc["updated_at"] = datetime.now(timezone.utc).isoformat()
-        return dict(doc)
+        with self._store._annotation_lock:
+            doc = self._store.annotations.get(annotation_id)
+            if not doc or doc.get("user_id") != user_id:
+                return None
+            if "collection_id" in updates:
+                self._enforce_collection_ownership(updates["collection_id"], user_id)
+            for k, v in updates.items():
+                if k != "user_id":
+                    doc[k] = v
+            doc["updated_at"] = datetime.now(timezone.utc).isoformat()
+            return dict(doc)
 
     def delete(self, annotation_id: str, user_id: str) -> bool:
-        doc = self._store.annotations.get(annotation_id)
-        if not doc or doc.get("user_id") != user_id:
-            return False
-        del self._store.annotations[annotation_id]
-        return True
+        with self._store._annotation_lock:
+            doc = self._store.annotations.get(annotation_id)
+            if not doc or doc.get("user_id") != user_id:
+                return False
+            del self._store.annotations[annotation_id]
+            return True
+
+    def get_collection(self, collection_id: str, user_id: str) -> Optional[dict]:
+        with self._store._annotation_lock:
+            col = self._store.annotation_collections.get(collection_id)
+            if not col or col.get("user_id") != user_id:
+                return None
+            return dict(col)
+
+    def count_collections(self, user_id: str) -> int:
+        with self._store._annotation_lock:
+            return sum(
+                1 for c in self._store.annotation_collections.values() if c.get("user_id") == user_id
+            )
 
     def list_collections(self, user_id: str) -> List[dict]:
         cols = [dict(c) for c in self._store.annotation_collections.values() if c.get("user_id") == user_id]
         cols.sort(key=lambda x: x.get("created_at", ""), reverse=True)
         return cols
 
-    def create_collection(self, user_id: str, name: str, description: str = "") -> dict:
+    def create_collection(
+        self,
+        user_id: str,
+        name: str,
+        description: str = "",
+        *,
+        max_collections: Optional[int] = None,
+    ) -> dict:
         import uuid
         from datetime import datetime, timezone
 
-        clean_name = name.strip()
-        for existing in self._store.annotation_collections.values():
-            if existing.get("user_id") == user_id and existing.get("name", "").lower() == clean_name.lower():
-                raise ValueError("A collection with that name already exists.")
-        col_id = f"col_{uuid.uuid4().hex[:12]}"
-        doc = {
-            "id": col_id,
-            "user_id": user_id,
-            "name": clean_name,
-            "description": description.strip(),
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-        self._store.annotation_collections[col_id] = doc
-        return dict(doc)
+        with self._store._annotation_lock:
+            if max_collections is not None:
+                total = sum(
+                    1 for c in self._store.annotation_collections.values() if c.get("user_id") == user_id
+                )
+                if total >= max_collections:
+                    raise QuotaExceededError(
+                        f"Collection quota exceeded (max {max_collections} per account)."
+                    )
+            clean_name = name.strip()
+            for existing in self._store.annotation_collections.values():
+                if existing.get("user_id") == user_id and existing.get("name", "").lower() == clean_name.lower():
+                    raise ValueError("A collection with that name already exists.")
+            col_id = f"col_{uuid.uuid4().hex[:12]}"
+            doc = {
+                "id": col_id,
+                "user_id": user_id,
+                "name": clean_name,
+                "description": description.strip(),
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            self._store.annotation_collections[col_id] = doc
+            return dict(doc)
 
     def delete_collection(self, collection_id: str, user_id: str) -> bool:
-        col = self._store.annotation_collections.get(collection_id)
-        if not col or col.get("user_id") != user_id:
-            return False
-        del self._store.annotation_collections[collection_id]
-        for ann in self._store.annotations.values():
-            if ann.get("user_id") == user_id and ann.get("collection_id") == collection_id:
-                ann["collection_id"] = None
-        return True
+        with self._store._annotation_lock:
+            col = self._store.annotation_collections.get(collection_id)
+            if not col or col.get("user_id") != user_id:
+                return False
+            del self._store.annotation_collections[collection_id]
+            for ann in self._store.annotations.values():
+                if ann.get("user_id") == user_id and ann.get("collection_id") == collection_id:
+                    ann["collection_id"] = None
+            return True
 
 
 def build_in_memory_repositories(store: InMemoryStore) -> RepositoryBundle:

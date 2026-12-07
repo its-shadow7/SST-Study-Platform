@@ -46,10 +46,13 @@ def ensure_mongo_indexes(db) -> None:
         [("note_id", 1), ("parent_id", 1), ("created_at", -1), ("_id", -1)]
     )
     db[Collections.COMMENTS].create_index([("user_id", 1), ("status", 1), ("created_at", -1)])
+    db[Collections.COMMENTS].create_index([("status", 1), ("updated_at", -1), ("created_at", -1), ("_id", -1)])
+    db[Collections.MODERATION_LOGS].create_index([("created_at", -1), ("_id", -1)])
     db[Collections.QUIZ_ATTEMPTS].create_index([("user_id", 1), ("note_id", 1)], unique=True)
 
     db[Collections.ANNOTATIONS].create_index([("user_id", 1), ("lecture_id", 1), ("created_at", -1)])
-    db[Collections.ANNOTATIONS].create_index([("user_id", 1), ("created_at", -1)])
+    db[Collections.ANNOTATIONS].create_index([("user_id", 1), ("lecture_id", 1), ("created_at", 1), ("_id", 1)])
+    db[Collections.ANNOTATIONS].create_index([("user_id", 1), ("created_at", -1), ("_id", -1)])
     db[Collections.ANNOTATIONS].create_index([("user_id", 1), ("collection_id", 1), ("created_at", -1)])
     db[Collections.ANNOTATIONS].create_index([("user_id", 1), ("status", 1), ("created_at", -1)])
     db[Collections.ANNOTATION_COLLECTIONS].create_index([("user_id", 1), ("name", 1)], unique=True)

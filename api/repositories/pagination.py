@@ -47,3 +47,26 @@ def decode_comment_cursor(cursor: str, expected_sort: str) -> Dict[str, Any]:
             raise ValueError("Invalid pagination cursor score.")
 
     return data
+
+
+def encode_keyset_cursor(scope: str, fields: Dict[str, Any]) -> str:
+    """Encodes a deterministic keyset cursor for annotations or moderation lists."""
+    payload = {"sc": scope, **fields}
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_keyset_cursor(cursor: str, expected_scope: str) -> Dict[str, Any]:
+    """Validates and decodes an opaque keyset cursor for the expected scope."""
+    clean = (cursor or "").strip()
+    if not clean or len(clean) > 512:
+        raise ValueError("Invalid pagination cursor.")
+    padded = clean + ("=" * (-len(clean) % 4))
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError("Invalid pagination cursor.") from exc
+    if not isinstance(data, dict) or data.get("sc") != expected_scope:
+        raise ValueError("Pagination cursor does not match requested query.")
+    return data

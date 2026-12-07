@@ -632,7 +632,7 @@
           {
             "id": "opt-1",
             "is_correct": true,
-            "text": "D_k = 6.80; it vastly exceeds the 4/m threshold (0.04) and is highly influential."
+            "text": "D_k = 10.20; it vastly exceeds the 4/m threshold (0.04) and is highly influential."
           },
           {
             "id": "opt-2",

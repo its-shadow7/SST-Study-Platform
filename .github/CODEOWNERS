@@ -1,0 +1,6 @@
+# Default code owners for critical security, infra, and release boundaries
+/.github/ @its-shadow7
+/api/core/ @its-shadow7
+/infra/cloudflare-worker/ @its-shadow7
+/scripts/ @its-shadow7
+/vercel.json @its-shadow7

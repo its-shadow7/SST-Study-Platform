@@ -18,8 +18,8 @@ import {
   AnnotationItem,
   createAnnotation,
   deleteAnnotation,
+  fetchAllLectureAnnotations,
   fetchAnnotationCollections,
-  fetchLectureAnnotations,
   updateAnnotation,
 } from '@/features/annotations/annotationsService';
 import { SelectionToolbar } from '@/features/annotations/SelectionToolbar';
@@ -170,10 +170,10 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
       return;
     }
     let active = true;
-    fetchLectureAnnotations(currentNote.note_id)
-      .then((res) => {
+    fetchAllLectureAnnotations(currentNote.note_id)
+      .then((items) => {
         if (!active) return;
-        setAnnotations(res.items || []);
+        setAnnotations(items);
       })
       .catch(() => {
         if (active) setAnnotations([]);

@@ -30,6 +30,8 @@ import { ModerationAuditLogItem, ModerationAuditLogResponse } from '@/types/note
 interface ModerationQueueResponse {
   queue: ModerationComment[];
   total: number;
+  next_cursor?: string | null;
+  has_more?: boolean;
 }
 
 export const ModerationPage: React.FC = () => {
@@ -37,37 +39,74 @@ export const ModerationPage: React.FC = () => {
   const navigate = useNavigate();
   const [mainTab, setMainTab] = useState<'queue' | 'audit'>('queue');
   const [queue, setQueue] = useState<ModerationComment[]>([]);
+  const [queueTotal, setQueueTotal] = useState<number>(0);
+  const [queueNextCursor, setQueueNextCursor] = useState<string | null>(null);
+  const [queueHasMore, setQueueHasMore] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadingMoreQueue, setLoadingMoreQueue] = useState<boolean>(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [filter, setFilter] = useState<'all' | 'reported' | 'quarantined'>('all');
   const [auditLogs, setAuditLogs] = useState<ModerationAuditLogItem[]>([]);
+  const [auditNextCursor, setAuditNextCursor] = useState<string | null>(null);
+  const [auditHasMore, setAuditHasMore] = useState<boolean>(false);
   const [auditLoading, setAuditLoading] = useState<boolean>(false);
+  const [loadingMoreAudit, setLoadingMoreAudit] = useState<boolean>(false);
 
   const isStaff = user?.role === 'admin' || user?.role === 'moderator';
 
-  const fetchQueue = useCallback(async () => {
+  const fetchQueue = useCallback(async (cursor?: string | null) => {
     try {
-      setLoading(true);
-      const res = await api.get<ModerationQueueResponse>('/api/moderation/queue');
-      setQueue(res.queue || []);
+      if (cursor) {
+        setLoadingMoreQueue(true);
+      } else {
+        setLoading(true);
+      }
+      const params = new URLSearchParams({ limit: '25' });
+      if (filter !== 'all') params.set('status', filter);
+      if (cursor) params.set('cursor', cursor);
+      const res = await api.get<ModerationQueueResponse>(`/api/moderation/queue?${params.toString()}`);
+      const incoming = res.queue || [];
+      setQueue((prev) => {
+        if (!cursor) return incoming;
+        const seen = new Set(prev.map((i) => i.id));
+        return [...prev, ...incoming.filter((i) => !seen.has(i.id))];
+      });
+      setQueueTotal(res.total ?? incoming.length);
+      setQueueNextCursor(res.next_cursor ?? null);
+      setQueueHasMore(Boolean(res.has_more));
     } catch (err: any) {
       const apiErr = err as ApiError;
       toast.error(apiErr.message || 'Failed to fetch moderation queue.');
     } finally {
       setLoading(false);
+      setLoadingMoreQueue(false);
     }
-  }, []);
+  }, [filter]);
 
-  const fetchAuditLogs = useCallback(async () => {
+  const fetchAuditLogs = useCallback(async (cursor?: string | null) => {
     try {
-      setAuditLoading(true);
-      const res = await api.get<ModerationAuditLogResponse>('/api/moderation/audit-log');
-      setAuditLogs(res.logs || []);
+      if (cursor) {
+        setLoadingMoreAudit(true);
+      } else {
+        setAuditLoading(true);
+      }
+      const params = new URLSearchParams({ limit: '50' });
+      if (cursor) params.set('cursor', cursor);
+      const res = await api.get<ModerationAuditLogResponse>(`/api/moderation/audit-log?${params.toString()}`);
+      const incoming = res.logs || [];
+      setAuditLogs((prev) => {
+        if (!cursor) return incoming;
+        const seen = new Set(prev.map((i) => i.id));
+        return [...prev, ...incoming.filter((i) => !seen.has(i.id))];
+      });
+      setAuditNextCursor(res.next_cursor ?? null);
+      setAuditHasMore(Boolean(res.has_more));
     } catch (err: any) {
       const apiErr = err as ApiError;
       toast.error(apiErr.message || 'Failed to fetch moderation audit logs.');
     } finally {
       setAuditLoading(false);
+      setLoadingMoreAudit(false);
     }
   }, []);
 
@@ -97,6 +136,7 @@ export const ModerationPage: React.FC = () => {
       );
       // Remove from queue locally
       setQueue((prev) => prev.filter((item) => item.id !== commentId));
+      setQueueTotal((prev) => Math.max(0, prev - 1));
     } catch (err: any) {
       const apiErr = err as ApiError;
       toast.error(apiErr.message || `Failed to ${action} comment.`);
@@ -141,7 +181,7 @@ export const ModerationPage: React.FC = () => {
         </div>
 
         <button
-          onClick={mainTab === 'queue' ? fetchQueue : fetchAuditLogs}
+          onClick={() => void (mainTab === 'queue' ? fetchQueue() : fetchAuditLogs())}
           disabled={loading || auditLoading}
           className="self-start sm:self-auto flex items-center gap-2 px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-white/[0.03] hover:bg-zinc-100 dark:hover:bg-white/[0.08] text-xs font-medium text-zinc-700 dark:text-zinc-200 transition-colors shadow-sm disabled:opacity-50"
         >
@@ -377,6 +417,19 @@ export const ModerationPage: React.FC = () => {
                   </div>
                 );
               })}
+              {queueHasMore && queueNextCursor && (
+                <div className="flex items-center justify-between pt-2">
+                  <span className="text-xs text-zinc-500">Showing {queue.length} of {queueTotal}</span>
+                  <button
+                    type="button"
+                    disabled={loadingMoreQueue}
+                    onClick={() => void fetchQueue(queueNextCursor)}
+                    className="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-white/10 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/[0.06] disabled:opacity-50"
+                  >
+                    {loadingMoreQueue ? 'Loading...' : 'Load More'}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -465,6 +518,18 @@ export const ModerationPage: React.FC = () => {
                   </div>
                 );
               })}
+              {auditHasMore && auditNextCursor && (
+                <div className="flex justify-center pt-2">
+                  <button
+                    type="button"
+                    disabled={loadingMoreAudit}
+                    onClick={() => void fetchAuditLogs(auditNextCursor)}
+                    className="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-white/10 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/[0.06] disabled:opacity-50"
+                  >
+                    {loadingMoreAudit ? 'Loading...' : 'Load More'}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

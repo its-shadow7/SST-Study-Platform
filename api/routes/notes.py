@@ -99,7 +99,10 @@ def update_note(
     note_data = body.model_dump()
     note_data["note_id"] = note_id
     note_data["last_updated"] = datetime.now(timezone.utc).isoformat()
-    note_data["schema_version"] = 1
+    # Preserve server-managed publishing metadata and schema_version on routine Studio edits
+    note_data.pop("content_format", None)
+    note_data.pop("html_package", None)
+    note_data.pop("schema_version", None)
 
     saved = repos.notes.upsert(note_id, note_data)
     repos.comments.add_audit_log(

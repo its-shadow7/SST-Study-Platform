@@ -4,6 +4,10 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
 
 
+class QuotaExceededError(ValueError):
+    """Raised when a user exceeds a configured persistent resource quota."""
+
+
 class UsersRepository(Protocol):
     def get_by_sub(self, google_sub: str) -> Optional[dict]: ...
     def get_by_id(self, user_id: str) -> Optional[dict]: ...
@@ -50,6 +54,26 @@ class NotesRepository(Protocol):
     def exists(self, note_id: str) -> bool: ...
     def create(self, note_data: dict) -> dict: ...
     def upsert(self, note_id: str, note_data: dict) -> dict: ...
+    def publish_html_package_version(
+        self,
+        note_id: str,
+        *,
+        term: str,
+        term_number: int,
+        subject_code: str,
+        topic_title: str,
+        version_entry: dict,
+        now_iso: str,
+        actor: str,
+    ) -> dict: ...
+    def rollback_html_package_version(
+        self,
+        note_id: str,
+        version: int,
+        *,
+        actor: str,
+        now_iso: str,
+    ) -> dict: ...
     def delete(self, note_id: str) -> bool: ...
 
 
@@ -92,6 +116,12 @@ class CommentsRepository(Protocol):
         window_hours: int,
     ) -> Tuple[dict, bool]: ...
     def list_moderation_queue(self) -> List[dict]: ...
+    def list_moderation_queue_paginated(
+        self,
+        status: Optional[str] = None,
+        limit: int = 25,
+        cursor: Optional[str] = None,
+    ) -> Tuple[List[dict], int, Optional[str], bool]: ...
     def resolve_moderation(self, comment_id: str, action: str) -> dict: ...
     def add_audit_log(
         self,
@@ -105,6 +135,11 @@ class CommentsRepository(Protocol):
         reason: Optional[str] = None,
     ) -> dict: ...
     def list_audit_logs(self, limit: int = 50) -> List[dict]: ...
+    def list_audit_logs_paginated(
+        self,
+        limit: int = 50,
+        cursor: Optional[str] = None,
+    ) -> Tuple[List[dict], int, Optional[str], bool]: ...
     def get_user_comment_stats(
         self,
         user_id: str,
@@ -137,7 +172,15 @@ class QuizzesRepository(Protocol):
 
 
 class AnnotationsRepository(Protocol):
-    def create(self, user_id: str, payload: dict) -> dict: ...
+    def create(
+        self,
+        user_id: str,
+        payload: dict,
+        *,
+        max_per_user: Optional[int] = None,
+        max_per_lecture: Optional[int] = None,
+    ) -> dict: ...
+    def count_for_user(self, user_id: str, lecture_id: Optional[str] = None) -> int: ...
     def list_for_user(
         self,
         user_id: str,
@@ -152,10 +195,34 @@ class AnnotationsRepository(Protocol):
         limit: int = 50,
         offset: int = 0,
     ) -> Tuple[List[dict], int]: ...
+    def list_for_user_cursor(
+        self,
+        user_id: str,
+        lecture_id: Optional[str] = None,
+        q: Optional[str] = None,
+        color: Optional[str] = None,
+        tag: Optional[str] = None,
+        collection_id: Optional[str] = None,
+        status: Optional[str] = None,
+        has_note: Optional[bool] = None,
+        sort: str = "newest",
+        limit: int = 50,
+        offset: int = 0,
+        cursor: Optional[str] = None,
+    ) -> Tuple[List[dict], int, Optional[str], bool]: ...
     def update(self, annotation_id: str, user_id: str, updates: dict) -> Optional[dict]: ...
     def delete(self, annotation_id: str, user_id: str) -> bool: ...
+    def get_collection(self, collection_id: str, user_id: str) -> Optional[dict]: ...
+    def count_collections(self, user_id: str) -> int: ...
     def list_collections(self, user_id: str) -> List[dict]: ...
-    def create_collection(self, user_id: str, name: str, description: str = "") -> dict: ...
+    def create_collection(
+        self,
+        user_id: str,
+        name: str,
+        description: str = "",
+        *,
+        max_collections: Optional[int] = None,
+    ) -> dict: ...
     def delete_collection(self, collection_id: str, user_id: str) -> bool: ...
 
 

@@ -1,9 +1,11 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { StudioVersionManager } from '@/components/studio/StudioVersionManager';
+import { NoteStudioPage } from '@/pages/NoteStudioPage';
 import { TermsPage } from '@/pages/TermsPage';
+import * as notesService from '@/services/notesService';
 import { api } from '@/services/apiClient';
 import { Note, NoteIndexItem } from '@/types/note';
 
@@ -144,5 +146,56 @@ describe('Phase 9 StudioVersionManager & Courses (TermsPage)', () => {
     });
     expect(screen.getByText('Term 5')).toBeTruthy();
     expect(screen.queryByText('Term 1')).toBeNull();
+  });
+
+  it('preserves HTML package version manager on Note Studio save and isolates failed route loads', async () => {
+    const noteA: Note = {
+      ...htmlNote,
+      note_id: 'cn-t5-l06',
+      topic_title: 'Note A Title',
+    };
+    const fetchSpy = vi
+      .spyOn(notesService, 'fetchNoteById')
+      .mockResolvedValueOnce(noteA)
+      .mockRejectedValueOnce(new Error('404 Note B not found'))
+      .mockResolvedValueOnce({ ...noteA, note_id: 'note-b', topic_title: 'Note B Recovered' });
+    const saveSpy = vi.spyOn(notesService, 'saveNote').mockImplementation(async (n) => n as Note);
+
+    const NavHelper = () => {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate('/studio/note-b')}>
+          Go To Note B
+        </button>
+      );
+    };
+
+    render(
+      <MemoryRouter initialEntries={['/studio/cn-t5-l06']}>
+        <NavHelper />
+        <Routes>
+          <Route path="/studio/:noteId" element={<NoteStudioPage />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    // Note A loads with HTML version manager
+    await waitFor(() => expect(screen.getByDisplayValue('Note A Title')).toBeTruthy());
+    expect(screen.getByText('html_package')).toBeTruthy();
+
+    // Save Note A -> HTML version manager stays visible
+    fireEvent.click(screen.getByRole('button', { name: /Publish/i }));
+    await waitFor(() => expect(saveSpy).toHaveBeenCalled());
+    expect(screen.getByText('html_package')).toBeTruthy();
+
+    // Navigate to Note B which fails -> Note A content must not be visible, Retry works
+    fireEvent.click(screen.getByRole('button', { name: /Go To Note B/i }));
+    await waitFor(() => expect(screen.getByText('Unable to Load Lecture')).toBeTruthy());
+    expect(screen.queryByDisplayValue('Note A Title')).toBeNull();
+
+    // Retry loads Note B
+    fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
+    await waitFor(() => expect(screen.getByDisplayValue('Note B Recovered')).toBeTruthy());
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
   });
 });

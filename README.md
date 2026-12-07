@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/readme/hero.svg" alt="SST Study Platform — Structured CS and ML curriculum portal for Scaler School of Technology featuring 16 terms, 31 seed lectures, 700 quiz questions, Note Studio, and RS256 SSO." width="100%" />
+<img src="docs/readme/hero.svg" alt="SST Study Platform — Structured CS and ML curriculum portal for Scaler School of Technology featuring 16-term gating, 31 tracked seed lectures, 700 quiz questions, interactive HTML lectures, Note Studio, and RS256 SSO." width="100%" />
 
 [![CI - Build & Test Suite](https://github.com/its-shadow7/SST-Study-Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/its-shadow7/SST-Study-Platform/actions/workflows/ci.yml)
 
@@ -13,20 +13,20 @@ Academic Study Portal for **Scaler School of Technology (SST)** · **React 19 + 
 ---
 
 > **One verified workspace for every SST course, lecture note, practice quiz, and peer discussion.**
-> Built for undergraduate computer science students at **Scaler School of Technology** — combining Google Workspace SSO, academic seniority term gating, a 3-panel Markdown/KaTeX reader, server-graded topic quizzes, auto-saving private scratchpads, moderated threaded Q&A, and a live instructor **Note Studio**.
+> Built for undergraduate computer science students at **Scaler School of Technology** — combining Google Workspace SSO, academic seniority term gating, a 3-panel Markdown/KaTeX & isolated interactive HTML lecture reader, personal highlights & annotation collections, server-graded topic quizzes, moderated threaded Q&A, and a live instructor **Note Studio**.
 
 <p align="center">
   <img src="docs/images/platform-showcase.png" alt="3D showcase of SST Study Platform live views: Academic Terms Hub, 3-Panel Reader, Topic Quiz, and Note Studio Split Editor" width="100%" />
 </p>
 
-Instead of scattering lecture notes, formulas, code snippets, and practice problems across separate docs and drives, course instructors and admins publish structured, schema-validated lectures directly through **Note Studio** (or JSON fixtures), while students browse unlocked terms tailored to their admission batch, take personal Markdown/KaTeX notes alongside each lecture, test themselves with server-graded quizzes, and discuss concepts in moderated threads.
+Instead of scattering lecture notes, formulas, code snippets, and practice problems across separate docs and drives, course instructors and admins publish structured, schema-validated lectures directly through **Note Studio** (or the HTML lecture release pipeline), while students browse unlocked terms tailored to their admission batch, highlight passages and organize personal annotations in **Library**, test themselves with server-graded quizzes, and discuss concepts in moderated threads.
 
 ---
 
 ## One Study Session, Live
 
 <p align="center">
-  <img src="docs/readme/study-flow.svg" alt="Animated walkthrough of a student study session: signing in with an @sst.scaler.com email unlocks Terms 1-8 for Year 2, reading Markdown and KaTeX notes with an auto-saving personal scratchpad, checking a server-graded Topic Quiz answer, and posting to a safety-screened discussion thread." width="100%" />
+  <img src="docs/readme/study-flow.svg" alt="Animated walkthrough of a student study session: signing in with an @sst.scaler.com email unlocks Terms 1-8 for Year 2, reading Markdown/KaTeX or isolated HTML lectures with personal highlights and annotations, checking a server-graded Topic Quiz answer, and posting to a safety-screened discussion thread." width="100%" />
 </p>
 
 Every student action passes through server-side access verification: notes beyond a student's academic year or marked as `draft` are blocked (`403 Forbidden`), quiz answer keys are stripped from note payloads until checked, and every state-changing request is verified with RS256 JWTs, session-bound synchronizer CSRF tokens, and sliding-window rate limits.
@@ -44,12 +44,12 @@ All screenshots below were captured directly from the live **SST Study Platform*
 | <img src="docs/images/screen-login.png" alt="SST Study Platform Login Page with Google Workspace sign-in restricted to @sst.scaler.com and local dev bypass buttons" width="320" /> | <img src="docs/images/screen-terms.png" alt="Academic Terms Curriculum Hub showing Year 2 Batch '25 access for Terms 1-8 unlocked and Terms 9-16 locked" width="320" /> | <img src="docs/images/screen-reader.png" alt="3-Panel Reader with left subject tree, center Markdown and table lecture content, density toggle, and right On This Page outline" width="320" /> |
 | Google Identity Services restricted to `@sst.scaler.com` (plus `SPECIAL_EMAILS` bypasses and local dev mock buttons). | Dynamic 16-term grid across 4 academic years; Year 2 (`Batch '25`) unlocks **Terms 1–8** and locks future terms. | Collapsible left course tree (`Zen Mode`), compact/comfortable spacing, KaTeX math, Prism code blocks, `Ctrl+K` search, and scrollspy TOC. |
 
-### Practice Quizzes, Scratchpads, Discussions & Profiles
+### Practice Quizzes, Highlights & Profiles
 
-| Server-Graded Topic Quiz (`?tab=quiz`) | Discussions & Auto-Save Scratchpad | Public Student Profile (`/profile/:username`) |
+| Server-Graded Topic Quiz (`?tab=quiz`) | Personal Annotations & Library (`/library`) | Public Student Profile (`/profile/:username`) |
 | :---: | :---: | :---: |
-| <img src="docs/images/screen-quiz.png" alt="Interactive Topic Quiz showing 1/1 Correct 100% progress ring, question grid 1-25, checked green option, and unlocked explanation" width="320" /> | <img src="docs/images/screen-discussions-scratchpad.png" alt="Key Takeaways, threaded Markdown and KaTeX Discussion section with voting, and right-hand My Notes Scratchpad auto-saved" width="320" /> | <img src="docs/images/screen-profile.png" alt="Public Student Profile displaying handle, Batch 2025, upvotes, Topic Quiz Mastery card, Academic Peer badge, and recent discussions" width="320" /> |
-| Answer keys stay server-side; `PUT /quiz/attempt` grades checked items, unlocks explanations, and persists progress. | Nested Markdown/KaTeX replies with 3-state voting beside a private **30,000-character** scratchpad (`1s` debounced auto-save). | Aggregates viewer-scoped discussion stats, earned reputation badges (`Academic Peer` → `Master Scholar`), and quiz accuracy. |
+| <img src="docs/images/screen-quiz.png" alt="Interactive Topic Quiz showing 1/1 Correct 100% progress ring, question grid 1-25, checked green option, and unlocked explanation" width="320" /> | *(Interactive HTML lecture highlighting, color-coded notes, tags, and collections)* | <img src="docs/images/screen-profile.png" alt="Public Student Profile displaying handle, Batch 2025, upvotes, Topic Quiz Mastery card, Academic Peer badge, and recent discussions" width="320" /> |
+| Answer keys stay server-side; `PUT /quiz/attempt` grades checked items, unlocks explanations, and persists progress. | W3C-inspired passage anchoring over `@sst/lecture-bridge`, color-coded highlights, personal notes, tags, and user-owned collections. | Aggregates viewer-scoped discussion stats, earned reputation badges (`Academic Peer` → `Master Scholar`), and quiz accuracy. |
 
 ### Instructor Authoring & Moderation Workflows
 
@@ -68,8 +68,8 @@ All screenshots below were captured directly from the live **SST Study Platform*
 
 | Module | Frontend Routes & Views | Backend Routers & Core Capabilities |
 | :--- | :--- | :--- |
-| **Curriculum Hub** | [`/terms`](web/src/pages/TermsPage.tsx), [`/bookmarks`](web/src/pages/BookmarksPage.tsx) | [`api/routes/notes.py`](api/routes/notes.py), [`api/routes/auth.py`](api/routes/auth.py) — Dynamic 16-term grid, year/unlocked filters, sorting, optimistic bookmarking, and `Ctrl+K` spotlight search ([`SearchModal.tsx`](web/src/components/SearchModal.tsx)). |
-| **3-Panel Reader & Scratchpad** | [`/term/:termId/:subjectCode/:noteId`](web/src/pages/ReaderPage.tsx), [`/read/:noteId`](web/src/components/NoteRedirector.tsx) | [`api/routes/notes.py`](api/routes/notes.py), [`api/routes/scratchpad.py`](api/routes/scratchpad.py) — Subject accordion, Zen Mode, Markdown + GFM + KaTeX + Prism highlighting, `IntersectionObserver` TOC, and private 30k-char scratchpad with `1s` debounced auto-save and `30/min` rate limit. |
+| **Curriculum Hub** | [`/terms`](web/src/pages/TermsPage.tsx), [`/library`](web/src/features/library/LibraryPage.tsx), [`/bookmarks`](web/src/pages/BookmarksPage.tsx) | [`api/routes/notes.py`](api/routes/notes.py), [`api/routes/auth.py`](api/routes/auth.py), [`api/routes/annotations.py`](api/routes/annotations.py) — Dynamic 16-term grid, year/unlocked filters, optimistic bookmarking, personal annotations & collections library, and `Ctrl+K` spotlight search ([`SearchModal.tsx`](web/src/components/SearchModal.tsx)). |
+| **3-Panel Reader & HTML Sandbox** | [`/term/:termId/:subjectCode/:noteId`](web/src/pages/ReaderPage.tsx), [`IsolatedLectureFrame.tsx`](web/src/features/lecture-bridge/IsolatedLectureFrame.tsx), [`/read/:noteId`](web/src/components/NoteRedirector.tsx) | [`api/routes/notes.py`](api/routes/notes.py), [`api/routes/content_delivery.py`](api/routes/content_delivery.py), [`api/routes/annotations.py`](api/routes/annotations.py) — Subject accordion, Zen Mode, Markdown + GFM + KaTeX + Prism highlighting, isolated `<iframe sandbox="allow-scripts">` HTML lectures delivered via capability-signed Cloudflare Workers Static Assets, and `@sst/lecture-bridge` passage highlighting. |
 | **Topic Quiz Engine** | [`?tab=quiz`](web/src/components/QuizSection.tsx) | [`api/routes/quizzes.py`](api/routes/quizzes.py) — Strips `correctOptionIds`, `is_correct`, and `explanation` from student note reads (`StudentNoteResponse`); validates IDs and grades attempts server-side (`422` on tampering); tracks global quiz mastery stats. |
 | **Discussions, Moderation & Alerts** | [`CommentSection.tsx`](web/src/components/CommentSection.tsx), [`/moderation`](web/src/pages/ModerationPage.tsx), [`NotificationsDropdown.tsx`](web/src/components/NotificationsDropdown.tsx) | [`api/routes/comments.py`](api/routes/comments.py), [`api/routes/moderation.py`](api/routes/moderation.py), [`api/routes/notifications.py`](api/routes/notifications.py) — Cursor-paginated threads & bounded replies, viewer-scoped `PublicCommentResponse` (`user_vote`), `ModerationCommentResponse` for staff, XSS sanitization, spam heuristics + optional OpenAI Moderation (`OPENAI_MODERATION_ENABLED`, `MODERATION_UNAVAILABLE_POLICY` = `quarantine` \| `allow_heuristics_only`), velocity auto-quarantine (`5` reports / `2h`), audit logs, and alerts. |
 | **Note Studio & Profiles** | [`/studio`](web/src/pages/NoteStudioPage.tsx), [`/profile/:username`](web/src/pages/ProfilePage.tsx), [`/settings`](web/src/pages/SettingsPage.tsx) | [`api/routes/notes.py`](api/routes/notes.py), [`api/routes/auth.py`](api/routes/auth.py) — Split Markdown/LaTeX/Quiz editor, draft/publish lifecycle, JSON import/export, theme switcher (`Light` / `Dark` / `System`), reputation badges, and cascade account deletion with thread anonymization. |
@@ -78,7 +78,7 @@ All screenshots below were captured directly from the live **SST Study Platform*
 
 ## Current Curriculum & Fixtures
 
-Courses are grouped dynamically from validated **Schema v1** [`NoteDocument`](api/schemas/note.py) records using `term`, `term_number`, `subject_code`, and `approval_status` (`"approved"` or `"draft"`). In local development, [`seed_in_memory_notes()`](api/core/seeder.py) loads **31 lecture note JSON fixtures** from [`content/fixtures/`](content/fixtures/) into `InMemoryStore`, while MongoDB Atlas indexes and fixtures are bootstrapped explicitly via `npm run bootstrap` / `python scripts/seed_db.py`:
+Courses are grouped dynamically from validated **Schema v1 / v2** [`NoteDocument`](api/schemas/note.py) records using `term`, `term_number`, `subject_code`, and `approval_status` (`"approved"` or `"draft"`). While the platform curriculum grid supports **16 terms across 4 academic years**, the tracked JSON fixtures in [`content/fixtures/`](content/fixtures/) currently populate **Term 3** and **Term 5** across **2 subjects** (`CML`, `CN`) with **31 lecture notes** and **700 quiz questions** (interactive HTML lecture packages are maintained separately in private content storage and served via Cloudflare Workers Static Assets):
 
 | Term | Subject Code | Lectures Seeded | Practice Quiz Questions | Topics Covered |
 | :--- | :--- | :---: | :---: | :--- |
@@ -95,13 +95,13 @@ Courses are grouped dynamically from validated **Schema v1** [`NoteDocument`](ap
 The backend enforces four core architectural invariants:
 1. **Repository Protocol Abstraction ([`api/repositories/base.py`](api/repositories/base.py)):** Route handlers never query PyMongo or `InMemoryStore` directly—all data access passes through `RepositoryBundle` (backed by [`api/repositories/mongo/`](api/repositories/mongo/) in production or [`api/repositories/memory.py`](api/repositories/memory.py) for local dev/testing).
 2. **Fail-Closed Production Invariants & Readiness ([`api/core/config.py`](api/core/config.py), [`api/index.py`](api/index.py), [`api/core/seeder.py`](api/core/seeder.py)):** In production (`ENVIRONMENT=production` or `VERCEL_ENV=production`), startup aborts (`RuntimeError`) if RSA-2048 keys, `MONGODB_URI`, `UPSTASH_REDIS_REST_*`, `GOOGLE_CLIENT_ID`, `COOKIE_SECURE=true`, `ALLOW_DEV_MOCK_LOGIN=false`, or a non-localhost `https://` `APP_ORIGIN` are missing or invalid, and [`get_db_or_fail()`](api/core/database.py) returns HTTP `503` instead of falling back to memory. [`scripts/seed_db.py`](scripts/seed_db.py) fails loudly on empty/invalid fixtures, and `/api/health/ready` checks `mongodb`, `redis`, and approved `catalogue` presence (`503` if any is degraded/empty).
-3. **Single-Authority Access & Grading Gates:** [`require_note_access()`](api/core/dependencies.py) enforces note existence (`404`), term eligibility (`403`), and publication status (`403`) uniformly across notes, comments, quizzes, scratchpads, bookmarks, and `/data/*` legacy shims, while [`_grade_quiz_attempt()`](api/routes/quizzes.py) computes all scores server-side.
+3. **Single-Authority Access & Grading Gates:** [`require_note_access()`](api/core/dependencies.py) enforces note existence (`404`), term eligibility (`403`), and publication status (`403`) uniformly across notes, comments, quizzes, annotations, bookmarks, content capability sessions, and `/data/*` legacy shims, while [`_grade_quiz_attempt()`](api/routes/quizzes.py) computes all scores server-side.
 4. **Stored XSS Prevention:** [`MarkdownViewer.tsx`](web/src/components/MarkdownViewer.tsx) disables raw HTML (`skipHtml={true}`) with `rehype-sanitize`, [`sanitize_comment_content()`](api/routes/comments.py) strips null bytes while preserving Markdown/code, and [`commentSanitize.ts`](web/src/components/comments/commentSanitize.ts) enforces `rehype-sanitize` (without `rehypeRaw`) and safe URL protocols on render.
 
 ### End-to-End Request & Persistence Flow
 
 <p align="center">
-  <img src="docs/readme/architecture.svg" alt="Animated 5-stage system architecture: React 19 client, Edge/Vite proxy, Security & Term Gates, 7 FastAPI routers, and MongoDB Atlas / InMemoryStore / Upstash Redis." width="100%" />
+  <img src="docs/readme/architecture.svg" alt="Animated 5-stage system architecture: React 19 client, Edge/Vite proxy, Security & Term Gates, 8 FastAPI routers, and MongoDB Atlas / InMemoryStore / Upstash Redis / Cloudflare Workers." width="100%" />
 </p>
 
 <details>
@@ -116,10 +116,10 @@ flowchart TD
     AuthGate -->|"Shared Gate"| NoteGate["require_note_access() + require_roles()"]
     AuthGate -->|"Sliding Window Lua EVAL"| Limiter["Rate Limiter (Upstash Redis / InMemory Fallback)"]
 
-    NoteGate --> Routers["7 Domain Routers: auth, notes, quizzes, scratchpad, comments, moderation, notifications"]
+    NoteGate --> Routers["8 Domain Routers: auth, notes, quizzes, annotations, comments, moderation, notifications, content_delivery"]
     Routers -->|"RepositoryBundle Protocols"| RepoFactory["get_repositories()"]
 
-    RepoFactory -->|"MONGODB_URI Active"| Mongo[("MongoDB Atlas (11 Collections)")]
+    RepoFactory -->|"MONGODB_URI Active"| Mongo[("MongoDB Atlas (12 Collections)")]
     RepoFactory -->|"Local Dev / Tests"| Memory[("Thread-Safe InMemoryStore")]
     Routers -->|"Optional Content Safety"| Safety["CompositeModerationPipeline (checked / disabled / unavailable)"]
     AuthGate -.->|"JWKS Token Verify"| Google["Google OAuth 2.0 (GIS)"]
@@ -181,12 +181,13 @@ sequenceDiagram
 | :--- | :--- |
 | `users` | `google_sub_id` (unique), `username` (unique, sparse); role (`student`/`moderator`/`admin`), `active_term`, `batch_year`, `max_allowed_term` |
 | `sessions` | `refresh_token_hash` (unique), TTL on `expires_at`; supports atomic refresh rotation & revocation |
-| `notes` | `note_id` (unique), compound index `(approval_status, term_number, subject_code)`; Schema v1 lecture sections & quiz |
+| `notes` | `note_id` (unique), compound index `(approval_status, term_number, subject_code)`; Schema v1 Markdown & Schema v2 `html_package` metadata + immutable version list |
 | `bookmarks` | Compound unique `(user_id, note_id)`, sorted by `(user_id, created_at)` |
-| `scratchpads` | Compound unique `(user_id, note_id)`; private Markdown notes up to `30,000` chars |
+| `annotations` | Compound keyset indexes `(user_id, lecture_id, created_at, _id)` & `(user_id, created_at, _id)`; W3C-style passage highlights, notes, tags, and `collection_id` |
+| `annotation_collections` | Compound unique `(user_id, name)`; personal highlight organization folders |
 | `quiz_attempts` | Compound unique `(user_id, note_id)`; server-graded `selected_answers`, `checked_questions`, `score`, `percentage` |
-| `comments` | Compound cursor indexes `(note_id, parent_id, score, created_at, _id)` & `(note_id, parent_id, created_at, _id)`, plus `user_id`; nested `parent_id`, internal `upvoted_by`/`downvoted_by`, `report_history`, `status` (redacted from public student reads) |
-| `moderation_logs` | Audit trail for note CRUD, manual `approved`/`deleted` resolutions, and `auto_quarantined` events |
+| `comments` | Compound cursor indexes `(note_id, parent_id, score, created_at, _id)`, `(note_id, parent_id, created_at, _id)`, `(status, updated_at, created_at, _id)`, plus `user_id` |
+| `moderation_logs` | Indexed by `(created_at, _id)`; audit trail for note CRUD, lecture publish/rollback, manual `approved`/`deleted` resolutions, and `auto_quarantined` events |
 | `notifications` | User inbox for comment `reply`, `comment_status`, and `report_resolved` events |
 | `nonces` & `csrf_tokens` | Single-use login nonces (`300s` TTL) and session-bound CSRF tokens (`expires_at` TTL) |
 
@@ -194,23 +195,25 @@ sequenceDiagram
 Protected routes accept the `access_token` `HttpOnly` cookie or `Authorization: Bearer <jwt>`. Mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) require the `x-csrf-token` header and matching `Origin`.
 
 <details>
-<summary><b>Complete endpoint matrix across all 7 FastAPI routers</b></summary>
+<summary><b>Complete endpoint matrix across all 8 FastAPI routers</b></summary>
 
 | Router / Area | Method & Path | Auth / Role | Rate Limit | Purpose |
 | :--- | :--- | :--- | :---: | :--- |
 | **System** | `GET /api/health` · `GET /api/health/ready` · `GET /api/curriculum/config` | Public | — | Liveness check, deep readiness (`mongodb`, `redis`, `catalogue`), & curriculum bounds |
 | **Auth** | `GET /api/auth/nonce` · `POST /api/auth/google` | Public | `60/m` · `15/m` | Single-use login nonce & Google OAuth / dev-mock SSO |
 | **Session** | `POST /api/auth/refresh` · `POST /api/auth/logout` | Cookie | `30/m` · — | Atomic refresh token rotation & session revocation (CSRF on logout) |
-| **Users** | `GET / PATCH / DELETE /api/users/me` | Student+ | — | Fetch/edit profile, or cascade-delete account & anonymize threaded replies |
+| **Users** | `GET / PATCH / DELETE /api/users/me` | Student+ | `—` · `15/m` · `—` | Fetch/edit profile, or 3-phase cascade-delete account & anonymize threaded replies |
 | **Profiles** | `GET /api/users/{username}/profile` · `GET /api/users/me/quiz-stats` | Student+ | — | Public profile (viewer-scoped recent comments & badges) and aggregated quiz stats |
 | **Bookmarks** | `GET /api/bookmarks` · `PUT / DELETE /api/bookmarks/{note_id}` | Student+ | — | List, add (note-gated), and remove saved note bookmarks |
 | **Notes** | `GET /api/notes` · `GET /api/notes/{note_id}` | Student+ | — | Term-gated catalogue & student-safe lecture/quiz read |
-| **Studio** | `POST /api/notes` · `PUT / DELETE /api/notes/{note_id}` | Moderator/Admin | — | Create, upsert, publish/draft, and delete lecture notes (audit logged) |
-| **Quizzes** | `GET / PUT / DELETE /api/notes/{note_id}/quiz/attempt` | Student+ | — | Load progress, submit answers for server-side grading, or reset attempt |
-| **Scratchpad** | `GET /api/scratchpads/summary` · `GET / PUT /api/notes/{note_id}/scratchpad` | Student+ | `—` · `30/m` | List notes with scratchpads and auto-save private Markdown (`<= 30,000` chars) |
+| **Content Delivery** | `POST /api/notes/{note_id}/content-session` · `POST /api/notes/{note_id}/versions/{version}/rollback` | Student+ / Mod+ | — | Mint short-lived HMAC capability URL for isolated HTML lectures; atomic version rollback |
+| **Studio** | `POST /api/notes` · `PUT / DELETE /api/notes/{note_id}` | Moderator/Admin | — | Create, upsert, publish/draft, and delete lecture notes (preserving `html_package` metadata) |
+| **Quizzes** | `GET / PUT / DELETE /api/notes/{note_id}/quiz/attempt` | Student+ | `—` · `60/m` · `15/m` | Load progress, submit answers for server-side grading, or reset attempt |
+| **Annotations** | `GET / POST /api/annotations` · `GET /api/notes/{note_id}/annotations` · `PATCH / DELETE /api/annotations/{id}` | Student+ | `—` · `60/m` | Cursor-paginated personal highlights/notes with per-user & per-lecture atomic quotas |
+| **Collections** | `GET / POST /api/annotation-collections` · `DELETE /api/annotation-collections/{id}` | Student+ | `—` · `20/m` | Manage personal annotation folders with ownership validation |
 | **Comments** | `GET / POST /api/notes/{note_id}/comments` · `GET /api/comments/{id}/replies` | Student+ | `—` · `10/m` | Cursor-paginated comments (`limit`, `cursor`, `comment_id`, `next_cursor`, `has_more`) & bounded replies returning `PublicCommentResponse` (`user_vote`, zero voter/moderation leaks) |
-| **Interactions** | `POST /api/comments/{id}/vote` · `DELETE /api/comments/{id}` · `POST /api/comments/{id}/report` | Student+ | — | 3-state vote, delete/redact thread parent, or report (auto-quarantine at `5` reports / `2h`) |
-| **Moderation** | `GET /api/moderation/queue` · `POST /api/moderation/queue/{id}/resolve` · `GET /api/moderation/audit-log` | Moderator/Admin | — | `ModerationCommentResponse` flagged queue (with `report_history` & `moderation_reasons`), approve or delete/redact, and audit logs |
+| **Interactions** | `POST /api/comments/{id}/vote` · `DELETE /api/comments/{id}` · `POST /api/comments/{id}/report` | Student+ | `60/m` · `—` · `10/m` | 3-state vote, delete/redact thread parent, or report (auto-quarantine at `5` reports / `2h`) |
+| **Moderation** | `GET /api/moderation/queue` · `POST /api/moderation/queue/{id}/resolve` · `GET /api/moderation/audit-log` | Moderator/Admin | — | Cursor-paginated flagged queue (`status`, `limit`, `cursor`), approve or delete/redact, and paginated audit logs |
 | **Alerts** | `GET /api/notifications` · `PATCH /api/notifications/{id}/read` · `POST /api/notifications/mark-all-read` | Student+ | — | Retrieve latest 20 notifications with unread count and mark read |
 | **Legacy Shims** | `GET /data/notes-index.json` · `GET /data/notes/{note_id}.json` | Student+ | — | Term-gated, student-safe compatibility routes |
 
@@ -224,30 +227,43 @@ Protected routes accept the `access_token` `HttpOnly` cookie or `Authorization: 
 SST-Study-Platform/
 ├── api/
 │   ├── core/                    # Config invariants, MongoDB lifecycle, seeder, InMemoryStore, security, Upstash, Lua rate limiter, moderation providers
-│   ├── repositories/            # RepositoryBundle Protocol contracts + Memory & modular MongoDB adapters (common, users, content, community, workspace)
-│   ├── routes/                  # 7 FastAPI routers: auth, notes, quizzes, scratchpad, comments, moderation, notifications
+│   ├── repositories/            # RepositoryBundle Protocol contracts + Memory & modular MongoDB adapters (common, users, content, community, annotations)
+│   ├── routes/                  # 8 FastAPI routers: annotations, auth, comments, content_delivery, moderation, notes, notifications, quizzes
 │   ├── schemas/                 # Pydantic v2 models & StudentNoteResponse quiz-key stripping
+│   ├── storage/                 # Content storage adapters (local, S3) & bundle manifest verification
 │   ├── index.py                 # FastAPI app, fail-closed lifespan, CORS, unified error handlers & legacy /data shims
-│   └── requirements.txt
+│   ├── content_gateway.py       # Local dev HMAC-signed static content gateway
+│   └── requirements.txt         # Pinned Python runtime dependencies
 ├── content/
-│   └── fixtures/                # 31 curated lecture JSON files (Term 3 CML/CN & Term 5 CML/CN)
+│   ├── fixtures/                # 31 tracked lecture JSON files (Term 3 CML/CN & Term 5 CML/CN)
+│   └── templates/               # Interactive & basic HTML lecture starter templates
+├── infra/cloudflare-worker/     # Cloudflare Worker Static Assets HMAC gateway & wrangler.toml
+├── packages/
+│   ├── lecture-bridge/          # Runtime-validated MessageChannel bridge (@sst/lecture-bridge)
+│   └── lecture-theme/           # Shared CSS tokens & interactive lecture theme (@sst/lecture-theme)
 ├── docs/
-│   ├── images/                  # Live application screenshots & 3D showcase banner
-│   ├── readme/                  # Animated 3D SVGs embedded in this README
+│   ├── images/                  # Application screenshots & 3D showcase banner
+│   ├── readme/                  # Animated SVGs embedded in this README
+│   ├── lectures/                # HTML lecture authoring, deployment & content quality guides
+│   ├── DEPLOYMENT_GATES.md      # GitHub main branch ruleset & environment protection checklist
 │   ├── LEARNING_GUIDE.md        # 5-phase walkthrough for onboarding engineers
-│   ├── BACKEND_LINE_BY_LINE_GUIDE.md # Topological reading order across all 36 Python modules
+│   ├── BACKEND_LINE_BY_LINE_GUIDE.md # Backend architecture walkthrough
 │   ├── AI_PROJECT_CONTEXT.md    # Extended architecture specification
 │   └── PROJECT_OVERVIEW.md      # Archived v1.0 snapshot
 ├── scripts/
+│   ├── lectures/                # Lecture CLI (validate, build, release, verify-published, worker-assets)
 │   ├── dev.js                   # Launches Uvicorn (:8000) & Vite (:5173) concurrently
 │   ├── generate_keys.py         # Generates Base64 RSA-2048 keypair for RS256 JWTs
+│   ├── publish_lecture.py       # Atomic CAS MongoDB lecture activation & live Worker verification
 │   ├── seed_db.py               # Validates fixtures (fails loudly on empty/invalid), creates indexes & seeds MongoDB Atlas
-│   ├── smoke_prod.py            # Manual read-only production HTTP smoke check script
+│   ├── smoke_prod.py            # Read-only production HTTP smoke check script
 │   ├── set_role.py              # CLI to list users or set student / moderator / admin role
 │   └── clean_db.py              # Database cleanup helper preserving SPECIAL_EMAILS
-├── tests/                       # 100 unit/API Pytest specs (InMemory) + 9 MongoDB 7 + 4 Redis 7 integration tests
-├── web/                         # React 19 + TypeScript + Vite + Tailwind + KaTeX + Vitest (21 unit tests + 9 Playwright E2E)
-├── .github/workflows/           # ci.yml (PR/push CI) & production-smoke.yml (manual workflow_dispatch read-only probe)
+├── tests/                       # Unit/API Pytest specs (InMemory) + 9 MongoDB 7 + 4 Redis 7 integration tests
+├── web/                         # React 19 + TypeScript + Vite + Tailwind + KaTeX + Vitest + Playwright E2E
+├── .github/workflows/           # ci.yml (PR/push CI + ci-gate) & production-smoke.yml (deployment_status + dispatch)
+├── pyproject.toml               # Ruff Python static analysis configuration
+├── requirements-dev.txt         # Pinned development & CI Python dependencies
 ├── .env.example
 ├── package.json
 └── vercel.json
@@ -258,7 +274,7 @@ SST-Study-Platform/
 ## Quick Start & Configuration
 
 ### Prerequisites
-- **Node.js**: `v20+` (`v22` used in CI) and `npm`
+- **Node.js**: `v22+` (`v22` used in CI and `engines`) and `npm`
 - **Python**: `3.12+` and `pip`
 
 ### 1. Clone, Configure & Generate Keys
@@ -284,8 +300,8 @@ COOKIE_SECURE=false
 ### 2. Install & Launch Both Servers
 
 ```bash
-pip install -r api/requirements.txt
-npm --prefix web install
+pip install -r api/requirements.txt -r requirements-dev.txt
+npm --prefix web ci
 npm run dev
 ```
 
@@ -307,7 +323,7 @@ npm run clean:db                                          # Clean test records w
 
 ## Automated Testing, CI & Deployment
 
-GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs backend lint + fixture schema checks, **100** backend unit/API Pytest specs, **9** live MongoDB 7 integration tests, **4** live Redis 7 Lua & nonce integration tests, TypeScript checks, **21** Vitest tests, **9** Playwright Chromium E2E tests, and the Vite production build on every push and pull request to `main`. A separate manual workflow ([`.github/workflows/production-smoke.yml`](.github/workflows/production-smoke.yml)) executes [`scripts/smoke_prod.py`](scripts/smoke_prod.py) on demand for read-only live verification:
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs Ruff lint + fixture schema checks, backend unit/API Pytest specs, **9** live MongoDB 7 integration tests, **4** live Redis 7 Lua & nonce integration tests, TypeScript checks, Vitest tests, **8** Playwright Chromium E2E tests, the Vite production build, and a synthetic lecture CLI roundtrip (`ci-gate`) on every push and pull request to `main`. A separate workflow ([`.github/workflows/production-smoke.yml`](.github/workflows/production-smoke.yml)) executes [`scripts/smoke_prod.py`](scripts/smoke_prod.py) on `Production` `deployment_status` success or manual `workflow_dispatch` for read-only live verification:
 
 ```bash
 # Backend unit & API tests (InMemoryStore by default)
@@ -340,4 +356,4 @@ For production on **Vercel** ([`vercel.json`](vercel.json)), configure all requi
 
 ## License
 
-Internal academic resource platform for students and faculty of Scaler School of Technology. All rights reserved.
+No `LICENSE` file is currently committed in this repository; licensing terms remain unspecified pending repository owner decision. Currently designated for internal academic use by students and faculty of Scaler School of Technology (all rights reserved unless an explicit license is added by the owner).

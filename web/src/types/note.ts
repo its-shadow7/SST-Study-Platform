@@ -134,7 +134,7 @@ export interface NotificationListResponse {
 
 export interface ModerationAuditLogItem {
   id: string;
-  action: 'approved' | 'deleted' | 'auto_quarantined' | 'quarantined' | 'created_note' | 'updated_note' | 'deleted_note';
+  action: 'approved' | 'deleted' | 'auto_quarantined' | 'quarantined' | 'created_note' | 'updated_note' | 'deleted_note' | 'lecture_version_publish' | 'lecture_version_rollback';
   comment_id: string;
   note_id?: string | null;
   comment_content?: string | null;
@@ -148,6 +148,8 @@ export interface ModerationAuditLogItem {
 export interface ModerationAuditLogResponse {
   logs: ModerationAuditLogItem[];
   total: number;
+  next_cursor?: string | null;
+  has_more?: boolean;
 }
 
 export interface PublicUserProfile {

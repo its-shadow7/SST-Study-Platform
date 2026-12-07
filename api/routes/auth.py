@@ -368,7 +368,7 @@ def get_public_user_profile(
     """Synchronous handler (threadpool): fetches public student profile & stats."""
     clean_username = username.strip().lower()
     target_user = repos.users.get_by_username(clean_username)
-    if not target_user:
+    if not target_user or target_user.get("status") != "active":
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Student '@{clean_username}' not found.",

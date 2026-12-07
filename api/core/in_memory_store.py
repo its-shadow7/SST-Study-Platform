@@ -38,6 +38,8 @@ class InMemoryStore:
         self._user_lock = threading.Lock()
         self._session_lock = threading.Lock()
         self._comment_lock = threading.Lock()
+        self._note_lock = threading.Lock()
+        self._annotation_lock = threading.Lock()
 
     # ---------------------------------------------------------------------------
     # Notes Persistence
@@ -111,6 +113,8 @@ class InMemoryStore:
             if google_sub in self.sub_to_id:
                 user_id = self.sub_to_id[google_sub]
                 user = self.users[user_id]
+                if user.get("status") == "deletion_pending":
+                    raise ValueError("Account deletion is in progress. Please try again shortly.")
                 user["email"] = email
                 user["display_name"] = display_name
                 user["status"] = "active"
@@ -198,16 +202,22 @@ class InMemoryStore:
         return self.users.get(user_id) if user_id else None
 
     def delete_user(self, user_id: str):
+        now_str = datetime.now(timezone.utc).isoformat()
+        with self._comment_lock:
+            current_authored = {
+                cid for cid, c in self.comments.items() if c.get("user_id") == user_id
+            }
+
         with self._user_lock:
-            if user_id in self.users:
-                user = self.users[user_id]
-                google_sub_id = user.get("google_sub_id")
-                if google_sub_id and google_sub_id in self.sub_to_id:
-                    del self.sub_to_id[google_sub_id]
-                uname = user.get("username")
-                if uname and uname in self.username_to_id:
-                    del self.username_to_id[uname]
-                del self.users[user_id]
+            user = self.users.get(user_id)
+            tombstoned_ids: Set[str] = set()
+            if user:
+                user["status"] = "deletion_pending"
+                user["deletion_started_at"] = now_str
+                user["updated_at"] = now_str
+                existing_ids = set(user.get("deletion_authored_comment_ids") or [])
+                tombstoned_ids = existing_ids | current_authored
+                user["deletion_authored_comment_ids"] = sorted(tombstoned_ids)
 
         with self._session_lock:
             self.sessions = {k: v for k, v in self.sessions.items() if v.get("user_id") != user_id}
@@ -221,7 +231,7 @@ class InMemoryStore:
 
         # Scrub voter/reporter tracking references from all surviving comments and recompute scores
         with self._comment_lock:
-            authored_ids = set()
+            authored_ids = set(tombstoned_ids)
             for cid, c in self.comments.items():
                 if c.get("user_id") == user_id:
                     authored_ids.add(cid)
@@ -276,6 +286,18 @@ class InMemoryStore:
                 entry["moderator_name"] = "Deleted User"
             if entry.get("comment_id") in authored_ids:
                 entry["comment_content"] = "[Deleted]"
+
+        # Phase 3: Remove the user document only after all cleanup stages succeed
+        with self._user_lock:
+            if user_id in self.users:
+                user = self.users[user_id]
+                google_sub_id = user.get("google_sub_id")
+                if google_sub_id and google_sub_id in self.sub_to_id:
+                    del self.sub_to_id[google_sub_id]
+                uname = user.get("username")
+                if uname and uname in self.username_to_id:
+                    del self.username_to_id[uname]
+                del self.users[user_id]
 
     # ---------------------------------------------------------------------------
     # Sessions & Bookmarks

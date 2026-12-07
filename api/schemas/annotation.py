@@ -34,6 +34,14 @@ class CreateAnnotationRequest(BaseModel):
             raise ValueError("selected_text cannot be empty.")
         return cleaned
 
+    @field_validator("collection_id")
+    @classmethod
+    def validate_collection_id(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
+
     @field_validator("tags")
     @classmethod
     def validate_tags(cls, v: List[str]) -> List[str]:
@@ -53,6 +61,14 @@ class UpdateAnnotationRequest(BaseModel):
     tags: Optional[List[str]] = Field(None, max_length=15)
     collection_id: Optional[str] = Field(None, max_length=80)
     status: Optional[AnnotationStatus] = None
+
+    @field_validator("collection_id")
+    @classmethod
+    def validate_update_collection_id(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
 
     @field_validator("tags")
     @classmethod
@@ -97,6 +113,7 @@ class AnnotationListResponse(BaseModel):
     limit: int
     offset: int
     has_more: bool
+    next_cursor: Optional[str] = None
 
 
 class CreateCollectionRequest(BaseModel):

@@ -7,7 +7,12 @@ from pymongo import ReturnDocument
 
 from api.repositories.collections import Collections
 from api.repositories.mongo.common import _author_lookup_stages, _id_query
-from api.repositories.pagination import decode_comment_cursor, encode_comment_cursor
+from api.repositories.pagination import (
+    decode_comment_cursor,
+    decode_keyset_cursor,
+    encode_comment_cursor,
+    encode_keyset_cursor,
+)
 
 logger = logging.getLogger("api.repositories.mongo")
 
@@ -512,10 +517,59 @@ class _MongoCommentsRepo:
     def list_moderation_queue(self) -> List[dict]:
         pipeline = [
             {"$match": {"status": {"$in": ["quarantined", "reported"]}}},
-            {"$sort": {"updated_at": -1, "created_at": -1}},
+            {"$sort": {"updated_at": -1, "created_at": -1, "_id": -1}},
             *_author_lookup_stages(),
         ]
         return list(self._col.aggregate(pipeline))
+
+    def list_moderation_queue_paginated(
+        self,
+        status: Optional[str] = None,
+        limit: int = 25,
+        cursor: Optional[str] = None,
+    ) -> Tuple[List[dict], int, Optional[str], bool]:
+        statuses = [status] if status in ("reported", "quarantined") else ["quarantined", "reported"]
+        base_match: Dict[str, Any] = {"status": {"$in": statuses}}
+        total = int(self._col.count_documents(base_match))
+        safe_limit = max(1, min(limit, 100))
+
+        match_stage: Dict[str, Any] = dict(base_match)
+        if cursor:
+            c_data = decode_keyset_cursor(cursor, f"modq:{status or 'all'}")
+            u_at = c_data.get("u")
+            c_at = c_data.get("c")
+            c_id = c_data.get("id")
+            if not isinstance(u_at, str) or not isinstance(c_at, str) or not isinstance(c_id, str) or not c_id:
+                raise ValueError("Invalid moderation queue cursor.")
+            raw_id = self._raw_cursor_id(c_id)
+            match_stage["$or"] = [
+                {"updated_at": {"$lt": u_at}},
+                {"updated_at": u_at, "created_at": {"$lt": c_at}},
+                {"updated_at": u_at, "created_at": c_at, "_id": {"$lt": raw_id}},
+            ]
+
+        pipeline = [
+            {"$match": match_stage},
+            {"$sort": {"updated_at": -1, "created_at": -1, "_id": -1}},
+            {"$limit": safe_limit + 1},
+            *_author_lookup_stages(),
+        ]
+        docs = list(self._col.aggregate(pipeline))
+        has_more = len(docs) > safe_limit
+        page = docs[:safe_limit]
+        next_cursor = (
+            encode_keyset_cursor(
+                f"modq:{status or 'all'}",
+                {
+                    "u": str(page[-1].get("updated_at") or page[-1].get("created_at") or ""),
+                    "c": str(page[-1].get("created_at") or ""),
+                    "id": str(page[-1].get("id") or page[-1].get("_id") or ""),
+                },
+            )
+            if has_more and page
+            else None
+        )
+        return page, total, next_cursor, has_more
 
     def resolve_moderation(self, comment_id: str, action: str) -> dict:
         query = _id_query(comment_id)
@@ -581,11 +635,49 @@ class _MongoCommentsRepo:
 
     def list_audit_logs(self, limit: int = 50) -> List[dict]:
         logs = []
-        for doc in self._logs.find().sort("created_at", -1).limit(limit):
+        for doc in self._logs.find().sort([("created_at", -1), ("_id", -1)]).limit(limit):
             doc["id"] = str(doc.get("_id") or doc.get("id"))
             doc.pop("_id", None)
             logs.append(doc)
         return logs
+
+    def list_audit_logs_paginated(
+        self,
+        limit: int = 50,
+        cursor: Optional[str] = None,
+    ) -> Tuple[List[dict], int, Optional[str], bool]:
+        total = int(self._logs.count_documents({}))
+        safe_limit = max(1, min(limit, 100))
+        query: Dict[str, Any] = {}
+        if cursor:
+            c_data = decode_keyset_cursor(cursor, "modlog")
+            c_at = c_data.get("c")
+            c_id = c_data.get("id")
+            if not isinstance(c_at, str) or not c_at or not isinstance(c_id, str) or not c_id:
+                raise ValueError("Invalid audit log cursor.")
+            raw_id = self._raw_cursor_id(c_id)
+            query["$or"] = [
+                {"created_at": {"$lt": c_at}},
+                {"created_at": c_at, "_id": {"$lt": raw_id}},
+            ]
+
+        docs = list(
+            self._logs.find(query)
+            .sort([("created_at", -1), ("_id", -1)])
+            .limit(safe_limit + 1)
+        )
+        has_more = len(docs) > safe_limit
+        page = []
+        for doc in docs[:safe_limit]:
+            doc["id"] = str(doc.get("_id") or doc.get("id"))
+            doc.pop("_id", None)
+            page.append(doc)
+        next_cursor = (
+            encode_keyset_cursor("modlog", {"c": page[-1]["created_at"], "id": page[-1]["id"]})
+            if has_more and page
+            else None
+        )
+        return page, total, next_cursor, has_more
 
     def get_user_comment_stats(
         self,
