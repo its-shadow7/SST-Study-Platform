@@ -9,6 +9,11 @@ on:
         required: false
         default: "cn-t5-l02"
         type: string
+      require_auth:
+        description: "Fail if SMOKE_BEARER_TOKEN is missing"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -35,4 +40,5 @@ jobs:
           SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL || 'https://sst-study-platform.vercel.app' }}
           SMOKE_BEARER_TOKEN: ${{ secrets.SMOKE_BEARER_TOKEN }}
           SMOKE_NOTE_ID: ${{ inputs.note_id }}
+          SMOKE_REQUIRE_AUTH: ${{ inputs.require_auth }}
         run: python scripts/smoke_prod.py

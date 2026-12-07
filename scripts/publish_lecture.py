@@ -177,13 +177,17 @@ def main() -> int:
 
     get_mongo_db()
     pub_dir = Path(args.published_dir) if args.published_dir else None
-    result = publish_lecture(
-        args.id,
-        version=args.version,
-        actor=args.actor,
-        published_dir=pub_dir,
-        verify_live_worker=not args.skip_live_check,
-    )
+    try:
+        result = publish_lecture(
+            args.id,
+            version=args.version,
+            actor=args.actor,
+            published_dir=pub_dir,
+            verify_live_worker=not args.skip_live_check,
+        )
+    except (BundleValidationError, FileNotFoundError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     pkg = result["html_package"]
     print(
         f"Activated '{result['note_id']}' version {pkg['current_version']} "

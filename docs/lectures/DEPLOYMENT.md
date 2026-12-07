@@ -162,3 +162,24 @@ The S3-compatible adapter (`api/storage/s3.py`) remains available if you ever ou
 
 1. **Database indexes:** Run `python scripts/seed_db.py --indexes-only` against production MongoDB so `annotations`, `annotation_collections`, and `notes` indexes exist before traffic arrives.
 2. **Optional one-time Scratchpad cleanup:** Back up with `mongodump --uri="$MONGODB_URI" --collection=scratchpads --out=./backup-scratchpads`, run `python scripts/cleanup_scratchpads.py --dry-run`, then `python scripts/cleanup_scratchpads.py --confirm-drop`.
+
+---
+
+## 11. Protected Automated Release Workflow (GitHub Actions)
+
+For automated, auditable production releases from a private lecture content repository without ever committing private lecture sources to the public repo, use [`.github/workflows/lecture-release.yml`](../../.github/workflows/lecture-release.yml) (`workflow_dispatch`, `environment: production`, `concurrency: lecture-release-production`).
+
+### Required `production` Environment Secrets
+- `PRIVATE_LECTURES_REPO` (`owner/repo` holding `lectures/` and `published/`)
+- `PRIVATE_LECTURES_TOKEN` (fine-grained read token for `PRIVATE_LECTURES_REPO`)
+- `CLOUDFLARE_API_TOKEN` & `CLOUDFLARE_ACCOUNT_ID`
+- `MONGODB_URI` (and optional `MONGODB_DB_NAME`, default `sst_study`)
+- `CONTENT_ORIGIN` & `CONTENT_CAPABILITY_SECRET`
+- `SMOKE_BASE_URL` & `SMOKE_BEARER_TOKEN` (required for post-release `--require-auth` smoke check)
+
+### Pipeline & Rollback
+1. Fails closed if `lecture_id` is malformed or any required secret is missing.
+2. Checks out the private content repo into `.private-content` (symlinked into gitignored `content/lectures` and `content/published`).
+3. Runs `validate` → `build` → `release` → `verify-published` → `worker-assets --min-lectures 1` and uploads `release-provenance.json` (source revision, bundle checksums, timestamp, publisher) as a workflow artifact.
+4. Deploys the Cloudflare Worker (`wrangler deploy`), activates the version in MongoDB via `scripts/publish_lecture.py` (with live Worker manifest checksum verification), and runs `python scripts/smoke_prod.py --require-auth`.
+5. To roll back a release without redeploying, use **Note Studio → Version Manager**, `POST /api/notes/{note_id}/versions/{version}/rollback`, or re-run `lecture-release.yml` with the desired `version` input.

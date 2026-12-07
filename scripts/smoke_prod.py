@@ -11,6 +11,7 @@ Environment variables:
   SMOKE_NOTE_ID       (optional) Lecture note_id to probe (default: cn-t5-l02)
 """
 
+import argparse
 import json
 import os
 import sys
@@ -57,6 +58,15 @@ def _record_result(name: str, ok: bool, latency_ms: float, detail: str = "") -> 
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Read-only production smoke test.")
+    parser.add_argument(
+        "--require-auth",
+        action="store_true",
+        help="Fail if SMOKE_BEARER_TOKEN is missing instead of skipping authenticated checks.",
+    )
+    args = parser.parse_args()
+    require_auth = args.require_auth or os.environ.get("SMOKE_REQUIRE_AUTH", "").strip() in ("1", "true", "yes")
+
     base_url = (os.environ.get("SMOKE_BASE_URL") or "").strip().rstrip("/")
     if not base_url:
         print(
@@ -134,12 +144,18 @@ def main() -> int:
         _record_result("GET /api/auth/nonce", False, 0.0, f"error={type(exc).__name__}")
         failures += 1
 
-    # 5. Optional authenticated read-only checks
+    # 5. Authenticated read-only checks
     if not bearer_token:
-        print(
-            "[SKIP] Authenticated endpoints (/api/notes, note detail, comments) — "
+        msg = (
+            "Authenticated endpoints (/api/notes, note detail, comments) skipped — "
             "SMOKE_BEARER_TOKEN not provided."
         )
+        if require_auth:
+            _record_result("Authenticated smoke checks", False, 0.0, msg)
+            failures += 1
+        else:
+            print(f"::warning::{msg}")
+            print(f"[SKIP] {msg}")
     else:
         auth_headers = {"Authorization": f"Bearer {bearer_token}"}
 
