@@ -10,11 +10,16 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_FORBIDDEN_NAMES = frozenset({"_headers", "_redirects", "_worker.js", ".assetsignore"})
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -31,6 +36,14 @@ from api.storage import (
     publish_bundle_to_storage,
     verify_built_bundle,
 )
+
+
+def _assert_safe_remote_rel(rel: str) -> None:
+    if not rel or "%" in rel or "\\" in rel or rel.startswith("/"):
+        raise BundleValidationError(f"Unsafe remote asset path: '{rel}'.")
+    for seg in rel.split("/"):
+        if not seg or seg in (".", "..") or not _SAFE_SEGMENT_RE.match(seg) or seg in _FORBIDDEN_NAMES:
+            raise BundleValidationError(f"Forbidden remote asset path segment '{seg}' in '{rel}'.")
 
 
 def _verify_worker_assets_live(
@@ -53,17 +66,95 @@ def _verify_worker_assets_live(
     import requests
 
     token, _ = mint_content_capability(note_id, version, ttl_seconds=120)
-    manifest_url = f"{origin}/c/{token}/lectures/{note_id}/versions/{version}/manifest.json"
-    res = requests.get(manifest_url, timeout=10)
+    base_prefix = f"{origin}/c/{token}/lectures/{note_id}/versions/{version}"
+
+    try:
+        res = requests.get(f"{base_prefix}/manifest.json", timeout=10)
+    except requests.RequestException as exc:
+        raise BundleValidationError(
+            f"Worker unavailable verifying manifest for '{note_id}' v{version}: {type(exc).__name__}."
+        ) from exc
+
+    if res.status_code in (401, 403):
+        raise BundleValidationError(
+            f"Worker capability rejected or expired for '{note_id}' v{version} (HTTP {res.status_code})."
+        )
     if res.status_code != 200:
         raise BundleValidationError(
             f"Worker live verification failed for '{note_id}' v{version}: HTTP {res.status_code} from {origin}."
         )
-    remote_manifest = res.json()
+
+    try:
+        remote_manifest = res.json()
+    except ValueError as exc:
+        raise BundleValidationError(
+            f"Worker returned invalid JSON manifest for '{note_id}' v{version}."
+        ) from exc
+
+    if remote_manifest.get("note_id") != note_id:
+        raise BundleValidationError(
+            f"Worker live manifest note_id mismatch for '{note_id}' v{version}: {remote_manifest.get('note_id')!r}."
+        )
     if remote_manifest.get("bundle_checksum") != expected_checksum:
         raise BundleValidationError(
             f"Worker live manifest checksum mismatch for '{note_id}' v{version} "
             f"(expected {expected_checksum}, got {remote_manifest.get('bundle_checksum')})."
+        )
+
+    files = remote_manifest.get("files")
+    if not isinstance(files, list) or not files:
+        raise BundleValidationError(
+            f"Worker live manifest for '{note_id}' v{version} contains no files."
+        )
+
+    entry_file = str(remote_manifest.get("entry_file") or "index.html").lstrip("/")
+    seen_paths: set[str] = set()
+    bundle_hasher = hashlib.sha256()
+
+    for entry in sorted(files, key=lambda item: str(item.get("path", ""))):
+        rel = str(entry.get("path") or "")
+        _assert_safe_remote_rel(rel)
+        if rel in seen_paths:
+            raise BundleValidationError(f"Duplicate remote manifest entry '{rel}' for '{note_id}' v{version}.")
+        seen_paths.add(rel)
+
+        try:
+            asset_res = requests.get(f"{base_prefix}/{rel}", timeout=10)
+        except requests.RequestException as exc:
+            raise BundleValidationError(
+                f"Worker unavailable fetching asset '{rel}' for '{note_id}' v{version}: {type(exc).__name__}."
+            ) from exc
+
+        if asset_res.status_code in (401, 403):
+            raise BundleValidationError(
+                f"Worker capability rejected or expired fetching '{rel}' for '{note_id}' v{version} (HTTP {asset_res.status_code})."
+            )
+        if asset_res.status_code != 200:
+            raise BundleValidationError(
+                f"Worker missing or unreachable asset '{rel}' for '{note_id}' v{version} (HTTP {asset_res.status_code})."
+            )
+
+        body = asset_res.content
+        expected_bytes = int(entry.get("bytes", -1))
+        if len(body) != expected_bytes:
+            raise BundleValidationError(
+                f"Worker asset byte length mismatch for '{rel}' in '{note_id}' v{version} "
+                f"(expected {expected_bytes}, got {len(body)})."
+            )
+        actual_sha = hashlib.sha256(body).hexdigest()
+        if actual_sha != entry.get("sha256"):
+            raise BundleValidationError(
+                f"Worker asset SHA-256 mismatch for '{rel}' in '{note_id}' v{version}."
+            )
+        bundle_hasher.update(f"{rel}:{len(body)}:{actual_sha}\n".encode("utf-8"))
+
+    if entry_file not in seen_paths:
+        raise BundleValidationError(
+            f"Worker live manifest for '{note_id}' v{version} is missing entry_file '{entry_file}'."
+        )
+    if bundle_hasher.hexdigest() != expected_checksum:
+        raise BundleValidationError(
+            f"Worker live bundle_checksum verification failed across fetched assets for '{note_id}' v{version}."
         )
 
 
@@ -204,12 +295,9 @@ def publish_lecture(
 
     repos = get_repositories()
     existing = repos.notes.get_by_id(clean_id) or {}
-    existing_pkg = existing.get("html_package") or {}
-    previous_version = existing_pkg.get("current_version")
-    previous_revision = existing_pkg.get("revision")
     term_label = manifest.get("term") or existing.get("term") or "Term 5"
     try:
-        saved = repos.notes.publish_html_package_version(
+        saved, transition = repos.notes.publish_html_package_version(
             clean_id,
             term=term_label,
             term_number=extract_term_number(term_label),
@@ -218,6 +306,7 @@ def publish_lecture(
             version_entry=new_version_entry,
             now_iso=now_iso,
             actor=actor,
+            return_transition=True,
         )
     except ValueError as exc:
         raise BundleValidationError(str(exc)) from exc
@@ -241,8 +330,12 @@ def publish_lecture(
             "note_id": clean_id,
             "version": int(saved_pkg.get("current_version", target_version)),
             "bundle_checksum": saved_pkg.get("content_checksum", manifest["bundle_checksum"]),
-            "previous_version": int(previous_version) if previous_version is not None else None,
-            "previous_revision": int(previous_revision) if previous_revision is not None else None,
+            "note_existed": bool(transition["note_existed"]),
+            "had_html_package": bool(transition["had_html_package"]),
+            "previous_version": transition["previous_version"],
+            "previous_revision": transition["previous_revision"],
+            "previous_content_format": transition["previous_content_format"],
+            "previous_schema_version": transition["previous_schema_version"],
             "activated_revision": int(saved_pkg.get("revision", 1)),
             "activated_at": now_iso,
             "actor": actor,
@@ -254,6 +347,53 @@ def publish_lecture(
     return saved
 
 
+def compensate_from_activation(
+    activation_data: dict,
+    *,
+    actor: str = "cli-publisher",
+    reason: Optional[str] = None,
+) -> dict:
+    clean_id = str(activation_data["note_id"]).lower().strip()
+    expected_rev = int(activation_data["activated_revision"])
+    now_iso = datetime.now(timezone.utc).isoformat()
+    repos = get_repositories()
+
+    if activation_data.get("had_html_package") and activation_data.get("previous_version") is not None:
+        prev_ver = int(activation_data["previous_version"])
+        updated = repos.notes.rollback_html_package_version(
+            clean_id,
+            prev_ver,
+            actor=actor,
+            now_iso=now_iso,
+            expected_revision=expected_rev,
+        )
+        audit_target = f"lecture:{clean_id}:v{prev_ver}"
+        audit_reason = reason or f"Compensating CAS rollback to version {prev_ver}"
+    else:
+        updated = repos.notes.deactivate_first_html_package(
+            clean_id,
+            expected_revision=expected_rev,
+            previous_content_format=activation_data.get("previous_content_format"),
+            previous_schema_version=activation_data.get("previous_schema_version"),
+            note_existed=bool(activation_data.get("note_existed")),
+            actor=actor,
+            now_iso=now_iso,
+        )
+        audit_target = f"lecture:{clean_id}:deactivate-first"
+        audit_reason = reason or "Compensating CAS deactivation of first HTML package activation"
+
+    repos.comments.add_audit_log(
+        action="lecture_version_rollback",
+        comment_id=audit_target,
+        moderator_id=actor,
+        moderator_name=actor,
+        moderator_role="publisher",
+        note_id=clean_id,
+        reason=audit_reason,
+    )
+    return updated
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Register/activate a released HTML lecture version.")
     parser.add_argument("--id", required=True, help="Lecture note_id (e.g. cn-t5-l06)")
@@ -261,9 +401,10 @@ def main() -> int:
     parser.add_argument("--actor", default="cli-publisher", help="Publisher identifier")
     parser.add_argument("--published-dir", default=None, help="Override path to published bundles directory")
     parser.add_argument("--skip-live-check", action="store_true", help="Skip live Worker manifest checksum verification in worker_assets mode")
-    parser.add_argument("--verify-worker-only", action="store_true", help="Verify published bundle and live Worker manifest checksum without mutating MongoDB")
+    parser.add_argument("--verify-worker-only", action="store_true", help="Verify published bundle and live Worker manifest + all assets without mutating MongoDB")
     parser.add_argument("--json-out", default=None, help="Write structured activation metadata JSON to this path")
     parser.add_argument("--rollback-to", type=int, default=None, help="Perform a CAS-guarded rollback to the specified immutable version")
+    parser.add_argument("--rollback-from-activation", default=None, help="Perform CAS-guarded compensating rollback (including first activation) from activation.json")
     parser.add_argument("--expected-revision", type=int, default=None, help="Expected html_package.revision for CAS-guarded rollback")
     parser.add_argument("--reason", default="", help="Audit reason for rollback")
     args = parser.parse_args()
@@ -272,10 +413,24 @@ def main() -> int:
     try:
         if args.verify_worker_only:
             ver, chk = verify_worker_bundle(args.id, version=args.version, published_dir=pub_dir)
-            print(f"Verified live Worker manifest for '{args.id.lower().strip()}' v{ver} (checksum={chk})")
+            print(f"Verified live Worker manifest and all assets for '{args.id.lower().strip()}' v{ver} (checksum={chk})")
             return 0
 
         get_mongo_db()
+        if args.rollback_from_activation:
+            act_data = json.loads(Path(args.rollback_from_activation).read_text(encoding="utf-8"))
+            rb = compensate_from_activation(
+                act_data,
+                actor=args.actor,
+                reason=args.reason or None,
+            )
+            pkg = rb.get("html_package") or {}
+            print(
+                f"Compensated '{rb['note_id']}' (content_format={rb.get('content_format')}, "
+                f"current_version={pkg.get('current_version')})"
+            )
+            return 0
+
         if args.rollback_to is not None:
             rb = rollback_lecture_cli(
                 args.id,

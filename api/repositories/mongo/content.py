@@ -132,11 +132,20 @@ class _MongoNotesRepo:
         version_entry: dict,
         now_iso: str,
         actor: str,
-    ) -> dict:
+        return_transition: bool = False,
+    ):
         target_version = int(version_entry["version"])
         for _ in range(8):
             existing = self._col.find_one({"note_id": note_id}, {"_id": 0})
             if existing is None:
+                prev_state = {
+                    "note_existed": False,
+                    "had_html_package": False,
+                    "previous_version": None,
+                    "previous_revision": None,
+                    "previous_content_format": None,
+                    "previous_schema_version": None,
+                }
                 new_doc = {
                     "schema_version": 2,
                     "note_id": note_id,
@@ -166,12 +175,20 @@ class _MongoNotesRepo:
                 }
                 try:
                     self._col.insert_one(dict(new_doc))
-                    return new_doc
+                    return (new_doc, prev_state) if return_transition else new_doc
                 except DuplicateKeyError:
                     continue
 
             existing_pkg = existing.get("html_package")
             if existing_pkg is None:
+                prev_state = {
+                    "note_existed": True,
+                    "had_html_package": False,
+                    "previous_version": None,
+                    "previous_revision": None,
+                    "previous_content_format": existing.get("content_format", "legacy_json"),
+                    "previous_schema_version": int(existing.get("schema_version") or 1),
+                }
                 cas_filter: Dict[str, Any] = {
                     "note_id": note_id,
                     "$or": [{"html_package": None}, {"html_package": {"$exists": False}}],
@@ -204,9 +221,26 @@ class _MongoNotesRepo:
                     projection={"_id": 0},
                 )
                 if saved is not None:
-                    return dict(saved)
+                    saved_dict = dict(saved)
+                    return (saved_dict, prev_state) if return_transition else saved_dict
                 continue
 
+            prev_state = {
+                "note_existed": True,
+                "had_html_package": True,
+                "previous_version": (
+                    int(existing_pkg["current_version"])
+                    if existing_pkg.get("current_version") is not None
+                    else None
+                ),
+                "previous_revision": (
+                    int(existing_pkg["revision"])
+                    if existing_pkg.get("revision") is not None
+                    else None
+                ),
+                "previous_content_format": existing.get("content_format", "html_package"),
+                "previous_schema_version": int(existing.get("schema_version") or 2),
+            }
             versions = list(existing_pkg.get("versions") or [])
             matched = next((v for v in versions if int(v.get("version", -1)) == target_version), None)
             if matched is not None and matched.get("checksum") != version_entry["checksum"]:
@@ -250,7 +284,8 @@ class _MongoNotesRepo:
                 projection={"_id": 0},
             )
             if saved is not None:
-                return dict(saved)
+                saved_dict = dict(saved)
+                return (saved_dict, prev_state) if return_transition else saved_dict
 
         raise RuntimeError(f"Concurrent publication conflict for '{note_id}'; please retry.")
 
@@ -313,6 +348,60 @@ class _MongoNotesRepo:
                     f"expected revision {expected_revision}."
                 )
             raise LookupError(f"Version {version} not found in lecture version history.")
+        return dict(saved)
+
+    def deactivate_first_html_package(
+        self,
+        note_id: str,
+        *,
+        expected_revision: int,
+        previous_content_format: Optional[str],
+        previous_schema_version: Optional[int],
+        note_existed: bool,
+        actor: str,
+        now_iso: str,
+    ) -> dict:
+        doc = self._col.find_one({"note_id": note_id}, {"_id": 0, "content_format": 1, "html_package": 1})
+        if not doc:
+            raise KeyError(note_id)
+        pkg = doc.get("html_package")
+        if doc.get("content_format") != "html_package" or not pkg:
+            raise ValueError("Lecture does not have an HTML package to deactivate.")
+        current_rev = pkg.get("revision")
+        if current_rev is None or int(current_rev) != int(expected_revision):
+            raise RuntimeError(
+                f"Concurrent modification detected during first-activation rollback of '{note_id}'; "
+                f"expected revision {expected_revision}, found {current_rev}."
+            )
+
+        set_fields: Dict[str, Any] = {
+            "content_format": previous_content_format or "legacy_json",
+            "schema_version": int(previous_schema_version or 1),
+            "last_updated": now_iso,
+        }
+        if not note_existed:
+            set_fields["content_format"] = "legacy_json"
+            set_fields["schema_version"] = 1
+            set_fields["approval_status"] = "draft"
+
+        saved = self._col.find_one_and_update(
+            {
+                "note_id": note_id,
+                "content_format": "html_package",
+                "html_package.revision": int(expected_revision),
+            },
+            {
+                "$set": set_fields,
+                "$unset": {"html_package": ""},
+            },
+            return_document=ReturnDocument.AFTER,
+            projection={"_id": 0},
+        )
+        if not saved:
+            raise RuntimeError(
+                f"Concurrent modification detected during first-activation rollback of '{note_id}'; "
+                f"expected revision {expected_revision}."
+            )
         return dict(saved)
 
     def delete(self, note_id: str) -> bool:

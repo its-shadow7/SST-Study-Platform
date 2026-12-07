@@ -66,7 +66,8 @@ class NotesRepository(Protocol):
         version_entry: dict,
         now_iso: str,
         actor: str,
-    ) -> dict: ...
+        return_transition: bool = False,
+    ) -> Any: ...
     def rollback_html_package_version(
         self,
         note_id: str,
@@ -75,6 +76,17 @@ class NotesRepository(Protocol):
         actor: str,
         now_iso: str,
         expected_revision: Optional[int] = None,
+    ) -> dict: ...
+    def deactivate_first_html_package(
+        self,
+        note_id: str,
+        *,
+        expected_revision: int,
+        previous_content_format: Optional[str],
+        previous_schema_version: Optional[int],
+        note_existed: bool,
+        actor: str,
+        now_iso: str,
     ) -> dict: ...
     def delete(self, note_id: str) -> bool: ...
 

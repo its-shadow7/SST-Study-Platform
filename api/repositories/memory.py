@@ -200,12 +200,50 @@ class _InMemoryNotesRepo:
         version_entry: dict,
         now_iso: str,
         actor: str,
-    ) -> dict:
+        return_transition: bool = False,
+    ):
         target_version = int(version_entry["version"])
         with self._store._note_lock:
-            existing = copy.deepcopy(self._store.get_note(note_id) or {})
-            existing_pkg = existing.get("html_package") or {}
-            versions = list(existing_pkg.get("versions") or [])
+            raw_existing = self._store.get_note(note_id)
+            existing = copy.deepcopy(raw_existing or {})
+            existing_pkg = existing.get("html_package") or None
+            if raw_existing is None:
+                prev_state = {
+                    "note_existed": False,
+                    "had_html_package": False,
+                    "previous_version": None,
+                    "previous_revision": None,
+                    "previous_content_format": None,
+                    "previous_schema_version": None,
+                }
+            elif existing_pkg is None:
+                prev_state = {
+                    "note_existed": True,
+                    "had_html_package": False,
+                    "previous_version": None,
+                    "previous_revision": None,
+                    "previous_content_format": existing.get("content_format", "legacy_json"),
+                    "previous_schema_version": int(existing.get("schema_version") or 1),
+                }
+            else:
+                prev_state = {
+                    "note_existed": True,
+                    "had_html_package": True,
+                    "previous_version": (
+                        int(existing_pkg["current_version"])
+                        if existing_pkg.get("current_version") is not None
+                        else None
+                    ),
+                    "previous_revision": (
+                        int(existing_pkg["revision"])
+                        if existing_pkg.get("revision") is not None
+                        else None
+                    ),
+                    "previous_content_format": existing.get("content_format", "html_package"),
+                    "previous_schema_version": int(existing.get("schema_version") or 2),
+                }
+
+            versions = list((existing_pkg or {}).get("versions") or [])
             matched = next((v for v in versions if int(v.get("version", -1)) == target_version), None)
             if matched is not None:
                 if matched.get("checksum") != version_entry["checksum"]:
@@ -241,13 +279,14 @@ class _InMemoryNotesRepo:
                         "bridge_protocol_version": int(version_entry["bridge_protocol_version"]),
                         "published_at": now_iso,
                         "published_by": actor,
-                        "revision": int(existing_pkg.get("revision") or 0) + 1,
+                        "revision": int((existing_pkg or {}).get("revision") or 0) + 1,
                         "versions": versions_list,
                     },
                     "last_updated": now_iso,
                 }
             )
-            return copy.deepcopy(self._store.save_note(updated_doc))
+            saved_doc = copy.deepcopy(self._store.save_note(updated_doc))
+            return (saved_doc, prev_state) if return_transition else saved_doc
 
     def rollback_html_package_version(
         self,
@@ -286,6 +325,42 @@ class _InMemoryNotesRepo:
             pkg["published_at"] = now_iso
             pkg["published_by"] = actor
             pkg["revision"] = int(pkg.get("revision") or 0) + 1
+            updated_doc["last_updated"] = now_iso
+            return copy.deepcopy(self._store.save_note(updated_doc))
+
+    def deactivate_first_html_package(
+        self,
+        note_id: str,
+        *,
+        expected_revision: int,
+        previous_content_format: Optional[str],
+        previous_schema_version: Optional[int],
+        note_existed: bool,
+        actor: str,
+        now_iso: str,
+    ) -> dict:
+        with self._store._note_lock:
+            existing = self._store.get_note(note_id)
+            if not existing:
+                raise KeyError(note_id)
+            if existing.get("content_format") != "html_package" or not existing.get("html_package"):
+                raise ValueError("Lecture does not have an HTML package to deactivate.")
+            updated_doc = copy.deepcopy(existing)
+            pkg = updated_doc["html_package"]
+            current_rev = pkg.get("revision")
+            if current_rev is None or int(current_rev) != int(expected_revision):
+                raise RuntimeError(
+                    f"Concurrent modification detected during first-activation rollback of '{note_id}'; "
+                    f"expected revision {expected_revision}, found {current_rev}."
+                )
+            updated_doc.pop("html_package", None)
+            if note_existed:
+                updated_doc["content_format"] = previous_content_format or "legacy_json"
+                updated_doc["schema_version"] = int(previous_schema_version or 1)
+            else:
+                updated_doc["content_format"] = "legacy_json"
+                updated_doc["schema_version"] = 1
+                updated_doc["approval_status"] = "draft"
             updated_doc["last_updated"] = now_iso
             return copy.deepcopy(self._store.save_note(updated_doc))
 
