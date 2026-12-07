@@ -25,6 +25,7 @@ def ensure_mongo_indexes(db) -> None:
     """Ensures unique, compound, and TTL indexes across application collections."""
     db[Collections.USERS].create_index("google_sub_id", unique=True)
     db[Collections.USERS].create_index("username", unique=True, sparse=True)
+    db[Collections.USERS].create_index([("status", 1), ("deletion_started_at", 1)])
     db[Collections.SESSIONS].create_index("refresh_token_hash", unique=True)
     try:
         db[Collections.SESSIONS].create_index("expires_at", expireAfterSeconds=0)
@@ -55,7 +56,10 @@ def ensure_mongo_indexes(db) -> None:
     db[Collections.ANNOTATIONS].create_index([("user_id", 1), ("created_at", -1), ("_id", -1)])
     db[Collections.ANNOTATIONS].create_index([("user_id", 1), ("collection_id", 1), ("created_at", -1)])
     db[Collections.ANNOTATIONS].create_index([("user_id", 1), ("status", 1), ("created_at", -1)])
+    db[Collections.ANNOTATIONS].create_index([("user_id", 1), ("color", 1), ("created_at", -1), ("_id", -1)])
+    db[Collections.ANNOTATIONS].create_index([("user_id", 1), ("tags", 1), ("created_at", -1), ("_id", -1)])
     db[Collections.ANNOTATION_COLLECTIONS].create_index([("user_id", 1), ("name", 1)], unique=True)
+    db[Collections.ANNOTATION_QUOTAS].create_index("user_id")
 
     db[Collections.NOTES].create_index("note_id", unique=True)
     db[Collections.NOTES].create_index([("approval_status", 1), ("term_number", 1), ("subject_code", 1)])

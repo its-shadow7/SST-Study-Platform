@@ -860,6 +860,492 @@ def test_mongo_comments_cursor_pagination_and_explain(mongo_db):
         assert rc_stats["totalDocsExamined"] <= 10
 
 
+def test_mongo_atomic_annotation_quotas_concurrent_and_rollback(mongo_db, monkeypatch):
+    """
+    Pass 2 Phase 1 real MongoDB test:
+    - Concurrent per-user, per-lecture, and collection quota enforcement via transactions.
+    - Rollback on failed insert (duplicate collection name and injected insert failure).
+    - TransientTransactionError retry without double counting.
+    - Deletion decrements counters exactly once.
+    - Migration/initialization of pre-existing records + sync_annotation_quotas.
+    - Account deletion cleans up annotation_quotas documents.
+    """
+    from pymongo.errors import OperationFailure
+
+    from api.repositories.base import QuotaExceededError
+    from scripts.sync_annotation_quotas import sync_annotation_quotas
+
+    repos = build_mongo_repositories(mongo_db)
+    uid = f"quota_u_{uuid.uuid4().hex[:8]}"
+    uid_lec = f"quota_lec_{uuid.uuid4().hex[:8]}"
+    uid_col = f"quota_col_{uuid.uuid4().hex[:8]}"
+
+    def _payload(lecture_id: str, idx: int) -> dict:
+        return {
+            "lecture_id": lecture_id,
+            "source_type": "html_package",
+            "section_id": "sec-1",
+            "block_id": "blk-1",
+            "selected_text": f"Highlighted snippet {idx}",
+            "prefix": "pre",
+            "suffix": "suf",
+            "start_offset": idx,
+            "end_offset": idx + 5,
+            "content_version": 1,
+            "color": "yellow",
+            "note": "",
+            "tags": [],
+        }
+
+    # 1. Concurrent annotation creation against max_per_user (10 threads, limit 4)
+    barrier_user = threading.Barrier(10)
+
+    def _create_user_quota(idx: int):
+        barrier_user.wait()
+        try:
+            return ("ok", repos.annotations.create(uid, _payload(f"lec-{idx % 3}", idx), max_per_user=4, max_per_lecture=10))
+        except QuotaExceededError:
+            return ("quota", None)
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        res_user = list(pool.map(_create_user_quota, range(10)))
+
+    assert sum(1 for k, _ in res_user if k == "ok") == 4
+    assert sum(1 for k, _ in res_user if k == "quota") == 6
+    assert repos.annotations.count_for_user(uid) == 4
+    u_qdoc = mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"user:{uid}"})
+    assert u_qdoc is not None and u_qdoc["annotations_count"] == 4
+
+    # 2. Concurrent annotation creation against max_per_lecture (8 threads, limit 3)
+    barrier_lec = threading.Barrier(8)
+
+    def _create_lec_quota(idx: int):
+        barrier_lec.wait()
+        try:
+            return ("ok", repos.annotations.create(uid_lec, _payload("cn-t5-l06", idx), max_per_user=20, max_per_lecture=3))
+        except QuotaExceededError:
+            return ("quota", None)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        res_lec = list(pool.map(_create_lec_quota, range(8)))
+
+    assert sum(1 for k, _ in res_lec if k == "ok") == 3
+    assert sum(1 for k, _ in res_lec if k == "quota") == 5
+    assert repos.annotations.count_for_user(uid_lec, lecture_id="cn-t5-l06") == 3
+    lec_qdoc = mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"lec:{uid_lec}:cn-t5-l06"})
+    assert lec_qdoc is not None and lec_qdoc["annotations_count"] == 3
+
+    # 3. Concurrent collection creation against max_collections (8 threads, limit 3)
+    barrier_col = threading.Barrier(8)
+
+    def _create_col_quota(idx: int):
+        barrier_col.wait()
+        try:
+            return ("ok", repos.annotations.create_collection(uid_col, f"Col {idx}", max_collections=3))
+        except QuotaExceededError:
+            return ("quota", None)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        res_col = list(pool.map(_create_col_quota, range(8)))
+
+    assert sum(1 for k, _ in res_col if k == "ok") == 3
+    assert sum(1 for k, _ in res_col if k == "quota") == 5
+    assert repos.annotations.count_collections(uid_col) == 3
+    col_qdoc = mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"user:{uid_col}"})
+    assert col_qdoc is not None and col_qdoc["collections_count"] == 3
+
+    # 4. Failed insert rollback: duplicate collection name + injected annotation insert failure
+    uid_rb = f"quota_rb_{uuid.uuid4().hex[:8]}"
+    c1 = repos.annotations.create_collection(uid_rb, "Unique Name", max_collections=5)
+    with pytest.raises(ValueError, match="already exists"):
+        repos.annotations.create_collection(uid_rb, "Unique Name", max_collections=5)
+    rb_qdoc = mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"user:{uid_rb}"})
+    assert rb_qdoc is not None and rb_qdoc["collections_count"] == 1
+    assert repos.annotations.count_collections(uid_rb) == 1
+
+    orig_insert_one = mongo_db[Collections.ANNOTATIONS].insert_one
+
+    def _failing_insert_one(*args, **kwargs):
+        raise RuntimeError("Simulated disk failure during insert")
+
+    monkeypatch.setattr(repos.annotations._col, "insert_one", _failing_insert_one)
+    with pytest.raises(RuntimeError, match="Simulated disk failure"):
+        repos.annotations.create(uid_rb, _payload("cn-t5-l01", 0), max_per_user=5, max_per_lecture=5)
+    monkeypatch.setattr(repos.annotations._col, "insert_one", orig_insert_one)
+
+    assert repos.annotations.count_for_user(uid_rb) == 0
+    rb_qdoc_after = mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"user:{uid_rb}"})
+    assert rb_qdoc_after is not None and rb_qdoc_after["annotations_count"] == 1 - 1
+    assert mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"lec:{uid_rb}:cn-t5-l01"}) is None
+
+    # 5. Transaction retry behavior on TransientTransactionError (no double counting)
+    attempts = {"n": 0}
+    orig_ann_insert = repos.annotations._col.insert_one
+
+    def _transient_once_insert(*args, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise OperationFailure(
+                "Simulated write conflict",
+                code=112,
+                details={"errorLabels": ["TransientTransactionError"], "errmsg": "WriteConflict"},
+            )
+        return orig_ann_insert(*args, **kwargs)
+
+    monkeypatch.setattr(repos.annotations._col, "insert_one", _transient_once_insert)
+    retried_ann = repos.annotations.create(uid_rb, _payload("cn-t5-l01", 1), max_per_user=5, max_per_lecture=5)
+    monkeypatch.setattr(repos.annotations._col, "insert_one", orig_ann_insert)
+
+    assert attempts["n"] == 2
+    assert repos.annotations.count_for_user(uid_rb) == 1
+    assert mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"user:{uid_rb}"})["annotations_count"] == 1
+    assert mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"lec:{uid_rb}:cn-t5-l01"})["annotations_count"] == 1
+
+    # 6. Deletion decrements counters exactly once; repeated delete does not underflow
+    assert repos.annotations.delete(retried_ann["id"], uid_rb) is True
+    assert repos.annotations.delete(retried_ann["id"], uid_rb) is False
+    assert mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"user:{uid_rb}"})["annotations_count"] == 0
+    assert mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"lec:{uid_rb}:cn-t5-l01"})["annotations_count"] == 0
+    assert repos.annotations.delete_collection(c1["id"], uid_rb) is True
+    assert repos.annotations.delete_collection(c1["id"], uid_rb) is False
+    assert mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"user:{uid_rb}"})["collections_count"] == 0
+
+    # 7. Pre-existing records (without annotation_quotas docs) are accounted for on write and sync
+    uid_pre = f"quota_pre_{uuid.uuid4().hex[:8]}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    mongo_db[Collections.ANNOTATIONS].insert_many(
+        [
+            {
+                "_id": f"pre_{i}_{uuid.uuid4().hex[:6]}",
+                "user_id": uid_pre,
+                "lecture_id": "cn-t5-l02",
+                "source_type": "html_package",
+                "section_id": "s1",
+                "block_id": "b1",
+                "selected_text": f"pre {i}",
+                "prefix": "",
+                "suffix": "",
+                "start_offset": i,
+                "end_offset": i + 2,
+                "content_version": 1,
+                "color": "yellow",
+                "note": "",
+                "tags": [],
+                "collection_id": None,
+                "status": "anchored",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+            for i in range(2)
+        ]
+    )
+    with pytest.raises(QuotaExceededError):
+        repos.annotations.create(uid_pre, _payload("cn-t5-l02", 99), max_per_user=2, max_per_lecture=5)
+    # Reconcile via sync_annotation_quotas script
+    dry_summary = sync_annotation_quotas(mongo_db, confirm=False)
+    assert dry_summary["dry_run"] is True
+    assert dry_summary["user_docs_needing_sync"] >= 1
+    applied_summary = sync_annotation_quotas(mongo_db, confirm=True)
+    assert applied_summary["dry_run"] is False
+    assert mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"user:{uid_pre}"})["annotations_count"] == 2
+    assert mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"lec:{uid_pre}:cn-t5-l02"})["annotations_count"] == 2
+
+    # 8. Account deletion cleans up annotation_quotas docs
+    u_del = repos.users.upsert_on_login(
+        sub=f"qdel_{uuid.uuid4().hex[:8]}",
+        email=f"qdel_{uuid.uuid4().hex[:6]}.25bcs10@sst.scaler.com",
+        display_name="Quota Delete",
+        avatar_url=None,
+        batch_info={"batch_year": 2025, "year_of_study": 2, "max_allowed_term": 8},
+        is_special=False,
+    )
+    repos.annotations.create(u_del["user_id"], _payload("cn-t5-l03", 1), max_per_user=10, max_per_lecture=10)
+    assert mongo_db[Collections.ANNOTATION_QUOTAS].count_documents({"user_id": u_del["user_id"]}) == 2
+    repos.users.delete_cascade(u_del["user_id"], u_del.get("_id"))
+    assert mongo_db[Collections.ANNOTATION_QUOTAS].count_documents({"user_id": u_del["user_id"]}) == 0
+
+
+def test_mongo_pending_account_deletion_recovery_stages(mongo_db, monkeypatch):
+    """
+    Pass 2 Phase 2 real MongoDB test:
+    Simulates crashes after tombstoning, session revocation, private-data cleanup,
+    and comment cleanup, verifies login remains blocked while deletion_pending,
+    and verifies recover_pending_deletions completes cleanup idempotently.
+    """
+    from scripts.recover_pending_deletions import recover_pending_deletions
+
+    repos = build_mongo_repositories(mongo_db)
+    batch = {"batch_year": 2025, "year_of_study": 2, "max_allowed_term": 8}
+
+    # Helper user to reply to parent comments so anonymization path is exercised
+    replier = repos.users.upsert_on_login(
+        sub=f"rep_rec_{uuid.uuid4().hex[:8]}",
+        email=f"rep_{uuid.uuid4().hex[:6]}.25bcs10@sst.scaler.com",
+        display_name="Replier",
+        avatar_url=None,
+        batch_info=batch,
+        is_special=False,
+    )
+
+    stages = [
+        ("sessions", Collections.SESSIONS, "delete_many"),
+        ("bookmarks", Collections.BOOKMARKS, "delete_many"),
+        ("comments_vote_scrub", Collections.COMMENTS, "update_many"),
+        ("user_delete", Collections.USERS, "delete_one"),
+    ]
+
+    for stage_name, col_name, method_name in stages:
+        sub = f"pend_{stage_name}_{uuid.uuid4().hex[:6]}"
+        email = f"pend_{stage_name}_{uuid.uuid4().hex[:4]}.25bcs10@sst.scaler.com"
+        u = repos.users.upsert_on_login(sub, email, f"Pending {stage_name}", None, batch, False)
+        uid = u["user_id"]
+
+        repos.users.create_session(uid, f"sess_{stage_name}_{uuid.uuid4().hex[:6]}", datetime.now(timezone.utc) + timedelta(days=1))
+        repos.bookmarks.add(uid, "cn-t5-l01")
+        repos.annotations.create(
+            uid,
+            {
+                "lecture_id": "cn-t5-l01",
+                "section_id": "s1",
+                "block_id": "b1",
+                "selected_text": "text",
+                "start_offset": 0,
+                "end_offset": 4,
+            },
+        )
+        parent = repos.comments.create("cn-t5-l01", uid, "Parent comment", None, "published", [])
+        leaf = repos.comments.create("cn-t5-l01", uid, "Leaf comment", None, "published", [])
+        repos.comments.create("cn-t5-l01", replier["user_id"], "Child reply", parent["id"], "published", [])
+
+        target_col = mongo_db[col_name]
+        orig_method = getattr(target_col, method_name)
+
+        def _fail_once(*args, _stage=stage_name, **kwargs):
+            raise RuntimeError(f"Simulated crash at {_stage}")
+
+        monkeypatch.setattr(target_col, method_name, _fail_once)
+        with pytest.raises(RuntimeError, match=f"Simulated crash at {stage_name}"):
+            repos.users.delete_cascade(uid, u.get("_id"))
+        monkeypatch.setattr(target_col, method_name, orig_method)
+
+        # User is tombstoned and cannot reactivate via re-login
+        with pytest.raises(ValueError, match="deletion is in progress"):
+            repos.users.upsert_on_login(sub, email, f"Pending {stage_name}", None, batch, False)
+
+        # Dry-run lists the pending user without deleting it
+        dry = recover_pending_deletions(repos, confirm=False, limit=50)
+        assert dry["dry_run"] is True
+        assert dry["found"] >= 1
+        assert repos.users.get_by_id(uid) is not None
+
+        # Confirm recovery completes deletion
+        applied = recover_pending_deletions(repos, confirm=True, limit=50)
+        assert applied["dry_run"] is False
+        assert uid in applied["recovered_ids"]
+        assert applied["failed"] == 0
+
+        assert repos.users.get_by_id(uid) is None
+        assert mongo_db[Collections.SESSIONS].count_documents({"user_id": uid}) == 0
+        assert mongo_db[Collections.BOOKMARKS].count_documents({"user_id": uid}) == 0
+        assert mongo_db[Collections.ANNOTATIONS].count_documents({"user_id": uid}) == 0
+        assert mongo_db[Collections.ANNOTATION_QUOTAS].count_documents({"user_id": uid}) == 0
+        assert repos.comments.get_by_id(leaf["id"]) is None
+        anon_parent = repos.comments.get_by_id(parent["id"])
+        assert anon_parent is not None and anon_parent["user_id"] == "[deleted]"
+
+        # Second run is idempotent
+        second = recover_pending_deletions(repos, confirm=True, limit=50)
+        assert second["recovered"] == 0
+
+
+def test_mongo_concurrent_lecture_publish_and_rollback(mongo_db, monkeypatch):
+    """
+    Pass 2 Phase 3 real MongoDB test:
+    - Independent repository instances publishing versions concurrently via CAS
+      preserve all versions without lost updates.
+    - Idempotent re-publish succeeds; conflicting checksum raises ValueError.
+    - Concurrent rollback and publish preserve version history and consistency.
+    - CAS retry exhaustion raises RuntimeError.
+    """
+    note_id = f"conc-lec-{uuid.uuid4().hex[:8]}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    def _ver_entry(ver: int, checksum: str) -> dict:
+        return {
+            "version": ver,
+            "checksum": checksum,
+            "storage_prefix": f"lectures/{note_id}/versions/{ver}",
+            "entry_file": "index.html",
+            "bridge_protocol_version": 1,
+            "status": "published",
+            "created_at": now_iso,
+            "created_by": f"pub-v{ver}",
+        }
+
+    # 1. Concurrent publish of v1, v2, v3 from independent repo instances
+    barrier = threading.Barrier(3)
+
+    def _pub_worker(ver: int):
+        independent_repos = build_mongo_repositories(mongo_db)
+        barrier.wait()
+        return independent_repos.notes.publish_html_package_version(
+            note_id,
+            term="Term 5",
+            term_number=5,
+            subject_code="CN",
+            topic_title="Concurrent Lecture",
+            version_entry=_ver_entry(ver, f"chk_{ver}_{'a' * 56}"),
+            now_iso=now_iso,
+            actor=f"actor-{ver}",
+        )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pub_results = list(pool.map(_pub_worker, [1, 2, 3]))
+
+    assert len(pub_results) == 3
+    repos = build_mongo_repositories(mongo_db)
+    stored = repos.notes.get_by_id(note_id)
+    assert stored is not None
+    pkg = stored["html_package"]
+    versions = sorted(int(v["version"]) for v in pkg["versions"])
+    assert versions == [1, 2, 3]
+    assert int(pkg["revision"]) >= 3
+
+    # 2. Idempotent re-publish succeeds without duplicating version entry
+    idem = repos.notes.publish_html_package_version(
+        note_id,
+        term="Term 5",
+        term_number=5,
+        subject_code="CN",
+        topic_title="Concurrent Lecture",
+        version_entry=_ver_entry(2, f"chk_2_{'a' * 56}"),
+        now_iso=now_iso,
+        actor="actor-2-retry",
+    )
+    assert len(idem["html_package"]["versions"]) == 3
+
+    # 3. Conflicting checksum for existing version raises ValueError
+    with pytest.raises(ValueError, match="different checksum"):
+        repos.notes.publish_html_package_version(
+            note_id,
+            term="Term 5",
+            term_number=5,
+            subject_code="CN",
+            topic_title="Concurrent Lecture",
+            version_entry=_ver_entry(2, f"chk_bad_{'b' * 56}"),
+            now_iso=now_iso,
+            actor="actor-bad",
+        )
+
+    # 4. Concurrent rollback to v1 and publish of v4
+    rb_barrier = threading.Barrier(2)
+
+    def _rollback_worker():
+        r = build_mongo_repositories(mongo_db)
+        rb_barrier.wait()
+        return r.notes.rollback_html_package_version(note_id, 1, actor="rb-mod", now_iso=now_iso)
+
+    def _pub_v4_worker():
+        r = build_mongo_repositories(mongo_db)
+        rb_barrier.wait()
+        return r.notes.publish_html_package_version(
+            note_id,
+            term="Term 5",
+            term_number=5,
+            subject_code="CN",
+            topic_title="Concurrent Lecture",
+            version_entry=_ver_entry(4, f"chk_4_{'a' * 56}"),
+            now_iso=now_iso,
+            actor="actor-4",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_rb = pool.submit(_rollback_worker)
+        f_p4 = pool.submit(_pub_v4_worker)
+        f_rb.result()
+        f_p4.result()
+
+    after_rb = repos.notes.get_by_id(note_id)
+    assert after_rb is not None
+    assert sorted(int(v["version"]) for v in after_rb["html_package"]["versions"]) == [1, 2, 3, 4]
+    cur_v = int(after_rb["html_package"]["current_version"])
+    assert cur_v in (1, 4)
+    matching_v = next(v for v in after_rb["html_package"]["versions"] if int(v["version"]) == cur_v)
+    assert after_rb["html_package"]["content_checksum"] == matching_v["checksum"]
+
+    # 5. CAS retry exhaustion raises RuntimeError
+    monkeypatch.setattr(repos.notes._col, "find_one_and_update", lambda *a, **kw: None)
+    with pytest.raises(RuntimeError, match="Concurrent publication conflict"):
+        repos.notes.publish_html_package_version(
+            note_id,
+            term="Term 5",
+            term_number=5,
+            subject_code="CN",
+            topic_title="Concurrent Lecture",
+            version_entry=_ver_entry(5, f"chk_5_{'a' * 56}"),
+            now_iso=now_iso,
+            actor="actor-5",
+        )
+
+
+def test_mongo_annotation_cursor_fingerprint_and_pagination(mongo_db):
+    """
+    Pass 2 Phase 5 real MongoDB test:
+    - Keyset pagination returns disjoint pages in order.
+    - Cursor is bound to user_id, sort, and all active filters.
+    """
+    repos = build_mongo_repositories(mongo_db)
+    uid = f"cur_u_{uuid.uuid4().hex[:8]}"
+    other_uid = f"cur_other_{uuid.uuid4().hex[:8]}"
+
+    for idx in range(5):
+        repos.annotations.create(
+            uid,
+            {
+                "lecture_id": "cn-t5-l01" if idx < 3 else "cn-t5-l02",
+                "section_id": "s1",
+                "block_id": f"b{idx}",
+                "selected_text": f"Span {idx}",
+                "start_offset": idx,
+                "end_offset": idx + 3,
+                "color": "yellow" if idx % 2 == 0 else "green",
+                "tags": ["midterm"],
+                "note": "keep" if idx % 2 == 0 else "",
+            },
+        )
+
+    p1, total1, cur1, more1 = repos.annotations.list_for_user_cursor(uid, sort="newest", limit=2)
+    assert total1 == 5
+    assert more1 is True and cur1 is not None
+    p2, total2, cur2, more2 = repos.annotations.list_for_user_cursor(uid, sort="newest", limit=2, cursor=cur1)
+    assert total2 == 5
+    assert more2 is True and cur2 is not None
+    p3, _, cur3, more3 = repos.annotations.list_for_user_cursor(uid, sort="newest", limit=2, cursor=cur2)
+    assert more3 is False and cur3 is None
+    all_ids = [a["id"] for a in [*p1, *p2, *p3]]
+    assert len(all_ids) == 5 and len(set(all_ids)) == 5
+
+    for kwargs in (
+        {"sort": "oldest"},
+        {"lecture_id": "cn-t5-l01"},
+        {"q": "Span"},
+        {"color": "yellow"},
+        {"tag": "midterm"},
+        {"collection_id": "col_fake"},
+        {"status": "anchored"},
+        {"has_note": True},
+    ):
+        with pytest.raises(ValueError, match="does not match"):
+            repos.annotations.list_for_user_cursor(uid, cursor=cur1, **kwargs)
+
+    with pytest.raises(ValueError, match="does not match"):
+        repos.annotations.list_for_user_cursor(other_uid, sort="newest", cursor=cur1)
+
+
+
+
+
+
 
 
 

@@ -28,7 +28,9 @@ jobs:
         with:
           python-version: '3.12'
           cache: 'pip'
-          cache-dependency-path: api/requirements.txt
+          cache-dependency-path: |
+            api/requirements.txt
+            requirements-dev.txt
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v7
@@ -66,42 +68,54 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
-    services:
-      mongodb:
-        image: mongo:7
-        ports:
-          - 27017:27017
-        options: >-
-          --health-cmd "mongosh --eval 'db.adminCommand(\"ping\")'"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+
+      - name: Start MongoDB 7 single-node replica set
+        run: |
+          docker run -d --name mongo-rs -p 27017:27017 mongo:7 mongod --replSet rs0 --bind_ip_all
+          for i in $(seq 1 30); do
+            if docker exec mongo-rs mongosh --quiet --eval "db.adminCommand('ping')" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec mongo-rs mongosh --quiet --eval "rs.initiate({_id: 'rs0', members: [{_id: 0, host: '127.0.0.1:27017'}]})"
+          for i in $(seq 1 30); do
+            if docker exec mongo-rs mongosh --quiet --eval "quit(db.hello().isWritablePrimary ? 0 : 1)" >/dev/null 2>&1; then
+              echo "MongoDB replica set rs0 is primary."
+              break
+            fi
+            sleep 1
+          done
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: 'pip'
-          cache-dependency-path: api/requirements.txt
+          cache-dependency-path: |
+            api/requirements.txt
+            requirements-dev.txt
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r api/requirements.txt
-          pip install pytest httpx
+          pip install -r api/requirements.txt -r requirements-dev.txt
 
       - name: Run real MongoDB repository integration tests
         env:
           RUN_LIVE_DB_TESTS: "1"
-          MONGODB_URI: "mongodb://127.0.0.1:27017"
+          MONGODB_URI: "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true"
           ENVIRONMENT: development
           ALLOW_DEV_MOCK_LOGIN: "true"
         run: |
           pytest tests/integration/test_mongo_integration.py -v
+
+      - name: Stop MongoDB replica set container
+        if: always()
+        run: docker rm -f mongo-rs || true
 
   redis-integration:
     name: Redis 7 Lua & Nonce Integration Tests
@@ -128,7 +142,9 @@ jobs:
         with:
           python-version: '3.12'
           cache: 'pip'
-          cache-dependency-path: api/requirements.txt
+          cache-dependency-path: |
+            api/requirements.txt
+            requirements-dev.txt
 
       - name: Install dependencies
         run: |
@@ -158,7 +174,9 @@ jobs:
         with:
           python-version: '3.12'
           cache: 'pip'
-          cache-dependency-path: api/requirements.txt
+          cache-dependency-path: |
+            api/requirements.txt
+            requirements-dev.txt
 
       - name: Install backend dependencies
         run: |

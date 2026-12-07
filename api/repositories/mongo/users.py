@@ -185,6 +185,7 @@ class _MongoUsersRepo:
         self._db[Collections.NOTIFICATIONS].delete_many({"user_id": user_id})
         self._db[Collections.ANNOTATIONS].delete_many({"user_id": user_id})
         self._db[Collections.ANNOTATION_COLLECTIONS].delete_many({"user_id": user_id})
+        self._db[Collections.ANNOTATION_QUOTAS].delete_many({"user_id": user_id})
 
         comments_col.update_many(
             {
@@ -283,6 +284,18 @@ class _MongoUsersRepo:
             )
 
         self._col.delete_one(user_query)
+
+    def list_pending_deletions(self, limit: int = 50) -> list[dict]:
+        safe_limit = max(1, min(int(limit), 500))
+        cursor = (
+            self._col.find(
+                {"status": "deletion_pending"},
+                {"_id": 1, "status": 1, "deletion_started_at": 1, "updated_at": 1},
+            )
+            .sort([("deletion_started_at", 1), ("_id", 1)])
+            .limit(safe_limit)
+        )
+        return [self._normalize(doc) for doc in cursor if doc]  # type: ignore[misc]
 
     def create_session(self, user_id: str, refresh_hash: str, expires_at: datetime) -> None:
         now_utc = datetime.now(timezone.utc)

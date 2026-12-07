@@ -8,6 +8,7 @@ class Collections:
     COMMENTS = "comments"
     ANNOTATIONS = "annotations"
     ANNOTATION_COLLECTIONS = "annotation_collections"
+    ANNOTATION_QUOTAS = "annotation_quotas"
     QUIZ_ATTEMPTS = "quiz_attempts"
     NOTES = "notes"
     NOTIFICATIONS = "notifications"
