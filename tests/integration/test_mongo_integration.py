@@ -1323,7 +1323,7 @@ def test_mongo_annotation_cursor_fingerprint_and_pagination(mongo_db):
     assert total1 == 5
     assert more1 is True and cur1 is not None
     p2, total2, cur2, more2 = repos.annotations.list_for_user_cursor(uid, sort="newest", limit=2, cursor=cur1)
-    assert total2 == 5
+    assert total2 is None
     assert more2 is True and cur2 is not None
     p3, _, cur3, more3 = repos.annotations.list_for_user_cursor(uid, sort="newest", limit=2, cursor=cur2)
     assert more3 is False and cur3 is None
