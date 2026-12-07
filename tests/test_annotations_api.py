@@ -245,3 +245,49 @@ def test_annotation_cursor_fingerprint_rejects_mismatched_filters():
     assert client.delete("/api/users/me", headers={"x-csrf-token": csrf_a}).status_code == 204
     assert client_b.delete("/api/users/me", headers={"x-csrf-token": csrf_b}).status_code == 204
 
+
+def test_annotation_offset_invariants_at_api_boundary():
+    client = TestClient(app)
+    csrf, _ = _login(client, f"offs.{uuid.uuid4().hex[:6]}.25bcs305@sst.scaler.com")
+
+    base_payload = {
+        "lecture_id": "cn-t5-l06",
+        "section_id": "sec-1",
+        "block_id": "blk-1",
+        "selected_text": "offset check",
+    }
+
+    # Invalid: end_offset < start_offset -> 422
+    bad_order = client.post(
+        "/api/annotations",
+        json={**base_payload, "start_offset": 10, "end_offset": 4},
+        headers={"x-csrf-token": csrf},
+    )
+    assert bad_order.status_code == 422
+
+    # Invalid: negative offsets -> 422
+    bad_neg = client.post(
+        "/api/annotations",
+        json={**base_payload, "start_offset": -1, "end_offset": 5},
+        headers={"x-csrf-token": csrf},
+    )
+    assert bad_neg.status_code == 422
+
+    # Valid: end_offset == start_offset -> 201
+    eq_res = client.post(
+        "/api/annotations",
+        json={**base_payload, "start_offset": 5, "end_offset": 5},
+        headers={"x-csrf-token": csrf},
+    )
+    assert eq_res.status_code == 201
+
+    # Valid: end_offset > start_offset -> 201
+    gt_res = client.post(
+        "/api/annotations",
+        json={**base_payload, "start_offset": 5, "end_offset": 17},
+        headers={"x-csrf-token": csrf},
+    )
+    assert gt_res.status_code == 201
+
+    assert client.delete("/api/users/me", headers={"x-csrf-token": csrf}).status_code == 204
+

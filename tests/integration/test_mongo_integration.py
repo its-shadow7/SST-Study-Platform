@@ -1547,6 +1547,10 @@ def test_mongo_annotation_pagination_explain_total_skip_and_concurrency(mongo_db
         assert "COLLSCAN" not in names, f"Unexpected COLLSCAN for {q_filter}: {wp}"
         assert "SORT" not in names, f"Unexpected in-memory SORT for {q_filter}: {wp}"
         assert "IXSCAN" in names, f"Expected IXSCAN for {q_filter}: {wp}"
+        exec_stats = exp.get("executionStats", {})
+        if "$and" not in q_filter and "totalDocsExamined" in exec_stats:
+            # Equality+sort queries must examine only matching docs for uid, never the 10 noise docs
+            assert exec_stats["totalDocsExamined"] <= 8
 
     # 3. Cursor stability under concurrent insert (newer item) and delete (tail of page 1)
     page1, _, cursor_1, _ = repos.annotations.list_for_user_cursor(uid, sort="newest", limit=3)
@@ -1575,6 +1579,176 @@ def test_mongo_annotation_pagination_explain_total_skip_and_concurrency(mongo_db
     assert newest_inserted["id"] not in seen_after_cursor
     assert set(p1_ids).isdisjoint(set(seen_after_cursor))
     assert len(seen_after_cursor) == 5 and len(set(seen_after_cursor)) == 5
+
+
+def test_mongo_concurrent_publish_previous_version_and_first_activation_rollback(mongo_db, monkeypatch):
+    """
+    Real MongoDB integration test for Pass 3 Sections 1 & 2:
+    - When a concurrent publisher activates v3 between Publisher A's initial read (v2)
+      and Publisher A's winning CAS for v4, return_transition=True reports previous_version=3.
+    - Compensating rollback restores v3 (not v2), and refuses if a third publisher advances revision.
+    - First HTML-package activation rollback restores legacy_json or demotes brand-new notes to draft.
+    """
+    repos = build_mongo_repositories(mongo_db)
+    note_id = f"race-prev-{uuid.uuid4().hex[:8]}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    def _entry(ver: int) -> dict:
+        return {
+            "version": ver,
+            "checksum": f"chk_{ver}_{'d' * 56}",
+            "storage_prefix": f"lectures/{note_id}/versions/{ver}",
+            "entry_file": "index.html",
+            "bridge_protocol_version": 1,
+            "status": "published",
+            "created_at": now_iso,
+            "created_by": f"pub-v{ver}",
+        }
+
+    # 1. Start with v1, then v2 active
+    for ver in (1, 2):
+        repos.notes.publish_html_package_version(
+            note_id,
+            term="Term 5",
+            term_number=5,
+            subject_code="CN",
+            topic_title="Race Prev Version",
+            version_entry=_entry(ver),
+            now_iso=now_iso,
+            actor="setup",
+        )
+
+    # 2. Inject Publisher B activating v3 right before Publisher A's first CAS attempt for v4
+    orig_find_one_and_update = repos.notes._col.find_one_and_update
+    injected = {"done": False}
+    other_repo = build_mongo_repositories(mongo_db)
+
+    def _race_once(*args, **kwargs):
+        if not injected["done"]:
+            injected["done"] = True
+            other_repo.notes.publish_html_package_version(
+                note_id,
+                term="Term 5",
+                term_number=5,
+                subject_code="CN",
+                topic_title="Race Prev Version",
+                version_entry=_entry(3),
+                now_iso=now_iso,
+                actor="publisher-b",
+            )
+        return orig_find_one_and_update(*args, **kwargs)
+
+    monkeypatch.setattr(repos.notes._col, "find_one_and_update", _race_once)
+    saved_v4, transition = repos.notes.publish_html_package_version(
+        note_id,
+        term="Term 5",
+        term_number=5,
+        subject_code="CN",
+        topic_title="Race Prev Version",
+        version_entry=_entry(4),
+        now_iso=now_iso,
+        actor="publisher-a",
+        return_transition=True,
+    )
+    monkeypatch.setattr(repos.notes._col, "find_one_and_update", orig_find_one_and_update)
+
+    assert injected["done"] is True
+    assert saved_v4["html_package"]["current_version"] == 4
+    assert transition["previous_version"] == 3
+    act_rev = int(saved_v4["html_package"]["revision"])
+
+    # 3. Rollback restores v3 (not stale v2)
+    rb_doc = repos.notes.rollback_html_package_version(
+        note_id,
+        int(transition["previous_version"]),
+        actor="smoke-rb",
+        now_iso=now_iso,
+        expected_revision=act_rev,
+    )
+    assert rb_doc["html_package"]["current_version"] == 3
+
+    # 4. Third publisher changes revision -> CAS rollback using stale revision is refused
+    with pytest.raises(RuntimeError, match="Concurrent modification detected"):
+        repos.notes.rollback_html_package_version(
+            note_id, 2, actor="stale-rb", now_iso=now_iso, expected_revision=act_rev
+        )
+
+    # 5. First HTML-package activation rollback (legacy_json restore + brand-new draft demotion + CAS refusal)
+    leg_id = f"first-leg-{uuid.uuid4().hex[:8]}"
+    repos.notes.create(
+        {
+            "note_id": leg_id,
+            "schema_version": 1,
+            "term": "Term 5",
+            "term_number": 5,
+            "subject_code": "CN",
+            "topic_title": "Legacy Mongo Note",
+            "summary": "Keep legacy summary",
+            "sections": [{"section_id": "s1", "heading": "H1", "body": "B1"}],
+            "approval_status": "approved",
+            "content_format": "legacy_json",
+        }
+    )
+    leg_saved, leg_trans = repos.notes.publish_html_package_version(
+        leg_id,
+        term="Term 5",
+        term_number=5,
+        subject_code="CN",
+        topic_title="Legacy Mongo Note",
+        version_entry={**_entry(1), "storage_prefix": f"lectures/{leg_id}/versions/1"},
+        now_iso=now_iso,
+        actor="pub",
+        return_transition=True,
+    )
+    assert leg_trans["note_existed"] is True and leg_trans["had_html_package"] is False
+    leg_restored = repos.notes.deactivate_first_html_package(
+        leg_id,
+        expected_revision=int(leg_saved["html_package"]["revision"]),
+        previous_content_format=leg_trans["previous_content_format"],
+        previous_schema_version=leg_trans["previous_schema_version"],
+        note_existed=leg_trans["note_existed"],
+        actor="rb",
+        now_iso=now_iso,
+    )
+    assert leg_restored["content_format"] == "legacy_json"
+    assert "html_package" not in leg_restored
+    assert leg_restored["summary"] == "Keep legacy summary"
+
+    brand_id = f"first-new-{uuid.uuid4().hex[:8]}"
+    new_saved, new_trans = repos.notes.publish_html_package_version(
+        brand_id,
+        term="Term 5",
+        term_number=5,
+        subject_code="CN",
+        topic_title="Brand New Mongo Note",
+        version_entry={**_entry(1), "storage_prefix": f"lectures/{brand_id}/versions/1"},
+        now_iso=now_iso,
+        actor="pub",
+        return_transition=True,
+    )
+    assert new_trans["note_existed"] is False
+    # Concurrent v2 blocks first-activation deactivation
+    repos.notes.publish_html_package_version(
+        brand_id,
+        term="Term 5",
+        term_number=5,
+        subject_code="CN",
+        topic_title="Brand New Mongo Note",
+        version_entry={**_entry(2), "storage_prefix": f"lectures/{brand_id}/versions/2"},
+        now_iso=now_iso,
+        actor="other",
+    )
+    with pytest.raises(RuntimeError, match="Concurrent modification detected"):
+        repos.notes.deactivate_first_html_package(
+            brand_id,
+            expected_revision=int(new_saved["html_package"]["revision"]),
+            previous_content_format=None,
+            previous_schema_version=None,
+            note_existed=False,
+            actor="rb",
+            now_iso=now_iso,
+        )
+
 
 
 

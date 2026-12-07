@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import List, Literal, Optional
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 HighlightColor = Literal["yellow", "blue", "green", "pink"]
 AnnotationStatus = Literal["anchored", "detached"]
@@ -53,6 +53,12 @@ class CreateAnnotationRequest(BaseModel):
                 seen.add(tag)
                 cleaned.append(tag)
         return cleaned
+
+    @model_validator(mode="after")
+    def validate_offsets(self) -> "CreateAnnotationRequest":
+        if self.end_offset < self.start_offset:
+            raise ValueError("end_offset must be greater than or equal to start_offset.")
+        return self
 
 
 class UpdateAnnotationRequest(BaseModel):
