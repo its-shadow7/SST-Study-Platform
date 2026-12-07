@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import random
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -37,13 +39,14 @@ class _MongoAnnotationsRepo:
         return out
 
     def _run_in_transaction(self, fn):
-        for attempt in range(5):
+        for attempt in range(15):
             try:
                 with self._db.client.start_session() as session:
                     return session.with_transaction(fn)
             except _QuotaInitRace:
-                if attempt == 4:
+                if attempt == 14:
                     raise RuntimeError("Concurrent quota initialization conflict; please retry.")
+                time.sleep(random.uniform(0.005, 0.02))
                 continue
             except (OperationFailure, ConfigurationError) as exc:
                 msg = str(exc).lower()

@@ -1117,16 +1117,21 @@ def test_mongo_pending_account_deletion_recovery_stages(mongo_db, monkeypatch):
         leaf = repos.comments.create("cn-t5-l01", uid, "Leaf comment", None, "published", [])
         repos.comments.create("cn-t5-l01", replier["user_id"], "Child reply", parent["id"], "published", [])
 
-        target_col = mongo_db[col_name]
-        orig_method = getattr(target_col, method_name)
+        from pymongo.collection import Collection
 
-        def _fail_once(*args, _stage=stage_name, **kwargs):
-            raise RuntimeError(f"Simulated crash at {_stage}")
+        orig_method = getattr(Collection, method_name)
 
-        monkeypatch.setattr(target_col, method_name, _fail_once)
-        with pytest.raises(RuntimeError, match=f"Simulated crash at {stage_name}"):
-            repos.users.delete_cascade(uid, u.get("_id"))
-        monkeypatch.setattr(target_col, method_name, orig_method)
+        def _fail_once(self_col, *args, _col=col_name, _stage=stage_name, _orig=orig_method, **kwargs):
+            if self_col.name == _col:
+                raise RuntimeError(f"Simulated crash at {_stage}")
+            return _orig(self_col, *args, **kwargs)
+
+        monkeypatch.setattr(Collection, method_name, _fail_once)
+        try:
+            with pytest.raises(RuntimeError, match=f"Simulated crash at {stage_name}"):
+                repos.users.delete_cascade(uid, u.get("_id"))
+        finally:
+            monkeypatch.setattr(Collection, method_name, orig_method)
 
         # User is tombstoned and cannot reactivate via re-login
         with pytest.raises(ValueError, match="deletion is in progress"):
