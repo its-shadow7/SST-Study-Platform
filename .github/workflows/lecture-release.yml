@@ -80,14 +80,27 @@ jobs:
           fi
           echo "RELEASE_ACTOR=${GITHUB_ACTOR}" >> "$GITHUB_ENV"
           echo "PUBLIC_TOOL_COMMIT=${GITHUB_SHA}" >> "$GITHUB_ENV"
+          echo "BUILD_PERSIST_STATUS=pending" >> "$GITHUB_ENV"
+          echo "WORKER_DEPLOY_STATUS=not_run" >> "$GITHUB_ENV"
+          echo "ACTIVATION_STATUS=not_run" >> "$GITHUB_ENV"
+          echo "SMOKE_STATUS_LABEL=not_run" >> "$GITHUB_ENV"
+          echo "ROLLBACK_ATTEMPTED=false" >> "$GITHUB_ENV"
+          echo "ROLLBACK_SUCCEEDED=false" >> "$GITHUB_ENV"
 
-      - name: Check out private lecture content repository
+      - name: Check out private lecture content repository (without persisted credentials)
         uses: actions/checkout@v7
         with:
           repository: ${{ secrets.PRIVATE_LECTURES_REPO }}
           token: ${{ secrets.PRIVATE_LECTURES_WRITE_TOKEN || secrets.PRIVATE_LECTURES_TOKEN }}
           path: .private-content
-          persist-credentials: true
+          persist-credentials: false
+
+      - name: Verify private repository git config holds no persisted token
+        run: |
+          if git -C .private-content config --local --list | grep -iEq 'extraheader|password|token'; then
+            echo "::error::Private repository git config unexpectedly contains credential material."
+            exit 1
+          fi
 
       - name: Mount private lecture sources and published history locally
         env:
@@ -131,8 +144,16 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           PRIVATE_LECTURES_REPO: ${{ secrets.PRIVATE_LECTURES_REPO }}
         run: |
-          node scripts/lectures/cli.mjs validate --id "$LECTURE_ID"
-          node scripts/lectures/cli.mjs build --id "$LECTURE_ID"
+          if ! node scripts/lectures/cli.mjs validate --id "$LECTURE_ID"; then
+            echo "BUILD_PERSIST_STATUS=failed" >> "$GITHUB_ENV"
+            echo "FAILURE_REASON=Lecture source validation failed" >> "$GITHUB_ENV"
+            exit 1
+          fi
+          if ! node scripts/lectures/cli.mjs build --id "$LECTURE_ID"; then
+            echo "BUILD_PERSIST_STATUS=failed" >> "$GITHUB_ENV"
+            echo "FAILURE_REASON=Lecture Vite build failed" >> "$GITHUB_ENV"
+            exit 1
+          fi
           if [ "$DRY_RUN" = "true" ]; then
             TMP_PUB="$(mktemp -d)"
             cp -R content/published/. "$TMP_PUB/" || true
@@ -140,17 +161,24 @@ jobs:
             node scripts/lectures/cli.mjs verify-published --published-dir "$TMP_PUB"
             node scripts/lectures/cli.mjs worker-assets --published-dir "$TMP_PUB" --min-lectures 1
             rm -rf "$TMP_PUB"
+            echo "BUILD_PERSIST_STATUS=dry_run_ok" >> "$GITHUB_ENV"
           else
             node scripts/lectures/cli.mjs release --id "$LECTURE_ID" --source-commit "$PRIVATE_CONTENT_REV" --source-repo "$PRIVATE_LECTURES_REPO" --actor "$RELEASE_ACTOR"
             node scripts/lectures/cli.mjs verify-published
           fi
 
-      - name: 3. Persist immutable release history to private content repository
+      - name: 3. Persist immutable release history to private content repository (temporary GIT_ASKPASS)
         if: ${{ !inputs.dry_run }}
         env:
           LECTURE_ID: ${{ inputs.lecture_id }}
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_LECTURES_WRITE_TOKEN || secrets.PRIVATE_LECTURES_TOKEN }}
         run: |
-          node scripts/lectures/persist_release.mjs --repo-dir .private-content --id "$LECTURE_ID" --actor "$RELEASE_ACTOR"
+          if ! node scripts/lectures/persist_release.mjs --repo-dir .private-content --id "$LECTURE_ID" --actor "$RELEASE_ACTOR"; then
+            echo "BUILD_PERSIST_STATUS=persist_failed" >> "$GITHUB_ENV"
+            echo "FAILURE_REASON=Failed to persist immutable release to private repository" >> "$GITHUB_ENV"
+            exit 1
+          fi
+          echo "BUILD_PERSIST_STATUS=succeeded" >> "$GITHUB_ENV"
 
       - name: 4. Assemble Worker assets and deploy Cloudflare Worker
         if: ${{ !inputs.dry_run }}
@@ -161,15 +189,21 @@ jobs:
           node scripts/lectures/cli.mjs worker-assets --min-lectures 1
           cd infra/cloudflare-worker
           npm ci
+          set +e
           DEPLOY_OUT="$(npx wrangler deploy 2>&1)"
+          DEPLOY_CODE=$?
+          set -e
           echo "$DEPLOY_OUT"
-          DEPLOY_ID="$(echo "$DEPLOY_OUT" | grep -Eo 'Current Version ID: [a-zA-Z0-9-]+' | awk '{print $4}' | tail -n1 || true)"
-          if [ -z "$DEPLOY_ID" ]; then
-            DEPLOY_ID="wrangler-deployed-$(date -u +%Y%m%dT%H%M%SZ)"
+          if [ "$DEPLOY_CODE" -ne 0 ]; then
+            echo "WORKER_DEPLOY_STATUS=failed" >> "$GITHUB_ENV"
+            echo "FAILURE_REASON=Cloudflare Worker deployment failed" >> "$GITHUB_ENV"
+            exit 1
           fi
+          DEPLOY_ID="$(echo "$DEPLOY_OUT" | grep -Eo 'Current Version ID: [a-zA-Z0-9-]+' | awk '{print $4}' | tail -n1 || true)"
+          echo "WORKER_DEPLOY_STATUS=succeeded" >> "$GITHUB_ENV"
           echo "WORKER_DEPLOYMENT_ID=$DEPLOY_ID" >> "$GITHUB_ENV"
 
-      - name: 5. Verify live Worker manifest against expected bundle checksum
+      - name: 5. Verify live Worker manifest and all bundle assets
         if: ${{ !inputs.dry_run }}
         env:
           LECTURE_ID: ${{ inputs.lecture_id }}
@@ -181,14 +215,20 @@ jobs:
           if [ -n "$TARGET_VERSION" ]; then
             ARGS="$ARGS --version $TARGET_VERSION"
           fi
-          python scripts/publish_lecture.py $ARGS
+          if ! python scripts/publish_lecture.py $ARGS; then
+            echo "FAILURE_REASON=Live Worker manifest or asset verification failed" >> "$GITHUB_ENV"
+            exit 1
+          fi
 
       - name: 6. Run pre-activation production health and readiness checks
         if: ${{ !inputs.dry_run }}
         env:
           SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL }}
         run: |
-          python scripts/smoke_prod.py --health-only
+          if ! python scripts/smoke_prod.py --health-only; then
+            echo "FAILURE_REASON=Pre-activation health/readiness check failed" >> "$GITHUB_ENV"
+            exit 1
+          fi
 
       - name: 7. Activate lecture version in MongoDB (CAS-safe)
         if: ${{ !inputs.dry_run }}
@@ -206,13 +246,18 @@ jobs:
           if [ -n "$TARGET_VERSION" ]; then
             ARGS="$ARGS --version $TARGET_VERSION"
           fi
-          python scripts/publish_lecture.py $ARGS
+          if ! python scripts/publish_lecture.py $ARGS; then
+            echo "ACTIVATION_STATUS=failed" >> "$GITHUB_ENV"
+            echo "FAILURE_REASON=MongoDB CAS activation failed" >> "$GITHUB_ENV"
+            exit 1
+          fi
           ACT_VER="$(python -c "import json; print(json.load(open('$RUNNER_TEMP/activation.json'))['version'])")"
           ACT_CHK="$(python -c "import json; print(json.load(open('$RUNNER_TEMP/activation.json'))['bundle_checksum'])")"
+          echo "ACTIVATION_STATUS=succeeded" >> "$GITHUB_ENV"
           echo "ACTIVATED_VERSION=$ACT_VER" >> "$GITHUB_ENV"
           echo "ACTIVATED_CHECKSUM=$ACT_CHK" >> "$GITHUB_ENV"
 
-      - name: 8. Run authenticated read-only smoke check (with compensating CAS rollback on failure)
+      - name: 8. Run authenticated read-only smoke check (with CAS compensating rollback on failure)
         if: ${{ !inputs.dry_run }}
         env:
           LECTURE_ID: ${{ inputs.lecture_id }}
@@ -228,48 +273,103 @@ jobs:
         run: |
           set +e
           python scripts/smoke_prod.py --require-auth
-          SMOKE_STATUS=$?
+          SMOKE_CODE=$?
           set -e
-          if [ "$SMOKE_STATUS" -ne 0 ]; then
-            echo "::error::Post-activation authenticated smoke check failed (exit $SMOKE_STATUS); attempting compensating CAS rollback."
-            PREV_VER="$(python -c "import json; d=json.load(open('$RUNNER_TEMP/activation.json')); print('' if d.get('previous_version') is None else d['previous_version'])")"
-            ACT_REV="$(python -c "import json; d=json.load(open('$RUNNER_TEMP/activation.json')); print(d['activated_revision'])")"
-            if [ -n "$PREV_VER" ]; then
-              python scripts/publish_lecture.py --id "$LECTURE_ID" --rollback-to "$PREV_VER" --expected-revision "$ACT_REV" --actor "$RELEASE_ACTOR" --reason "Automatic compensating rollback after post-activation smoke check failure"
-              echo "ROLLBACK_PERFORMED=true" >> "$GITHUB_ENV"
-            else
-              echo "::warning::No previous HTML package version existed for '$LECTURE_ID'; manual intervention required."
-            fi
-            exit 1
+          if [ "$SMOKE_CODE" -eq 0 ]; then
+            echo "SMOKE_STATUS_LABEL=passed" >> "$GITHUB_ENV"
+            exit 0
           fi
 
-      - name: 9. Write final non-secret release record
+          echo "SMOKE_STATUS_LABEL=failed" >> "$GITHUB_ENV"
+          echo "ROLLBACK_ATTEMPTED=true" >> "$GITHUB_ENV"
+          echo "::error::Post-activation authenticated smoke check failed (exit $SMOKE_CODE); attempting CAS compensating rollback."
+          set +e
+          RB_OUT="$(python scripts/publish_lecture.py --id "$LECTURE_ID" --rollback-from-activation "$RUNNER_TEMP/activation.json" --actor "$RELEASE_ACTOR" --reason "Automatic compensating rollback after post-activation smoke failure" 2>&1)"
+          RB_CODE=$?
+          set -e
+          echo "$RB_OUT"
+          if [ "$RB_CODE" -eq 0 ]; then
+            echo "ROLLBACK_SUCCEEDED=true" >> "$GITHUB_ENV"
+            echo "FAILURE_REASON=Post-activation smoke check failed; compensating CAS rollback succeeded" >> "$GITHUB_ENV"
+          else
+            echo "ROLLBACK_SUCCEEDED=false" >> "$GITHUB_ENV"
+            echo "ROLLBACK_ERROR=Compensating CAS rollback failed (exit $RB_CODE)" >> "$GITHUB_ENV"
+            echo "FAILURE_REASON=Post-activation smoke check failed and compensating CAS rollback failed" >> "$GITHUB_ENV"
+          fi
+          exit 1
+
+      - name: 9. Write final provenance record and persist to private repository
         if: ${{ always() }}
         env:
           LECTURE_ID: ${{ inputs.lecture_id }}
+          DRY_RUN: ${{ inputs.dry_run }}
           RELEASE_NOTE: ${{ inputs.release_note }}
           PRIVATE_LECTURES_REPO: ${{ secrets.PRIVATE_LECTURES_REPO }}
-          ROLLBACK_PERFORMED: ${{ env.ROLLBACK_PERFORMED || 'false' }}
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_LECTURES_WRITE_TOKEN || secrets.PRIVATE_LECTURES_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
         run: |
-          if [ -f "content/published/index.json" ]; then
-            EXTRA=""
-            if [ "$ROLLBACK_PERFORMED" = "true" ]; then
-              EXTRA="--rollback-performed"
-            fi
-            python scripts/lectures/write_release_record.py \
-              --published-index content/published/index.json \
-              --lecture-id "$LECTURE_ID" \
-              --out "$RUNNER_TEMP/release-record.json" \
-              --private-repo "$PRIVATE_LECTURES_REPO" \
-              --public-commit "$PUBLIC_TOOL_COMMIT" \
-              --actor "$RELEASE_ACTOR" \
-              --release-note "$RELEASE_NOTE" \
-              --worker-deployment-id "${WORKER_DEPLOYMENT_ID:-}" \
-              --activation-json "$RUNNER_TEMP/activation.json" \
-              $EXTRA
+          if [ ! -f "content/published/index.json" ]; then
+            exit 0
+          fi
+          RB_FLAGS=""
+          if [ "$ROLLBACK_ATTEMPTED" = "true" ]; then RB_FLAGS="$RB_FLAGS --rollback-attempted"; fi
+          if [ "$ROLLBACK_SUCCEEDED" = "true" ]; then RB_FLAGS="$RB_FLAGS --rollback-succeeded"; fi
+
+          REL_DEST="releases/${LECTURE_ID}/run-${RUN_ID}.json"
+          DURABLE_STATUS="skipped_dry_run"
+          DURABLE_PATH=""
+          if [ "$DRY_RUN" != "true" ]; then
+            DURABLE_STATUS="persisted"
+            DURABLE_PATH="$REL_DEST"
           fi
 
-      - name: Upload final release record artifact (non-secret provenance only)
+          python scripts/lectures/write_release_record.py \
+            --published-index content/published/index.json \
+            --lecture-id "$LECTURE_ID" \
+            --out "$RUNNER_TEMP/release-record.json" \
+            --private-repo "$PRIVATE_LECTURES_REPO" \
+            --public-commit "$PUBLIC_TOOL_COMMIT" \
+            --actor "$RELEASE_ACTOR" \
+            --release-note "$RELEASE_NOTE" \
+            --build-persist-status "$BUILD_PERSIST_STATUS" \
+            --worker-deploy-status "$WORKER_DEPLOY_STATUS" \
+            --worker-deployment-id "${WORKER_DEPLOYMENT_ID:-}" \
+            --activation-status "$ACTIVATION_STATUS" \
+            --activation-json "$RUNNER_TEMP/activation.json" \
+            --smoke-check-status "$SMOKE_STATUS_LABEL" \
+            --rollback-error "${ROLLBACK_ERROR:-}" \
+            --failure-reason "${FAILURE_REASON:-}" \
+            --durable-persistence-status "$DURABLE_STATUS" \
+            --durable-persistence-path "$DURABLE_PATH" \
+            $RB_FLAGS
+
+          if [ "$DRY_RUN" != "true" ]; then
+            if ! node scripts/lectures/persist_release.mjs --repo-dir .private-content --id "$LECTURE_ID" --actor "$RELEASE_ACTOR" --record-only --record-file "$RUNNER_TEMP/release-record.json" --record-dest "$REL_DEST"; then
+              echo "::warning::Failed to durably persist final release record to private repo; updating diagnostic artifact."
+              python scripts/lectures/write_release_record.py \
+                --published-index content/published/index.json \
+                --lecture-id "$LECTURE_ID" \
+                --out "$RUNNER_TEMP/release-record.json" \
+                --private-repo "$PRIVATE_LECTURES_REPO" \
+                --public-commit "$PUBLIC_TOOL_COMMIT" \
+                --actor "$RELEASE_ACTOR" \
+                --release-note "$RELEASE_NOTE" \
+                --build-persist-status "$BUILD_PERSIST_STATUS" \
+                --worker-deploy-status "$WORKER_DEPLOY_STATUS" \
+                --worker-deployment-id "${WORKER_DEPLOYMENT_ID:-}" \
+                --activation-status "$ACTIVATION_STATUS" \
+                --activation-json "$RUNNER_TEMP/activation.json" \
+                --smoke-check-status "$SMOKE_STATUS_LABEL" \
+                --rollback-error "${ROLLBACK_ERROR:-}" \
+                --failure-reason "${FAILURE_REASON:-}" \
+                --durable-persistence-status "failed" \
+                --durable-persistence-path "$REL_DEST" \
+                $RB_FLAGS
+              echo "DURABLE_RECORD_FAILED=true" >> "$GITHUB_ENV"
+            fi
+          fi
+
+      - name: Upload final release record artifact (non-secret provenance fallback)
         if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -277,3 +377,9 @@ jobs:
           path: ${{ runner.temp }}/release-record.json
           if-no-files-found: ignore
           retention-days: 30
+
+      - name: Fail if durable release record persistence failed
+        if: ${{ always() && env.DURABLE_RECORD_FAILED == 'true' }}
+        run: |
+          echo "::error::Durable persistence of release-record.json to private repository failed (see diagnostic artifact)."
+          exit 1

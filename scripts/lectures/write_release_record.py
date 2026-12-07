@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Writes the final, non-secret release provenance record after Worker deployment
-and MongoDB activation (keeping post-deploy IDs separate from embedded bundle files).
+Writes the final, non-secret release provenance record after Worker deployment,
+MongoDB activation, smoke verification, and any compensating rollback.
 """
 
 from __future__ import annotations
@@ -20,9 +20,18 @@ def build_release_record(
     public_tool_commit: Optional[str],
     release_actor: str,
     release_note: Optional[str],
-    worker_deployment_id: Optional[str],
-    activation_data: Optional[Dict[str, Any]],
-    rollback_performed: bool = False,
+    build_and_persist_status: str = "succeeded",
+    worker_deploy_status: str = "not_run",
+    worker_deployment_id: Optional[str] = None,
+    activation_status: str = "not_run",
+    activation_data: Optional[Dict[str, Any]] = None,
+    smoke_check_status: str = "not_run",
+    rollback_attempted: bool = False,
+    rollback_succeeded: bool = False,
+    rollback_error: Optional[str] = None,
+    failure_reason: Optional[str] = None,
+    durable_persistence_status: str = "pending",
+    durable_persistence_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     index_data = json.loads(published_index_path.read_text(encoding="utf-8"))
     entries = (index_data.get("lectures") or {}).get(lecture_id) or []
@@ -36,8 +45,31 @@ def build_release_record(
     )
     entry = next((e for e in entries if int(e.get("version", -1)) == target_version), entries[-1])
 
+    clean_deploy_id = (worker_deployment_id or "").strip() or None
+    prev_version = activation_data.get("previous_version") if activation_data else None
+    had_html_pkg = bool(activation_data.get("had_html_package")) if activation_data else False
+    prev_format = activation_data.get("previous_content_format") if activation_data else None
+    note_existed = bool(activation_data.get("note_existed")) if activation_data else False
+
+    if rollback_attempted and rollback_succeeded:
+        if had_html_pkg and prev_version is not None:
+            final_active_version: Optional[int] = int(prev_version)
+            final_content_format: Optional[str] = "html_package"
+        else:
+            final_active_version = None
+            final_content_format = (prev_format or "legacy_json") if note_existed else "legacy_json"
+        rollback_mode = "version_rollback" if (had_html_pkg and prev_version is not None) else "first_activation_deactivation"
+    elif activation_status == "succeeded" and activation_data:
+        final_active_version = int(activation_data["version"])
+        final_content_format = "html_package"
+        rollback_mode = None
+    else:
+        final_active_version = int(prev_version) if prev_version is not None else None
+        final_content_format = prev_format if activation_data else None
+        rollback_mode = None
+
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "lecture_id": lecture_id,
         "version": int(entry["version"]),
         "bundle_checksum": entry["bundle_checksum"],
@@ -49,17 +81,34 @@ def build_release_record(
         "node_version": entry.get("node_version"),
         "release_actor": release_actor,
         "release_note": (release_note or "").strip() or None,
-        "worker_deployment_id": (worker_deployment_id or "").strip() or None,
+        "build_and_persist_status": build_and_persist_status,
+        "worker_deployment": {
+            "status": worker_deploy_status,
+            "deployment_id": clean_deploy_id,
+            "id_status": "available" if clean_deploy_id else "unavailable",
+        },
         "mongodb_activation": {
-            "status": (
-                "rolled_back"
-                if rollback_performed
-                else ("activated" if activation_data else "not_run")
-            ),
+            "status": activation_status,
+            "activated_version": int(activation_data["version"]) if activation_data and activation_status == "succeeded" else None,
             "activated_at": activation_data.get("activated_at") if activation_data else None,
             "revision": activation_data.get("activated_revision") if activation_data else None,
-            "previous_version": activation_data.get("previous_version") if activation_data else None,
-            "rollback_performed": rollback_performed,
+            "previous_version": prev_version,
+        },
+        "smoke_check": {
+            "status": smoke_check_status,
+        },
+        "rollback": {
+            "attempted": rollback_attempted,
+            "succeeded": rollback_succeeded,
+            "mode": rollback_mode,
+            "error": (rollback_error or "").strip() or None,
+        },
+        "final_known_active_version": final_active_version,
+        "final_known_content_format": final_content_format,
+        "failure_reason": (failure_reason or "").strip() or None,
+        "durable_persistence": {
+            "status": durable_persistence_status,
+            "path": (durable_persistence_path or "").strip() or None,
         },
     }
 
@@ -73,9 +122,18 @@ def main() -> int:
     parser.add_argument("--public-commit", default="")
     parser.add_argument("--actor", required=True)
     parser.add_argument("--release-note", default="")
+    parser.add_argument("--build-persist-status", default="succeeded")
+    parser.add_argument("--worker-deploy-status", default="not_run")
     parser.add_argument("--worker-deployment-id", default="")
+    parser.add_argument("--activation-status", default="not_run")
     parser.add_argument("--activation-json", default="")
-    parser.add_argument("--rollback-performed", action="store_true")
+    parser.add_argument("--smoke-check-status", default="not_run")
+    parser.add_argument("--rollback-attempted", action="store_true")
+    parser.add_argument("--rollback-succeeded", action="store_true")
+    parser.add_argument("--rollback-error", default="")
+    parser.add_argument("--failure-reason", default="")
+    parser.add_argument("--durable-persistence-status", default="pending")
+    parser.add_argument("--durable-persistence-path", default="")
     args = parser.parse_args()
 
     activation_data = None
@@ -89,9 +147,18 @@ def main() -> int:
         public_tool_commit=args.public_commit.strip() or None,
         release_actor=args.actor.strip(),
         release_note=args.release_note,
+        build_and_persist_status=args.build_persist_status,
+        worker_deploy_status=args.worker_deploy_status,
         worker_deployment_id=args.worker_deployment_id,
+        activation_status=args.activation_status,
         activation_data=activation_data,
-        rollback_performed=args.rollback_performed,
+        smoke_check_status=args.smoke_check_status,
+        rollback_attempted=args.rollback_attempted,
+        rollback_succeeded=args.rollback_succeeded,
+        rollback_error=args.rollback_error,
+        failure_reason=args.failure_reason,
+        durable_persistence_status=args.durable_persistence_status,
+        durable_persistence_path=args.durable_persistence_path,
     )
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

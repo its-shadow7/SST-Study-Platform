@@ -9,7 +9,9 @@ Regression tests for Phase 1 & Phase 2:
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 from scripts.lectures.write_release_record import build_release_record
@@ -222,20 +224,24 @@ def test_two_checkout_consecutive_releases_and_retry_idempotency(tmp_path: Path)
         public_tool_commit=public_head,
         release_actor="bob",
         release_note="Post-audit test release",
+        worker_deploy_status="succeeded",
         worker_deployment_id="cf-ver-123",
+        activation_status="succeeded",
         activation_data={
             "version": 2,
             "activated_at": "2026-12-07T10:00:00+00:00",
             "activated_revision": 2,
             "previous_version": 1,
+            "had_html_package": True,
+            "note_existed": True,
         },
-        rollback_performed=False,
+        smoke_check_status="passed",
     )
     assert record["private_source_commit"] == src_rev_2
     assert record["public_tool_commit"] == public_head
     assert record["release_actor"] == "bob"
-    assert record["worker_deployment_id"] == "cf-ver-123"
-    assert record["mongodb_activation"]["status"] == "activated"
+    assert record["worker_deployment"]["deployment_id"] == "cf-ver-123"
+    assert record["mongodb_activation"]["status"] == "succeeded"
 
     # Remote divergence guard: advance remote from c3, then try persisting stale c1 -> must fail closed
     (c3 / "README.md").write_text("concurrent remote change\n", encoding="utf-8")
@@ -279,3 +285,47 @@ def test_two_checkout_consecutive_releases_and_retry_idempotency(tmp_path: Path)
     )
     assert fail_res.returncode != 0
     assert "force-push" in (fail_res.stderr + fail_res.stdout).lower()
+
+    # Verify .git/config in checkouts never holds credentials and durable record persistence works + cleans up GIT_ASKPASS
+    git_cfg = _run(["git", "config", "--local", "--list"], c3)
+    assert "extraheader" not in git_cfg.lower() and "password" not in git_cfg.lower()
+
+    rec_file = tmp_path / "final-record.json"
+    rec_file.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    before_askpass = set(Path(tempfile.gettempdir()).glob("sst-git-askpass-*"))
+    secret_tok = "ghp_dummy_private_token_value_1234567890"
+    env_with_tok = {**os.environ, "PRIVATE_REPO_TOKEN": secret_tok}
+    rec_res = subprocess.run(
+        [
+            "node",
+            str(PERSIST_JS),
+            "--repo-dir",
+            str(c3),
+            "--id",
+            lecture_id,
+            "--actor",
+            "bob",
+            "--branch",
+            "main",
+            "--record-only",
+            "--record-file",
+            str(rec_file),
+            "--record-dest",
+            f"releases/{lecture_id}/run-1.json",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env_with_tok,
+        capture_output=True,
+        text=True,
+    )
+    assert rec_res.returncode == 0, rec_res.stderr
+    assert secret_tok not in (rec_res.stdout + rec_res.stderr)
+    after_askpass = set(Path(tempfile.gettempdir()).glob("sst-git-askpass-*"))
+    assert after_askpass == before_askpass
+
+    # Verify durable record arrived in bare remote via fresh clone #4
+    c4 = tmp_path / "checkout4"
+    _init_private_clone(bare_remote, c4)
+    persisted_rec = json.loads((c4 / "releases" / lecture_id / "run-1.json").read_text(encoding="utf-8"))
+    assert persisted_rec["private_source_commit"] == src_rev_2
+    assert persisted_rec["worker_deployment"]["deployment_id"] == "cf-ver-123"
