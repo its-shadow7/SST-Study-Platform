@@ -186,3 +186,62 @@ def test_annotations_user_isolation_csrf_termlock_and_account_deletion():
         assert not any(a.get("user_id") == user_a["user_id"] for a in in_memory_store.annotations.values())
     finally:
         in_memory_store.delete_note(locked_id)
+
+
+def test_annotation_cursor_fingerprint_rejects_mismatched_filters():
+    client = TestClient(app)
+    csrf_a, _ = _login(client, f"cur_a.{uuid.uuid4().hex[:6]}.25bcs301@sst.scaler.com")
+    client_b = TestClient(app)
+    csrf_b, _ = _login(client_b, f"cur_b.{uuid.uuid4().hex[:6]}.25bcs302@sst.scaler.com")
+    for idx in range(4):
+        res = client.post(
+            "/api/annotations",
+            json={
+                "lecture_id": "cn-t5-l06",
+                "section_id": "sec-1",
+                "block_id": f"blk-{idx}",
+                "selected_text": f"Highlighted phrase {idx}",
+                "start_offset": idx,
+                "end_offset": idx + 5,
+                "color": "yellow" if idx % 2 == 0 else "blue",
+                "note": "important" if idx % 2 == 0 else "",
+                "tags": ["exam"],
+            },
+            headers={"x-csrf-token": csrf_a},
+        )
+        assert res.status_code == 201
+
+    page1 = client.get("/api/annotations?limit=2&sort=newest")
+    assert page1.status_code == 200
+    body1 = page1.json()
+    assert body1["has_more"] is True
+    cursor = body1["next_cursor"]
+    assert cursor
+
+    # Valid continuation with identical filters succeeds
+    page2 = client.get(f"/api/annotations?limit=2&sort=newest&cursor={cursor}")
+    assert page2.status_code == 200
+    ids1 = {a["id"] for a in body1["items"]}
+    ids2 = {a["id"] for a in page2.json()["items"]}
+    assert ids1.isdisjoint(ids2)
+
+    # Reusing cursor with any changed filter, sort, or user must fail with 400
+    for mismatch_qs in (
+        f"sort=oldest&cursor={cursor}",
+        f"sort=newest&lecture_id=cn-t5-l02&cursor={cursor}",
+        f"sort=newest&q=phrase&cursor={cursor}",
+        f"sort=newest&color=yellow&cursor={cursor}",
+        f"sort=newest&tag=exam&cursor={cursor}",
+        f"sort=newest&has_note=true&cursor={cursor}",
+        f"sort=newest&status=anchored&cursor={cursor}",
+    ):
+        bad = client.get(f"/api/annotations?limit=2&{mismatch_qs}")
+        assert bad.status_code == 400, f"Expected 400 for {mismatch_qs}, got {bad.status_code}"
+
+    # Different user cannot use User A's cursor
+    other_user_res = client_b.get(f"/api/annotations?limit=2&sort=newest&cursor={cursor}")
+    assert other_user_res.status_code == 400
+
+    assert client.delete("/api/users/me", headers={"x-csrf-token": csrf_a}).status_code == 204
+    assert client_b.delete("/api/users/me", headers={"x-csrf-token": csrf_b}).status_code == 204
+
