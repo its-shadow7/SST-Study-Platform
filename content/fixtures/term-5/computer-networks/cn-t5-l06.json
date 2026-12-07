@@ -23,17 +23,17 @@
     "Execute the complete 8-node MinHeap Dijkstra trace step-by-step (nodes A through H), detailing heap insertions, distance updates, and stale entry discards.",
     "Implement the Bellman-Ford algorithm, explaining why V - 1 iterations are mathematically required and sufficient to compute all simple shortest paths.",
     "Formulate the V-th iteration negative weight cycle detection mechanism and analyze its network equivalent (infinite routing loops / metric sinks).",
-    "Contrast Distance Vector (Bellman-Ford based: RIP, BGP) and Link State (Dijkstra based: OSPF, IS-IS) routing protocol families in terms of topology knowledge, convergence speed, bandwidth overhead, and loop vulnerability.",
+    "Contrast Distance Vector (Bellman-Ford based: RIP), Path Vector (BGP), and Link State (Dijkstra based: OSPF, IS-IS) routing protocol families in terms of topology knowledge, convergence speed, bandwidth overhead, and loop vulnerability.",
     "Dissect Minimum Spanning Tree (MST) algorithms (Prim's algorithm with priority queues) and explain its operational application in Layer 2 Spanning Tree Protocol (STP / 802.1D)."
   ],
-  "summary": "An exhaustive, rigorous masterclass in shortest path routing algorithms and graph theory fundamentals for computer networks. Covers why Dijkstra fails on negative-weight edges, the complete 8-node MinHeap Dijkstra trace, Bellman-Ford algorithm and dynamic programming edge relaxation, negative cycle detection, Minimum Spanning Trees (MST) and Prim's algorithm, and the foundational architectural differences between Distance Vector (RIP, BGP) and Link State (OSPF, IS-IS) routing protocol families.",
+  "summary": "An exhaustive, rigorous masterclass in shortest path routing algorithms and graph theory fundamentals for computer networks. Covers why Dijkstra fails on negative-weight edges, the complete 8-node MinHeap Dijkstra trace, Bellman-Ford algorithm and dynamic programming edge relaxation, negative cycle detection, Minimum Spanning Trees (MST) and Prim's algorithm, and the foundational architectural differences between Distance Vector (RIP), Path Vector (BGP), and Link State (OSPF, IS-IS) routing protocol families.",
   "key_takeaways": [
     "Dijkstra's greedy choice assumes that once a node is popped from the min-heap, its shortest distance is finalized. This assumption fails when negative edge weights exist because a longer path can later become cheaper.",
     "In production Link State protocols (OSPF, IS-IS), Dijkstra runs in O((V + E) log V) time using a binary MinHeap. Routers discard stale heap entries when popped cost exceeds current recorded distance.",
     "Bellman-Ford relaxes all E edges V - 1 times in O(V * E) time. In a graph with V vertices, any simple path without cycles contains at most V - 1 edges; thus V - 1 passes guarantee global convergence.",
     "A negative weight cycle causes path costs to decrease indefinitely. Bellman-Ford detects negative cycles by performing a V-th relaxation pass: if any edge can still be relaxed, a negative cycle (routing loop) exists.",
     "A Minimum Spanning Tree (MST) connects all V nodes using exactly V - 1 edges with the minimum possible total weight. Prim's algorithm grows an MST greedily using a MinHeap in O((V + E) log V) time.",
-    "Link State protocols (OSPF) distribute the complete network map via LSAs and run Dijkstra locally with rapid convergence and zero count-to-infinity risk. Distance Vector protocols (RIP, BGP) share routing tables with immediate neighbors using Bellman-Ford principles, requiring split horizon and poison reverse to mitigate loops."
+    "Link State protocols (OSPF) distribute the complete network map via LSAs and run Dijkstra locally with rapid convergence and zero count-to-infinity risk. Distance Vector protocols (RIP) share hop-count tables with immediate neighbors using Bellman-Ford, requiring split horizon and poison reverse to mitigate loops, whereas BGP is a Path Vector EGP that prevents inter-AS loops via the AS-PATH attribute."
   ],
   "last_updated": "2026-10-13T00:00:00Z",
   "approval_status": "approved",

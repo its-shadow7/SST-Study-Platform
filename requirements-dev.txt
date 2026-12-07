@@ -1,3 +1,9 @@
+# Transitive-pinned development, lint, and integration test dependencies (Python 3.12)
+colorama==0.4.6; sys_platform == "win32"
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+Pygments==2.21.0
 pytest==9.2.0
-ruff>=0.11.0,<1.0.0
-redis>=5.2.0,<8.0.0
+redis==7.4.1
+ruff==0.17.6

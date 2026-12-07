@@ -176,6 +176,10 @@ function isFiniteNumber(val: unknown): val is number {
   return typeof val === 'number' && Number.isFinite(val);
 }
 
+function isNonNegativeInt(val: unknown): val is number {
+  return typeof val === 'number' && Number.isInteger(val) && val >= 0;
+}
+
 function isNonEmptyString(val: unknown, maxLen = 512): val is string {
   return typeof val === 'string' && val.length > 0 && val.length <= maxLen;
 }
@@ -222,10 +226,9 @@ function isAnnotationAnchor(val: unknown): val is AnnotationAnchor {
     val.prefix.length <= 240 &&
     typeof val.suffix === 'string' &&
     val.suffix.length <= 240 &&
-    isFiniteNumber(val.startOffset) &&
-    val.startOffset >= 0 &&
-    isFiniteNumber(val.endOffset) &&
-    val.endOffset >= 0
+    isNonNegativeInt(val.startOffset) &&
+    isNonNegativeInt(val.endOffset) &&
+    val.endOffset >= val.startOffset
   );
 }
 

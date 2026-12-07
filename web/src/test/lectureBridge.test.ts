@@ -201,4 +201,47 @@ describe('SST Lecture Bridge Protocol & Anchoring', () => {
       })
     ).toBe(false);
   });
+
+  it('enforces integer non-negative anchor offsets with endOffset >= startOffset', () => {
+    const baseAnchor = {
+      sectionId: 'sec-1',
+      blockId: 'blk-1',
+      selectedText: 'packet',
+      prefix: '',
+      suffix: '',
+    };
+    const selectionMsg = (startOffset: number, endOffset: number) => ({
+      type: 'sst:bridge:selection',
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      anchor: { ...baseAnchor, startOffset, endOffset },
+      rect: { top: 0, left: 0, width: 10, height: 10 },
+    });
+    const restoreMsg = (startOffset: number, endOffset: number) => ({
+      type: 'sst:bridge:restore_highlights',
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      highlights: [
+        {
+          ...baseAnchor,
+          annotationId: 'ann-1',
+          color: 'yellow',
+          startOffset,
+          endOffset,
+        },
+      ],
+    });
+
+    // Reject negative, fractional, and end < start
+    expect(isLectureToParentMessage(selectionMsg(-1, 5))).toBe(false);
+    expect(isLectureToParentMessage(selectionMsg(1.5, 5))).toBe(false);
+    expect(isLectureToParentMessage(selectionMsg(0, 4.2))).toBe(false);
+    expect(isLectureToParentMessage(selectionMsg(6, 5))).toBe(false);
+    expect(isParentToLectureMessage(restoreMsg(6, 5))).toBe(false);
+    expect(isParentToLectureMessage(restoreMsg(0.5, 2))).toBe(false);
+
+    // Accept end == start and end > start with integers >= 0
+    expect(isLectureToParentMessage(selectionMsg(4, 4))).toBe(true);
+    expect(isLectureToParentMessage(selectionMsg(0, 6))).toBe(true);
+    expect(isParentToLectureMessage(restoreMsg(4, 4))).toBe(true);
+    expect(isParentToLectureMessage(restoreMsg(0, 6))).toBe(true);
+  });
 });
