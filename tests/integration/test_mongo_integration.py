@@ -1347,6 +1347,237 @@ def test_mongo_annotation_cursor_fingerprint_and_pagination(mongo_db):
         repos.annotations.list_for_user_cursor(other_uid, sort="newest", cursor=cur1)
 
 
+def test_mongo_orphan_quota_reconciliation_and_rollback_cas_guard(mongo_db):
+    """
+    Real MongoDB integration tests for:
+    - Phase 5: sync_annotation_quotas reconciles stale orphan quota docs (with no
+      remaining annotations/collections) back to 0 without disturbing valid users.
+    - Phase 3: rollback_html_package_version(..., expected_revision=...) fails closed
+      when a concurrent publish advances revision.
+    """
+    from scripts.sync_annotation_quotas import sync_annotation_quotas
+
+    repos = build_mongo_repositories(mongo_db)
+    valid_uid = f"sync_valid_{uuid.uuid4().hex[:8]}"
+    orphan_uid = f"sync_orphan_{uuid.uuid4().hex[:8]}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    repos.annotations.create(
+        valid_uid,
+        {
+            "lecture_id": "cn-t5-l01",
+            "section_id": "s1",
+            "block_id": "b1",
+            "selected_text": "Valid highlight",
+            "start_offset": 0,
+            "end_offset": 5,
+        },
+    )
+
+    # Deliberately insert stale orphan quota documents with positive counts
+    mongo_db[Collections.ANNOTATION_QUOTAS].insert_many(
+        [
+            {
+                "_id": f"user:{orphan_uid}",
+                "kind": "user",
+                "user_id": orphan_uid,
+                "annotations_count": 12,
+                "collections_count": 3,
+                "updated_at": now_iso,
+            },
+            {
+                "_id": f"lec:{orphan_uid}:cn-t5-l02",
+                "kind": "lecture",
+                "user_id": orphan_uid,
+                "lecture_id": "cn-t5-l02",
+                "annotations_count": 7,
+                "updated_at": now_iso,
+            },
+        ]
+    )
+
+    dry = sync_annotation_quotas(mongo_db, confirm=False)
+    assert dry["dry_run"] is True
+    assert dry["stale_user_docs_reconciled"] >= 1
+    assert dry["stale_lecture_docs_reconciled"] >= 1
+    # Dry-run must not mutate
+    assert mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"user:{orphan_uid}"})["annotations_count"] == 12
+
+    applied = sync_annotation_quotas(mongo_db, confirm=True)
+    assert applied["dry_run"] is False
+    assert applied["stale_user_docs_reconciled"] >= 1
+    assert applied["stale_lecture_docs_reconciled"] >= 1
+
+    reconciled_u = mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"user:{orphan_uid}"})
+    assert reconciled_u["annotations_count"] == 0
+    assert reconciled_u["collections_count"] == 0
+    reconciled_l = mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"lec:{orphan_uid}:cn-t5-l02"})
+    assert reconciled_l["annotations_count"] == 0
+
+    # Valid user's counter remains untouched at 1
+    assert mongo_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"user:{valid_uid}"})["annotations_count"] == 1
+
+    # CAS expected_revision guard on rollback_html_package_version
+    note_id = f"cas-rb-{uuid.uuid4().hex[:8]}"
+    for ver in (1, 2):
+        repos.notes.publish_html_package_version(
+            note_id,
+            term="Term 5",
+            term_number=5,
+            subject_code="CN",
+            topic_title="CAS Rollback Guard",
+            version_entry={
+                "version": ver,
+                "checksum": f"chk_{ver}_{'c' * 56}",
+                "storage_prefix": f"lectures/{note_id}/versions/{ver}",
+                "entry_file": "index.html",
+                "bridge_protocol_version": 1,
+                "status": "published",
+                "created_at": now_iso,
+                "created_by": "ci",
+            },
+            now_iso=now_iso,
+            actor="ci",
+        )
+    cur_doc = repos.notes.get_by_id(note_id)
+    rev = int(cur_doc["html_package"]["revision"])
+    with pytest.raises(RuntimeError, match="Concurrent modification detected"):
+        repos.notes.rollback_html_package_version(
+            note_id, 1, actor="ci", now_iso=now_iso, expected_revision=rev - 1
+        )
+    ok_rb = repos.notes.rollback_html_package_version(
+        note_id, 1, actor="ci", now_iso=now_iso, expected_revision=rev
+    )
+    assert ok_rb["html_package"]["current_version"] == 1
+    assert ok_rb["html_package"]["revision"] == rev + 1
+
+
+def test_mongo_annotation_pagination_explain_total_skip_and_concurrency(mongo_db):
+    """
+    Real MongoDB Phase 6 test:
+    - total is returned on page 1, skipped (None) on cursor page 2, and returned with include_total=True.
+    - explain("executionStats") uses IXSCAN without COLLSCAN or in-memory SORT across common filters.
+    - Cursor pagination remains stable (no duplicates or skips) under concurrent inserts and deletes.
+    """
+    from pymongo import ASCENDING, DESCENDING
+
+    repos = build_mongo_repositories(mongo_db)
+    uid = f"perf_u_{uuid.uuid4().hex[:8]}"
+    col = repos.annotations.create_collection(uid, "Perf Collection")
+
+    # Seed 8 annotations for uid and 10 noise annotations for another user
+    for i in range(8):
+        repos.annotations.create(
+            uid,
+            {
+                "lecture_id": "cn-t5-l01" if i < 5 else "cn-t5-l02",
+                "section_id": "s1",
+                "block_id": f"b{i}",
+                "selected_text": f"Routing algorithm {i}",
+                "start_offset": i,
+                "end_offset": i + 5,
+                "color": "yellow" if i % 2 == 0 else "blue",
+                "tags": ["midterm"],
+                "collection_id": col["id"] if i % 2 == 0 else None,
+            },
+        )
+    for j in range(10):
+        repos.annotations.create(
+            f"noise_{uuid.uuid4().hex[:6]}",
+            {
+                "lecture_id": "cn-t5-l01",
+                "section_id": "s1",
+                "block_id": f"n{j}",
+                "selected_text": f"Noise {j}",
+                "start_offset": 0,
+                "end_offset": 5,
+            },
+        )
+
+    # 1. Total is computed on page 1, skipped on cursor page 2, and computed when include_total=True
+    p1, t1, c1, m1 = repos.annotations.list_for_user_cursor(uid, sort="newest", limit=3)
+    assert t1 == 8 and m1 is True and c1 is not None
+    p2, t2, c2, m2 = repos.annotations.list_for_user_cursor(uid, sort="newest", limit=3, cursor=c1)
+    assert t2 is None and m2 is True and c2 is not None
+    p2_with_total, t2_inc, _, _ = repos.annotations.list_for_user_cursor(
+        uid, sort="newest", limit=3, cursor=c1, include_total=True
+    )
+    assert t2_inc == 8
+    assert [a["id"] for a in p2] == [a["id"] for a in p2_with_total]
+
+    # 2. explain("executionStats") verifies IXSCAN and zero in-memory SORT across filter/sort patterns
+    def _stages(node):
+        out = [node["stage"]] if "stage" in node else []
+        if "queryPlan" in node:
+            out.extend(_stages(node["queryPlan"]))
+        if "inputStage" in node:
+            out.extend(_stages(node["inputStage"]))
+        for sub in node.get("inputStages", []):
+            out.extend(_stages(sub))
+        return out
+
+    queries_and_sorts = [
+        ({"user_id": uid}, [("created_at", DESCENDING), ("_id", DESCENDING)]),
+        ({"user_id": uid, "lecture_id": "cn-t5-l01"}, [("created_at", ASCENDING), ("_id", ASCENDING)]),
+        ({"user_id": uid, "collection_id": col["id"]}, [("created_at", DESCENDING), ("_id", DESCENDING)]),
+        ({"user_id": uid, "color": "yellow"}, [("created_at", DESCENDING), ("_id", DESCENDING)]),
+        ({"user_id": uid, "tags": "midterm"}, [("created_at", DESCENDING), ("_id", DESCENDING)]),
+        ({"user_id": uid, "status": "anchored"}, [("created_at", DESCENDING), ("_id", DESCENDING)]),
+        (
+            {
+                "user_id": uid,
+                "$and": [{"$or": [{"selected_text": {"$regex": "Routing", "$options": "i"}}, {"note": {"$regex": "Routing", "$options": "i"}}]}],
+            },
+            [("created_at", DESCENDING), ("_id", DESCENDING)],
+        ),
+    ]
+    for q_filter, q_sort in queries_and_sorts:
+        exp = mongo_db.command(
+            "explain",
+            {
+                "find": Collections.ANNOTATIONS,
+                "filter": q_filter,
+                "sort": dict(q_sort),
+                "limit": 4,
+            },
+            verbosity="executionStats",
+        )
+        wp = exp["queryPlanner"]["winningPlan"]
+        names = _stages(wp)
+        assert "COLLSCAN" not in names, f"Unexpected COLLSCAN for {q_filter}: {wp}"
+        assert "SORT" not in names, f"Unexpected in-memory SORT for {q_filter}: {wp}"
+        assert "IXSCAN" in names, f"Expected IXSCAN for {q_filter}: {wp}"
+
+    # 3. Cursor stability under concurrent insert (newer item) and delete (tail of page 1)
+    page1, _, cursor_1, _ = repos.annotations.list_for_user_cursor(uid, sort="newest", limit=3)
+    p1_ids = [a["id"] for a in page1]
+    # Insert a newer annotation while client holds cursor_1
+    newest_inserted = repos.annotations.create(
+        uid,
+        {
+            "lecture_id": "cn-t5-l01",
+            "section_id": "s1",
+            "block_id": "b-new",
+            "selected_text": "Inserted mid-pagination",
+            "start_offset": 0,
+            "end_offset": 5,
+        },
+    )
+    # Delete the last item of page1 before fetching page 2
+    assert repos.annotations.delete(p1_ids[-1], uid) is True
+
+    page2, _, cursor_2, has_more_2 = repos.annotations.list_for_user_cursor(uid, sort="newest", limit=3, cursor=cursor_1)
+    assert has_more_2 is True and cursor_2 is not None
+    page3, _, _, has_more_3 = repos.annotations.list_for_user_cursor(uid, sort="newest", limit=3, cursor=cursor_2)
+    assert has_more_3 is False
+
+    seen_after_cursor = [a["id"] for a in [*page2, *page3]]
+    assert newest_inserted["id"] not in seen_after_cursor
+    assert set(p1_ids).isdisjoint(set(seen_after_cursor))
+    assert len(seen_after_cursor) == 5 and len(set(seen_after_cursor)) == 5
+
+
+
 
 
 

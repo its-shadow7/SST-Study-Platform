@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """
 Initialize or reconcile MongoDB `annotation_quotas` counter documents from
-existing `annotations` and `annotation_collections` records.
+existing `annotations`, `annotation_collections`, and `annotation_quotas` records.
+
+Handles stale orphan quota documents whose underlying records were deleted,
+reconciling them to 0 using per-user transactions to avoid interfering with
+concurrent application writes.
 
 Default mode is dry-run; pass --confirm to write updates.
 """
@@ -12,7 +16,7 @@ import argparse
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Set, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -25,56 +29,58 @@ from api.core.database import get_mongo_db
 def sync_annotation_quotas(db, *, confirm: bool = False) -> Dict[str, Any]:
     """
     Compare actual annotation/collection counts against `annotation_quotas`
-    and optionally reconcile them inside a MongoDB transaction.
+    (including orphan/stale quota docs with no remaining records) and optionally
+    reconcile them per user inside MongoDB transactions.
     """
     annotations_col = db[Collections.ANNOTATIONS]
     collections_col = db[Collections.ANNOTATION_COLLECTIONS]
     quotas_col = db[Collections.ANNOTATION_QUOTAS]
 
-    def _compute_and_apply(session=None) -> Dict[str, Any]:
-        user_ann_counts: Dict[str, int] = {}
-        lecture_ann_counts: Dict[Tuple[str, str], int] = {}
-        user_col_counts: Dict[str, int] = {}
+    user_ann_counts: Dict[str, int] = {}
+    lecture_ann_counts: Dict[Tuple[str, str], int] = {}
+    user_col_counts: Dict[str, int] = {}
 
-        for row in annotations_col.aggregate(
-            [{"$group": {"_id": "$user_id", "count": {"$sum": 1}}}],
-            session=session,
-        ):
-            if row.get("_id"):
-                user_ann_counts[str(row["_id"])] = int(row["count"])
+    for row in annotations_col.aggregate([{"$group": {"_id": "$user_id", "count": {"$sum": 1}}}]):
+        if row.get("_id"):
+            user_ann_counts[str(row["_id"])] = int(row["count"])
 
-        for row in annotations_col.aggregate(
-            [
-                {
-                    "$group": {
-                        "_id": {"user_id": "$user_id", "lecture_id": "$lecture_id"},
-                        "count": {"$sum": 1},
-                    }
-                }
-            ],
-            session=session,
-        ):
-            key = row.get("_id") or {}
-            if key.get("user_id") and key.get("lecture_id"):
-                lecture_ann_counts[(str(key["user_id"]), str(key["lecture_id"]))] = int(row["count"])
+    for row in annotations_col.aggregate(
+        [{"$group": {"_id": {"user_id": "$user_id", "lecture_id": "$lecture_id"}, "count": {"$sum": 1}}}]
+    ):
+        key = row.get("_id") or {}
+        if key.get("user_id") and key.get("lecture_id"):
+            lecture_ann_counts[(str(key["user_id"]), str(key["lecture_id"]))] = int(row["count"])
 
-        for row in collections_col.aggregate(
-            [{"$group": {"_id": "$user_id", "count": {"$sum": 1}}}],
-            session=session,
-        ):
-            if row.get("_id"):
-                user_col_counts[str(row["_id"])] = int(row["count"])
+    for row in collections_col.aggregate([{"$group": {"_id": "$user_id", "count": {"$sum": 1}}}]):
+        if row.get("_id"):
+            user_col_counts[str(row["_id"])] = int(row["count"])
 
-        existing_docs = {
-            str(doc["_id"]): doc
-            for doc in quotas_col.find({}, session=session)
-        }
+    existing_docs = {str(doc["_id"]): doc for doc in quotas_col.find({})}
 
-        all_user_ids = sorted(set(user_ann_counts) | set(user_col_counts))
-        user_updates = 0
-        lecture_updates = 0
-        now_iso = datetime.now(timezone.utc).isoformat()
+    quota_user_ids: Set[str] = {
+        str(doc["user_id"])
+        for doc in existing_docs.values()
+        if doc.get("user_id")
+    }
+    quota_lecture_keys: Set[Tuple[str, str]] = {
+        (str(doc["user_id"]), str(doc["lecture_id"]))
+        for doc in existing_docs.values()
+        if doc.get("kind") == "lecture" and doc.get("user_id") and doc.get("lecture_id")
+    }
 
+    all_user_ids = sorted(set(user_ann_counts) | set(user_col_counts) | quota_user_ids)
+    all_lecture_keys = sorted(set(lecture_ann_counts) | quota_lecture_keys)
+
+    lectures_by_user: Dict[str, Set[str]] = {}
+    for uid, lid in all_lecture_keys:
+        lectures_by_user.setdefault(uid, set()).add(lid)
+
+    user_updates = 0
+    lecture_updates = 0
+    stale_user_docs = 0
+    stale_lecture_docs = 0
+
+    if not confirm:
         for uid in all_user_ids:
             qid = f"user:{uid}"
             expected_ann = user_ann_counts.get(uid, 0)
@@ -86,36 +92,94 @@ def sync_annotation_quotas(db, *, confirm: bool = False) -> Dict[str, Any]:
                 or int(cur.get("collections_count", -1)) != expected_col
             ):
                 user_updates += 1
-                if confirm:
-                    quotas_col.update_one(
-                        {"_id": qid},
-                        {
-                            "$set": {
-                                "kind": "user",
-                                "user_id": uid,
-                                "annotations_count": expected_ann,
-                                "collections_count": expected_col,
-                                "updated_at": now_iso,
-                            }
-                        },
-                        upsert=True,
-                        session=session,
-                    )
+                if expected_ann == 0 and expected_col == 0 and cur is not None:
+                    stale_user_docs += 1
 
-        for (uid, lid), expected_cnt in sorted(lecture_ann_counts.items()):
+        for uid, lid in all_lecture_keys:
             qid = f"lec:{uid}:{lid}"
+            expected_cnt = lecture_ann_counts.get((uid, lid), 0)
             cur = existing_docs.get(qid)
             if cur is None or int(cur.get("annotations_count", -1)) != expected_cnt:
                 lecture_updates += 1
-                if confirm:
+                if expected_cnt == 0 and cur is not None:
+                    stale_lecture_docs += 1
+
+        return {
+            "dry_run": True,
+            "users_checked": len(all_user_ids),
+            "lectures_checked": len(all_lecture_keys),
+            "user_docs_needing_sync": user_updates,
+            "lecture_docs_needing_sync": lecture_updates,
+            "stale_user_docs_reconciled": stale_user_docs,
+            "stale_lecture_docs_reconciled": stale_lecture_docs,
+        }
+
+    # Apply per-user inside isolated transactions so concurrent writes for other users are never blocked
+    for uid in all_user_ids:
+        lecture_ids = sorted(lectures_by_user.get(uid, set()))
+
+        def _reconcile_user(session, _uid=uid, _lids=lecture_ids) -> Tuple[int, int, int, int]:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            u_upd = 0
+            l_upd = 0
+            s_u = 0
+            s_l = 0
+
+            actual_ann = int(annotations_col.count_documents({"user_id": _uid}, session=session))
+            actual_col = int(collections_col.count_documents({"user_id": _uid}, session=session))
+            u_qid = f"user:{_uid}"
+            cur_u = quotas_col.find_one({"_id": u_qid}, session=session)
+            if (
+                cur_u is None
+                or int(cur_u.get("annotations_count", -1)) != actual_ann
+                or int(cur_u.get("collections_count", -1)) != actual_col
+            ):
+                u_upd += 1
+                if actual_ann == 0 and actual_col == 0 and cur_u is not None:
+                    s_u += 1
+                quotas_col.update_one(
+                    {"_id": u_qid},
+                    {
+                        "$set": {
+                            "kind": "user",
+                            "user_id": _uid,
+                            "annotations_count": actual_ann,
+                            "collections_count": actual_col,
+                            "updated_at": now_iso,
+                        }
+                    },
+                    upsert=True,
+                    session=session,
+                )
+
+            lec_counts: Dict[str, int] = {}
+            for row in annotations_col.aggregate(
+                [
+                    {"$match": {"user_id": _uid}},
+                    {"$group": {"_id": "$lecture_id", "count": {"$sum": 1}}},
+                ],
+                session=session,
+            ):
+                if row.get("_id"):
+                    lec_counts[str(row["_id"])] = int(row["count"])
+
+            all_u_lids = sorted(set(_lids) | set(lec_counts))
+            for lid in all_u_lids:
+                actual_l = lec_counts.get(lid, 0)
+                l_qid = f"lec:{_uid}:{lid}"
+                cur_l = quotas_col.find_one({"_id": l_qid}, session=session)
+                if cur_l is None or int(cur_l.get("annotations_count", -1)) != actual_l:
+                    l_upd += 1
+                    if actual_l == 0 and cur_l is not None:
+                        s_l += 1
                     quotas_col.update_one(
-                        {"_id": qid},
+                        {"_id": l_qid},
                         {
                             "$set": {
                                 "kind": "lecture",
-                                "user_id": uid,
+                                "user_id": _uid,
                                 "lecture_id": lid,
-                                "annotations_count": expected_cnt,
+                                "annotations_count": actual_l,
                                 "updated_at": now_iso,
                             }
                         },
@@ -123,18 +187,24 @@ def sync_annotation_quotas(db, *, confirm: bool = False) -> Dict[str, Any]:
                         session=session,
                     )
 
-        return {
-            "dry_run": not confirm,
-            "users_checked": len(all_user_ids),
-            "lectures_checked": len(lecture_ann_counts),
-            "user_docs_needing_sync": user_updates,
-            "lecture_docs_needing_sync": lecture_updates,
-        }
+            return u_upd, l_upd, s_u, s_l
 
-    if confirm:
         with db.client.start_session() as session:
-            return session.with_transaction(_compute_and_apply)
-    return _compute_and_apply(session=None)
+            du, dl, dsu, dsl = session.with_transaction(_reconcile_user)
+            user_updates += du
+            lecture_updates += dl
+            stale_user_docs += dsu
+            stale_lecture_docs += dsl
+
+    return {
+        "dry_run": False,
+        "users_checked": len(all_user_ids),
+        "lectures_checked": len(all_lecture_keys),
+        "user_docs_needing_sync": user_updates,
+        "lecture_docs_needing_sync": lecture_updates,
+        "stale_user_docs_reconciled": stale_user_docs,
+        "stale_lecture_docs_reconciled": stale_lecture_docs,
+    }
 
 
 def main() -> int:
@@ -157,7 +227,9 @@ def main() -> int:
         f"[{mode}] users_checked={summary['users_checked']} "
         f"lectures_checked={summary['lectures_checked']} "
         f"user_docs_needing_sync={summary['user_docs_needing_sync']} "
-        f"lecture_docs_needing_sync={summary['lecture_docs_needing_sync']}"
+        f"lecture_docs_needing_sync={summary['lecture_docs_needing_sync']} "
+        f"stale_user_docs_reconciled={summary['stale_user_docs_reconciled']} "
+        f"stale_lecture_docs_reconciled={summary['stale_lecture_docs_reconciled']}"
     )
     return 0
 

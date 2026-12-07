@@ -27,7 +27,7 @@ export interface AnnotationItem {
 
 export interface AnnotationListResponse {
   items: AnnotationItem[];
-  total: number;
+  total: number | null;
   limit: number;
   offset: number;
   has_more: boolean;

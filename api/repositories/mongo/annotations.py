@@ -249,7 +249,8 @@ class _MongoAnnotationsRepo:
         limit: int = 50,
         offset: int = 0,
         cursor: Optional[str] = None,
-    ) -> Tuple[List[dict], int, Optional[str], bool]:
+        include_total: Optional[bool] = None,
+    ) -> Tuple[List[dict], Optional[int], Optional[str], bool]:
         query: Dict[str, Any] = {"user_id": user_id}
         if lecture_id:
             query["lecture_id"] = lecture_id
@@ -276,7 +277,8 @@ class _MongoAnnotationsRepo:
                 }
             ]
 
-        total = int(self._col.count_documents(query))
+        should_count = include_total if include_total is not None else (cursor is None)
+        total: Optional[int] = int(self._col.count_documents(query)) if should_count else None
         safe_limit = max(1, min(limit, 100))
         direction = ASCENDING if sort == "oldest" else DESCENDING
         scope = annotation_cursor_scope(

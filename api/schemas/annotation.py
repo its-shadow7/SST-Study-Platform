@@ -109,7 +109,7 @@ class AnnotationResponse(BaseModel):
 
 class AnnotationListResponse(BaseModel):
     items: List[AnnotationResponse]
-    total: int
+    total: Optional[int] = None
     limit: int
     offset: int
     has_more: bool

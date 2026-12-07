@@ -68,6 +68,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
   const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest');
   const [cursorStack, setCursorStack] = useState<Array<string | null>>([null]);
   const [fallbackOffset, setFallbackOffset] = useState(0);
+  const [knownTotal, setKnownTotal] = useState<number | null>(null);
   const currentCursor = cursorStack[cursorStack.length - 1] || undefined;
   const pageIndex = cursorStack.length - 1;
   const offset = currentCursor ? pageIndex * PAGE_LIMIT : fallbackOffset;
@@ -221,7 +222,16 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
   ];
 
   const items = annotationsQuery.data?.items || [];
-  const total = annotationsQuery.data?.total || 0;
+  const rawTotal = annotationsQuery.data?.total;
+  React.useEffect(() => {
+    if (typeof rawTotal === 'number') {
+      setKnownTotal(rawTotal);
+    }
+  }, [rawTotal]);
+  React.useEffect(() => {
+    setKnownTotal(null);
+  }, [activeTab, collectionFilter, colorFilter, lectureFilter, searchQuery, sortOrder, statusFilter, tagFilter]);
+  const total = typeof rawTotal === 'number' ? rawTotal : (knownTotal ?? items.length);
   const hasMore = annotationsQuery.data?.has_more || false;
 
   return (

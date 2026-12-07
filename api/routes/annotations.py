@@ -41,6 +41,7 @@ def list_user_annotations(
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
     cursor: Optional[str] = Query(None, max_length=512),
+    include_total: Optional[bool] = Query(None),
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
@@ -58,6 +59,7 @@ def list_user_annotations(
             limit=limit,
             offset=offset,
             cursor=cursor,
+            include_total=include_total,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -77,6 +79,7 @@ def list_lecture_annotations(
     limit: int = Query(100, ge=1, le=100),
     offset: int = Query(0, ge=0),
     cursor: Optional[str] = Query(None, max_length=512),
+    include_total: Optional[bool] = Query(None),
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
@@ -90,6 +93,7 @@ def list_lecture_annotations(
             limit=limit,
             offset=offset,
             cursor=cursor,
+            include_total=include_total,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
