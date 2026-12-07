@@ -5,7 +5,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from api.core.database import InMemoryStore
 from api.repositories.base import QuotaExceededError, RepositoryBundle
-from api.repositories.pagination import decode_keyset_cursor, encode_keyset_cursor
+from api.repositories.pagination import (
+    annotation_cursor_scope,
+    decode_keyset_cursor,
+    encode_keyset_cursor,
+)
 
 
 class _InMemoryUsersRepo:
@@ -74,6 +78,22 @@ class _InMemoryUsersRepo:
 
     def revoke_session(self, refresh_hash: str) -> None:
         self._store.revoke_session(refresh_hash)
+
+    def list_pending_deletions(self, limit: int = 50) -> List[dict]:
+        safe_limit = max(1, min(int(limit), 500))
+        with self._store._user_lock:
+            pending = [
+                {
+                    "_id": uid,
+                    "user_id": uid,
+                    "status": doc.get("status"),
+                    "deletion_started_at": doc.get("deletion_started_at"),
+                }
+                for uid, doc in self._store.users.items()
+                if doc.get("status") == "deletion_pending"
+            ]
+        pending.sort(key=lambda d: (d.get("deletion_started_at") or "", d["user_id"]))
+        return pending[:safe_limit]
 
 
 class _InMemoryBookmarksRepo:
@@ -764,7 +784,17 @@ class _InMemoryAnnotationsRepo:
             offset=0,
         )
         safe_limit = max(1, min(limit, 100))
-        scope = f"ann:{sort}"
+        scope = annotation_cursor_scope(
+            user_id=user_id,
+            sort=sort,
+            lecture_id=lecture_id,
+            q=q,
+            color=color,
+            tag=tag,
+            collection_id=collection_id,
+            status=status,
+            has_note=has_note,
+        )
         if cursor:
             c_data = decode_keyset_cursor(cursor, scope)
             c_at = c_data.get("c")
