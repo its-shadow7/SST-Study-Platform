@@ -505,6 +505,26 @@ function computeDirSha256(dirPath, { excludeNames = new Set(['dist', 'node_modul
   return hasher.digest('hex');
 }
 
+function detectPrivateRepoCommit(lectureDir) {
+  try {
+    const resolvedDir = fs.realpathSync(lectureDir);
+    const resolvedPublicRoot = fs.realpathSync(REPO_ROOT);
+    const topRes = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: resolvedDir, encoding: 'utf8' });
+    if (topRes.status !== 0 || !topRes.stdout) return null;
+    const topLevel = fs.realpathSync(topRes.stdout.trim());
+    if (path.resolve(topLevel) === path.resolve(resolvedPublicRoot)) {
+      return null;
+    }
+    const shaRes = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: resolvedDir, encoding: 'utf8' });
+    if (shaRes.status === 0 && shaRes.stdout) {
+      return shaRes.stdout.trim() || null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function cmdRelease(opts) {
   const id = requireLectureId(opts);
   const distDir = path.join(getLecturesDir(opts), id, 'dist');
@@ -541,17 +561,31 @@ function cmdRelease(opts) {
   // Verify copied bundle byte-for-byte
   verifyBundleDir(targetDir, id);
 
-  let sourceCommit = null;
+  let publicToolCommit = null;
   try {
     const gitRes = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' });
     if (gitRes.status === 0 && gitRes.stdout) {
-      sourceCommit = gitRes.stdout.trim() || null;
+      publicToolCommit = gitRes.stdout.trim() || null;
     }
   } catch {
-    sourceCommit = null;
+    publicToolCommit = null;
   }
 
   const lectureDir = path.join(getLecturesDir(opts), id);
+  const explicitSourceCommit =
+    opts['source-commit'] !== undefined && opts['source-commit'] !== true
+      ? String(opts['source-commit']).trim() || null
+      : null;
+  const privateSourceCommit = explicitSourceCommit || detectPrivateRepoCommit(lectureDir);
+  const sourceRepo =
+    opts['source-repo'] !== undefined && opts['source-repo'] !== true
+      ? String(opts['source-repo']).trim() || null
+      : null;
+  const releasedBy =
+    opts.actor !== undefined && opts.actor !== true
+      ? String(opts.actor).trim() || null
+      : null;
+
   const sourceSha256 = computeDirSha256(lectureDir);
   const manifestBytes = fs.statSync(path.join(targetDir, 'manifest.json')).size;
   const totalBytes = manifest.files.reduce((acc, f) => acc + Number(f.bytes), 0) + manifestBytes;
@@ -564,10 +598,12 @@ function cmdRelease(opts) {
       file_count: manifest.files.length + 1,
       total_bytes: totalBytes,
       released_at: new Date().toISOString(),
-      source_commit: sourceCommit,
-      tool_commit: sourceCommit,
+      source_repo: sourceRepo,
+      source_commit: privateSourceCommit,
+      tool_commit: publicToolCommit,
       source_sha256: sourceSha256,
       node_version: process.version,
+      released_by: releasedBy,
     },
   ];
   writePublishedIndex(publishedDir, index);
@@ -652,9 +688,9 @@ function cmdWorkerAssets(opts) {
   }
 
   const provenance = {
-    schema_version: 1,
+    schema_version: 2,
     generated_at: new Date().toISOString(),
-    tool_commit: toolCommit,
+    public_tool_commit: toolCommit,
     node_version: process.version,
     summary,
     lectures: Object.fromEntries(
@@ -665,7 +701,10 @@ function cmdWorkerAssets(opts) {
           {
             latest_version: latest.version,
             bundle_checksum: latest.bundle_checksum,
+            source_repo: latest.source_repo || null,
+            source_commit: latest.source_commit || null,
             source_sha256: latest.source_sha256 || null,
+            released_by: latest.released_by || null,
           },
         ];
       })

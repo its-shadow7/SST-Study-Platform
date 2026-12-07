@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       lecture_id:
-        description: "Lecture note_id to validate, build, release, deploy, and activate (e.g. cn-t5-l06)"
+        description: "Lecture note_id to validate, build, release, persist, deploy, and activate (e.g. cn-t5-l06)"
         required: true
         type: string
       version:
@@ -12,13 +12,13 @@ on:
         required: false
         default: ""
         type: string
-      actor:
-        description: "Publisher identifier recorded in provenance and audit log (defaults to github.actor)"
+      release_note:
+        description: "Optional non-identity release note recorded in provenance"
         required: false
         default: ""
         type: string
       dry_run:
-        description: "Validate, build, and assemble assets without deploying Worker or mutating MongoDB"
+        description: "Validate and build without persisting to private repo, deploying Worker, or mutating MongoDB"
         required: true
         default: false
         type: boolean
@@ -40,19 +40,22 @@ jobs:
     steps:
       - name: Check out public application repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Validate lecture_id input and required production secrets (fail closed)
         env:
           LECTURE_ID: ${{ inputs.lecture_id }}
           DRY_RUN: ${{ inputs.dry_run }}
           PRIVATE_LECTURES_REPO: ${{ secrets.PRIVATE_LECTURES_REPO }}
-          PRIVATE_LECTURES_TOKEN: ${{ secrets.PRIVATE_LECTURES_TOKEN }}
+          PRIVATE_LECTURES_TOKEN: ${{ secrets.PRIVATE_LECTURES_WRITE_TOKEN || secrets.PRIVATE_LECTURES_TOKEN }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
           CONTENT_ORIGIN: ${{ secrets.CONTENT_ORIGIN }}
           CONTENT_CAPABILITY_SECRET: ${{ secrets.CONTENT_CAPABILITY_SECRET }}
           SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL }}
+          SMOKE_CLIENT_SECRET: ${{ secrets.SMOKE_CLIENT_SECRET }}
           SMOKE_BEARER_TOKEN: ${{ secrets.SMOKE_BEARER_TOKEN }}
         run: |
           if ! echo "$LECTURE_ID" | grep -Eq '^[a-z0-9][a-z0-9-]{2,63}$'; then
@@ -64,21 +67,27 @@ jobs:
             if [ -z "${!var}" ]; then missing="$missing $var"; fi
           done
           if [ "$DRY_RUN" != "true" ]; then
-            for var in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID MONGODB_URI CONTENT_ORIGIN CONTENT_CAPABILITY_SECRET SMOKE_BASE_URL SMOKE_BEARER_TOKEN; do
+            for var in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID MONGODB_URI CONTENT_ORIGIN CONTENT_CAPABILITY_SECRET SMOKE_BASE_URL; do
               if [ -z "${!var}" ]; then missing="$missing $var"; fi
             done
+            if [ -z "$SMOKE_CLIENT_SECRET" ] && [ -z "$SMOKE_BEARER_TOKEN" ]; then
+              missing="$missing SMOKE_CLIENT_SECRET(or SMOKE_BEARER_TOKEN)"
+            fi
           fi
           if [ -n "$missing" ]; then
             echo "::error::Missing required production environment secrets:$missing"
             exit 1
           fi
+          echo "RELEASE_ACTOR=${GITHUB_ACTOR}" >> "$GITHUB_ENV"
+          echo "PUBLIC_TOOL_COMMIT=${GITHUB_SHA}" >> "$GITHUB_ENV"
 
       - name: Check out private lecture content repository
         uses: actions/checkout@v7
         with:
           repository: ${{ secrets.PRIVATE_LECTURES_REPO }}
-          token: ${{ secrets.PRIVATE_LECTURES_TOKEN }}
+          token: ${{ secrets.PRIVATE_LECTURES_WRITE_TOKEN || secrets.PRIVATE_LECTURES_TOKEN }}
           path: .private-content
+          persist-credentials: true
 
       - name: Mount private lecture sources and published history locally
         env:
@@ -116,53 +125,76 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r api/requirements.txt
 
-      - name: Validate, build, release, and assemble Worker assets
+      - name: 1-2. Validate private source, build, release, and verify checksums
         env:
           LECTURE_ID: ${{ inputs.lecture_id }}
           DRY_RUN: ${{ inputs.dry_run }}
+          PRIVATE_LECTURES_REPO: ${{ secrets.PRIVATE_LECTURES_REPO }}
         run: |
           node scripts/lectures/cli.mjs validate --id "$LECTURE_ID"
           node scripts/lectures/cli.mjs build --id "$LECTURE_ID"
           if [ "$DRY_RUN" = "true" ]; then
             TMP_PUB="$(mktemp -d)"
             cp -R content/published/. "$TMP_PUB/" || true
-            node scripts/lectures/cli.mjs release --id "$LECTURE_ID" --published-dir "$TMP_PUB"
+            node scripts/lectures/cli.mjs release --id "$LECTURE_ID" --published-dir "$TMP_PUB" --source-commit "$PRIVATE_CONTENT_REV" --source-repo "$PRIVATE_LECTURES_REPO" --actor "$RELEASE_ACTOR"
             node scripts/lectures/cli.mjs verify-published --published-dir "$TMP_PUB"
             node scripts/lectures/cli.mjs worker-assets --published-dir "$TMP_PUB" --min-lectures 1
             rm -rf "$TMP_PUB"
           else
-            node scripts/lectures/cli.mjs release --id "$LECTURE_ID"
+            node scripts/lectures/cli.mjs release --id "$LECTURE_ID" --source-commit "$PRIVATE_CONTENT_REV" --source-repo "$PRIVATE_LECTURES_REPO" --actor "$RELEASE_ACTOR"
             node scripts/lectures/cli.mjs verify-published
-            node scripts/lectures/cli.mjs worker-assets --min-lectures 1
           fi
-          test -f infra/cloudflare-worker/public/release-provenance.json
-          python -c "import json, os; d = json.load(open('infra/cloudflare-worker/public/release-provenance.json')); print('Provenance:', json.dumps({'schema': d.get('schema_version'), 'lectures': len(d.get('lectures', {})), 'generated_at': d.get('generated_at'), 'private_rev': os.environ.get('PRIVATE_CONTENT_REV')}))"
 
-      - name: Upload release provenance artifact
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: lecture-release-provenance-${{ inputs.lecture_id }}
-          path: infra/cloudflare-worker/public/release-provenance.json
-          if-no-files-found: ignore
-          retention-days: 30
-
-      - name: Install Wrangler and deploy Cloudflare Worker
+      - name: 3. Persist immutable release history to private content repository
         if: ${{ !inputs.dry_run }}
-        working-directory: infra/cloudflare-worker
+        env:
+          LECTURE_ID: ${{ inputs.lecture_id }}
+        run: |
+          node scripts/lectures/persist_release.mjs --repo-dir .private-content --id "$LECTURE_ID" --actor "$RELEASE_ACTOR"
+
+      - name: 4. Assemble Worker assets and deploy Cloudflare Worker
+        if: ${{ !inputs.dry_run }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
+          node scripts/lectures/cli.mjs worker-assets --min-lectures 1
+          cd infra/cloudflare-worker
           npm ci
-          npx wrangler deploy
+          DEPLOY_OUT="$(npx wrangler deploy 2>&1)"
+          echo "$DEPLOY_OUT"
+          DEPLOY_ID="$(echo "$DEPLOY_OUT" | grep -Eo 'Current Version ID: [a-zA-Z0-9-]+' | awk '{print $4}' | tail -n1 || true)"
+          if [ -z "$DEPLOY_ID" ]; then
+            DEPLOY_ID="wrangler-deployed-$(date -u +%Y%m%dT%H%M%SZ)"
+          fi
+          echo "WORKER_DEPLOYMENT_ID=$DEPLOY_ID" >> "$GITHUB_ENV"
 
-      - name: Activate lecture version in MongoDB (with live Worker checksum check)
+      - name: 5. Verify live Worker manifest against expected bundle checksum
         if: ${{ !inputs.dry_run }}
         env:
           LECTURE_ID: ${{ inputs.lecture_id }}
           TARGET_VERSION: ${{ inputs.version }}
-          ACTOR: ${{ inputs.actor || github.actor }}
+          CONTENT_ORIGIN: ${{ secrets.CONTENT_ORIGIN }}
+          CONTENT_CAPABILITY_SECRET: ${{ secrets.CONTENT_CAPABILITY_SECRET }}
+        run: |
+          ARGS="--id $LECTURE_ID --verify-worker-only"
+          if [ -n "$TARGET_VERSION" ]; then
+            ARGS="$ARGS --version $TARGET_VERSION"
+          fi
+          python scripts/publish_lecture.py $ARGS
+
+      - name: 6. Run pre-activation production health and readiness checks
+        if: ${{ !inputs.dry_run }}
+        env:
+          SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL }}
+        run: |
+          python scripts/smoke_prod.py --health-only
+
+      - name: 7. Activate lecture version in MongoDB (CAS-safe)
+        if: ${{ !inputs.dry_run }}
+        env:
+          LECTURE_ID: ${{ inputs.lecture_id }}
+          TARGET_VERSION: ${{ inputs.version }}
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
           MONGODB_DB_NAME: ${{ secrets.MONGODB_DB_NAME || 'sst_study' }}
           ENVIRONMENT: production
@@ -170,17 +202,78 @@ jobs:
           CONTENT_ORIGIN: ${{ secrets.CONTENT_ORIGIN }}
           CONTENT_CAPABILITY_SECRET: ${{ secrets.CONTENT_CAPABILITY_SECRET }}
         run: |
-          ARGS="--id $LECTURE_ID --actor $ACTOR"
+          ARGS="--id $LECTURE_ID --actor $RELEASE_ACTOR --json-out $RUNNER_TEMP/activation.json"
           if [ -n "$TARGET_VERSION" ]; then
             ARGS="$ARGS --version $TARGET_VERSION"
           fi
           python scripts/publish_lecture.py $ARGS
+          ACT_VER="$(python -c "import json; print(json.load(open('$RUNNER_TEMP/activation.json'))['version'])")"
+          ACT_CHK="$(python -c "import json; print(json.load(open('$RUNNER_TEMP/activation.json'))['bundle_checksum'])")"
+          echo "ACTIVATED_VERSION=$ACT_VER" >> "$GITHUB_ENV"
+          echo "ACTIVATED_CHECKSUM=$ACT_CHK" >> "$GITHUB_ENV"
 
-      - name: Run authenticated read-only production smoke check
+      - name: 8. Run authenticated read-only smoke check (with compensating CAS rollback on failure)
         if: ${{ !inputs.dry_run }}
         env:
+          LECTURE_ID: ${{ inputs.lecture_id }}
           SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL }}
+          SMOKE_CLIENT_SECRET: ${{ secrets.SMOKE_CLIENT_SECRET }}
           SMOKE_BEARER_TOKEN: ${{ secrets.SMOKE_BEARER_TOKEN }}
           SMOKE_NOTE_ID: ${{ inputs.lecture_id }}
+          SMOKE_EXPECTED_VERSION: ${{ env.ACTIVATED_VERSION }}
+          SMOKE_EXPECTED_CHECKSUM: ${{ env.ACTIVATED_CHECKSUM }}
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          MONGODB_DB_NAME: ${{ secrets.MONGODB_DB_NAME || 'sst_study' }}
+          ENVIRONMENT: production
         run: |
+          set +e
           python scripts/smoke_prod.py --require-auth
+          SMOKE_STATUS=$?
+          set -e
+          if [ "$SMOKE_STATUS" -ne 0 ]; then
+            echo "::error::Post-activation authenticated smoke check failed (exit $SMOKE_STATUS); attempting compensating CAS rollback."
+            PREV_VER="$(python -c "import json; d=json.load(open('$RUNNER_TEMP/activation.json')); print('' if d.get('previous_version') is None else d['previous_version'])")"
+            ACT_REV="$(python -c "import json; d=json.load(open('$RUNNER_TEMP/activation.json')); print(d['activated_revision'])")"
+            if [ -n "$PREV_VER" ]; then
+              python scripts/publish_lecture.py --id "$LECTURE_ID" --rollback-to "$PREV_VER" --expected-revision "$ACT_REV" --actor "$RELEASE_ACTOR" --reason "Automatic compensating rollback after post-activation smoke check failure"
+              echo "ROLLBACK_PERFORMED=true" >> "$GITHUB_ENV"
+            else
+              echo "::warning::No previous HTML package version existed for '$LECTURE_ID'; manual intervention required."
+            fi
+            exit 1
+          fi
+
+      - name: 9. Write final non-secret release record
+        if: ${{ always() }}
+        env:
+          LECTURE_ID: ${{ inputs.lecture_id }}
+          RELEASE_NOTE: ${{ inputs.release_note }}
+          PRIVATE_LECTURES_REPO: ${{ secrets.PRIVATE_LECTURES_REPO }}
+          ROLLBACK_PERFORMED: ${{ env.ROLLBACK_PERFORMED || 'false' }}
+        run: |
+          if [ -f "content/published/index.json" ]; then
+            EXTRA=""
+            if [ "$ROLLBACK_PERFORMED" = "true" ]; then
+              EXTRA="--rollback-performed"
+            fi
+            python scripts/lectures/write_release_record.py \
+              --published-index content/published/index.json \
+              --lecture-id "$LECTURE_ID" \
+              --out "$RUNNER_TEMP/release-record.json" \
+              --private-repo "$PRIVATE_LECTURES_REPO" \
+              --public-commit "$PUBLIC_TOOL_COMMIT" \
+              --actor "$RELEASE_ACTOR" \
+              --release-note "$RELEASE_NOTE" \
+              --worker-deployment-id "${WORKER_DEPLOYMENT_ID:-}" \
+              --activation-json "$RUNNER_TEMP/activation.json" \
+              $EXTRA
+          fi
+
+      - name: Upload final release record artifact (non-secret provenance only)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lecture-release-record-${{ inputs.lecture_id }}
+          path: ${{ runner.temp }}/release-record.json
+          if-no-files-found: ignore
+          retention-days: 30

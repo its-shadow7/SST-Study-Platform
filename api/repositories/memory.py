@@ -256,6 +256,7 @@ class _InMemoryNotesRepo:
         *,
         actor: str,
         now_iso: str,
+        expected_revision: Optional[int] = None,
     ) -> dict:
         with self._store._note_lock:
             existing = self._store.get_note(note_id)
@@ -265,6 +266,13 @@ class _InMemoryNotesRepo:
                 raise ValueError("Lecture does not have an HTML package to roll back.")
             updated_doc = copy.deepcopy(existing)
             pkg = updated_doc["html_package"]
+            if expected_revision is not None:
+                current_rev = pkg.get("revision")
+                if current_rev is None or int(current_rev) != int(expected_revision):
+                    raise RuntimeError(
+                        f"Concurrent modification detected during rollback of '{note_id}'; "
+                        f"expected revision {expected_revision}, found {current_rev}."
+                    )
             versions = pkg.get("versions") or []
             target = next((v for v in versions if int(v.get("version", -1)) == version), None)
             if not target:
@@ -769,8 +777,9 @@ class _InMemoryAnnotationsRepo:
         limit: int = 50,
         offset: int = 0,
         cursor: Optional[str] = None,
-    ) -> Tuple[List[dict], int, Optional[str], bool]:
-        items, total = self.list_for_user(
+        include_total: Optional[bool] = None,
+    ) -> Tuple[List[dict], Optional[int], Optional[str], bool]:
+        items, raw_total = self.list_for_user(
             user_id=user_id,
             lecture_id=lecture_id,
             q=q,
@@ -783,6 +792,8 @@ class _InMemoryAnnotationsRepo:
             limit=max(len(self._store.annotations), 10000),
             offset=0,
         )
+        should_count = include_total if include_total is not None else (cursor is None)
+        total: Optional[int] = raw_total if should_count else None
         safe_limit = max(1, min(limit, 100))
         scope = annotation_cursor_scope(
             user_id=user_id,

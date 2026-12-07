@@ -261,23 +261,35 @@ class _MongoNotesRepo:
         *,
         actor: str,
         now_iso: str,
+        expected_revision: Optional[int] = None,
     ) -> dict:
         doc = self._col.find_one({"note_id": note_id}, {"_id": 0, "content_format": 1, "html_package": 1})
         if not doc:
             raise KeyError(note_id)
         if doc.get("content_format") != "html_package" or not doc.get("html_package"):
             raise ValueError("Lecture does not have an HTML package to roll back.")
-        versions = doc["html_package"].get("versions") or []
+        pkg = doc["html_package"]
+        versions = pkg.get("versions") or []
         target = next((v for v in versions if int(v.get("version", -1)) == version), None)
         if not target:
             raise LookupError(f"Version {version} not found in lecture version history.")
 
+        cas_filter: Dict[str, Any] = {
+            "note_id": note_id,
+            "content_format": "html_package",
+            "html_package.versions": {"$elemMatch": {"version": version}},
+        }
+        if expected_revision is not None:
+            current_rev = pkg.get("revision")
+            if current_rev is None or int(current_rev) != int(expected_revision):
+                raise RuntimeError(
+                    f"Concurrent modification detected during rollback of '{note_id}'; "
+                    f"expected revision {expected_revision}, found {current_rev}."
+                )
+            cas_filter["html_package.revision"] = int(expected_revision)
+
         saved = self._col.find_one_and_update(
-            {
-                "note_id": note_id,
-                "content_format": "html_package",
-                "html_package.versions": {"$elemMatch": {"version": version}},
-            },
+            cas_filter,
             {
                 "$set": {
                     "html_package.current_version": version,
@@ -295,6 +307,11 @@ class _MongoNotesRepo:
             projection={"_id": 0},
         )
         if not saved:
+            if expected_revision is not None:
+                raise RuntimeError(
+                    f"Concurrent modification detected during rollback of '{note_id}'; "
+                    f"expected revision {expected_revision}."
+                )
             raise LookupError(f"Version {version} not found in lecture version history.")
         return dict(saved)
 

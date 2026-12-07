@@ -33,12 +33,22 @@ from api.storage import (
 )
 
 
-def _verify_worker_assets_live(note_id: str, version: int, expected_checksum: str) -> None:
+def _verify_worker_assets_live(
+    note_id: str,
+    version: int,
+    expected_checksum: str,
+    *,
+    require_configured: bool = False,
+) -> None:
     origin = (settings.CONTENT_ORIGIN or "").rstrip("/")
     secret = (settings.CONTENT_CAPABILITY_SECRET or "").strip()
     if not origin or not secret:
+        if require_configured:
+            raise BundleValidationError(
+                "CONTENT_ORIGIN and CONTENT_CAPABILITY_SECRET are required for live Worker verification."
+            )
         return
-    if "127.0.0.1" in origin or "localhost" in origin:
+    if not require_configured and ("127.0.0.1" in origin or "localhost" in origin):
         return
     import requests
 
@@ -57,14 +67,11 @@ def _verify_worker_assets_live(note_id: str, version: int, expected_checksum: st
         )
 
 
-def publish_lecture(
-    note_id: str,
-    version: Optional[int] = None,
-    actor: str = "cli-publisher",
-    published_dir: Optional[Path] = None,
-    verify_live_worker: bool = False,
-) -> dict:
-    clean_id = note_id.lower().strip()
+def _load_and_verify_published_target(
+    clean_id: str,
+    version: Optional[int],
+    published_dir: Optional[Path],
+) -> tuple[int, dict, Path]:
     pub_root = Path(published_dir) if published_dir is not None else (ROOT_DIR / "content" / "published")
     index_path = pub_root / "index.json"
     if not index_path.is_file():
@@ -96,6 +103,67 @@ def publish_lecture(
         raise BundleValidationError(
             f"Checksum mismatch between {version_dir}/manifest.json and {index_path} for '{clean_id}' v{target_version}."
         )
+    return target_version, manifest, version_dir
+
+
+def verify_worker_bundle(
+    note_id: str,
+    version: Optional[int] = None,
+    published_dir: Optional[Path] = None,
+) -> tuple[int, str]:
+    clean_id = note_id.lower().strip()
+    target_version, manifest, _ = _load_and_verify_published_target(clean_id, version, published_dir)
+    _verify_worker_assets_live(
+        clean_id,
+        target_version,
+        manifest["bundle_checksum"],
+        require_configured=True,
+    )
+    return target_version, manifest["bundle_checksum"]
+
+
+def rollback_lecture_cli(
+    note_id: str,
+    version: int,
+    *,
+    actor: str = "cli-publisher",
+    expected_revision: Optional[int] = None,
+    reason: Optional[str] = None,
+) -> dict:
+    clean_id = note_id.lower().strip()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    repos = get_repositories()
+    updated = repos.notes.rollback_html_package_version(
+        clean_id,
+        int(version),
+        actor=actor,
+        now_iso=now_iso,
+        expected_revision=expected_revision,
+    )
+    repos.comments.add_audit_log(
+        action="lecture_version_rollback",
+        comment_id=f"lecture:{clean_id}:v{version}",
+        moderator_id=actor,
+        moderator_name=actor,
+        moderator_role="publisher",
+        note_id=clean_id,
+        reason=reason or f"Compensating CAS rollback to immutable version {version}",
+    )
+    return updated
+
+
+def publish_lecture(
+    note_id: str,
+    version: Optional[int] = None,
+    actor: str = "cli-publisher",
+    published_dir: Optional[Path] = None,
+    verify_live_worker: bool = False,
+    json_out: Optional[Path] = None,
+) -> dict:
+    clean_id = note_id.lower().strip()
+    target_version, manifest, version_dir = _load_and_verify_published_target(
+        clean_id, version, published_dir
+    )
 
     storage_prefix = f"lectures/{clean_id}/versions/{target_version}"
     backend = settings.LECTURE_STORAGE_BACKEND
@@ -136,6 +204,9 @@ def publish_lecture(
 
     repos = get_repositories()
     existing = repos.notes.get_by_id(clean_id) or {}
+    existing_pkg = existing.get("html_package") or {}
+    previous_version = existing_pkg.get("current_version")
+    previous_revision = existing_pkg.get("revision")
     term_label = manifest.get("term") or existing.get("term") or "Term 5"
     try:
         saved = repos.notes.publish_html_package_version(
@@ -163,6 +234,23 @@ def publish_lecture(
         )
     except Exception:
         pass
+
+    if json_out is not None:
+        saved_pkg = saved.get("html_package") or {}
+        summary = {
+            "note_id": clean_id,
+            "version": int(saved_pkg.get("current_version", target_version)),
+            "bundle_checksum": saved_pkg.get("content_checksum", manifest["bundle_checksum"]),
+            "previous_version": int(previous_version) if previous_version is not None else None,
+            "previous_revision": int(previous_revision) if previous_revision is not None else None,
+            "activated_revision": int(saved_pkg.get("revision", 1)),
+            "activated_at": now_iso,
+            "actor": actor,
+        }
+        out_path = Path(json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
     return saved
 
 
@@ -173,25 +261,51 @@ def main() -> int:
     parser.add_argument("--actor", default="cli-publisher", help="Publisher identifier")
     parser.add_argument("--published-dir", default=None, help="Override path to published bundles directory")
     parser.add_argument("--skip-live-check", action="store_true", help="Skip live Worker manifest checksum verification in worker_assets mode")
+    parser.add_argument("--verify-worker-only", action="store_true", help="Verify published bundle and live Worker manifest checksum without mutating MongoDB")
+    parser.add_argument("--json-out", default=None, help="Write structured activation metadata JSON to this path")
+    parser.add_argument("--rollback-to", type=int, default=None, help="Perform a CAS-guarded rollback to the specified immutable version")
+    parser.add_argument("--expected-revision", type=int, default=None, help="Expected html_package.revision for CAS-guarded rollback")
+    parser.add_argument("--reason", default="", help="Audit reason for rollback")
     args = parser.parse_args()
 
-    get_mongo_db()
     pub_dir = Path(args.published_dir) if args.published_dir else None
     try:
+        if args.verify_worker_only:
+            ver, chk = verify_worker_bundle(args.id, version=args.version, published_dir=pub_dir)
+            print(f"Verified live Worker manifest for '{args.id.lower().strip()}' v{ver} (checksum={chk})")
+            return 0
+
+        get_mongo_db()
+        if args.rollback_to is not None:
+            rb = rollback_lecture_cli(
+                args.id,
+                args.rollback_to,
+                actor=args.actor,
+                expected_revision=args.expected_revision,
+                reason=args.reason or None,
+            )
+            pkg = rb["html_package"]
+            print(
+                f"Rolled back '{rb['note_id']}' to version {pkg['current_version']} "
+                f"(revision={pkg.get('revision')}, checksum={pkg['content_checksum']})"
+            )
+            return 0
+
         result = publish_lecture(
             args.id,
             version=args.version,
             actor=args.actor,
             published_dir=pub_dir,
             verify_live_worker=not args.skip_live_check,
+            json_out=Path(args.json_out) if args.json_out else None,
         )
-    except (BundleValidationError, FileNotFoundError, RuntimeError) as exc:
+    except (BundleValidationError, FileNotFoundError, KeyError, LookupError, ValueError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     pkg = result["html_package"]
     print(
         f"Activated '{result['note_id']}' version {pkg['current_version']} "
-        f"(checksum={pkg['content_checksum']}, backend={settings.LECTURE_STORAGE_BACKEND})"
+        f"(revision={pkg.get('revision')}, checksum={pkg['content_checksum']}, backend={settings.LECTURE_STORAGE_BACKEND})"
     )
     return 0
 
