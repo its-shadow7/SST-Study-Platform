@@ -9,7 +9,7 @@ from api.core.dependencies import (
     get_current_student,
     require_note_access,
 )
-from api.core.moderation_providers import check_spam_heuristics, default_moderation_pipeline
+from api.core.moderation_providers import default_moderation_pipeline
 from api.core.rate_limiter import enforce_rate_limit
 from api.core.security import validate_csrf
 from api.core.timing import measure_stage

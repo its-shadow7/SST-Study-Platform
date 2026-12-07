@@ -1,4 +1,3 @@
-from datetime import datetime, timezone
 from typing import Any, Optional, List, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from api.schemas.auth import sanitize_stored_avatar_url

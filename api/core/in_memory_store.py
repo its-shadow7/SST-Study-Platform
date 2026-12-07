@@ -210,7 +210,7 @@ class InMemoryStore:
 
         with self._user_lock:
             user = self.users.get(user_id)
-            tombstoned_ids: Set[str] = set()
+            tombstoned_ids: set[str] = set()
             if user:
                 user["status"] = "deletion_pending"
                 user["deletion_started_at"] = now_str

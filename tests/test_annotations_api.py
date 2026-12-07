@@ -92,7 +92,7 @@ def test_annotations_crud_search_pagination_and_collections():
 
     # 5. Deleting collection unsets collection_id on annotations
     assert client.delete(f"/api/annotation-collections/{col_id}", headers={"x-csrf-token": csrf}).status_code == 204
-    after_col = client.get(f"/api/annotations?lecture_id=cn-t5-l06").json()
+    after_col = client.get("/api/annotations?lecture_id=cn-t5-l06").json()
     a1_after = next(i for i in after_col["items"] if i["id"] == a1["id"])
     assert a1_after["collection_id"] is None
 

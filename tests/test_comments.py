@@ -870,7 +870,7 @@ def test_mongo_comment_report_quarantine_promotion_is_concurrency_safe():
 
         def find_one_and_update(self, query, update, return_document=ReturnDocument.AFTER):
             with lock:
-                for key, d in docs.items():
+                for _key, d in docs.items():
                     if not _matches(d, query):
                         continue
                     for field, val in update.get("$addToSet", {}).items():

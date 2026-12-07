@@ -382,7 +382,7 @@ def test_mongo_concurrent_voting_and_username_race(mongo_db):
         return repos.comments.vote(target["id"], uid, act)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(_vote_worker, [(u["user_id"], act) for u, act in zip(registered, actions)]))
+        list(pool.map(_vote_worker, [(u["user_id"], act) for u, act in zip(registered, actions, strict=True)]))
 
     final_doc = repos.comments.get_by_id(target["id"])
     assert final_doc is not None

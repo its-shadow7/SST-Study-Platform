@@ -3,7 +3,6 @@ from datetime import datetime, timezone
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
-from api.core.config import settings
 from api.core.dependencies import (
     authenticate_and_require_note_access,
     get_current_student,

@@ -785,7 +785,7 @@ def test_delete_account_cleans_private_data_and_anonymizes_threads(dev_client):
         assert id_a not in stored_bob["reported_by"]
 
         # Audit log identity & snippet scrubbed
-        matching_logs = [l for l in in_memory_store.audit_logs if l.get("comment_id") == leaf_c["id"]]
+        matching_logs = [log for log in in_memory_store.audit_logs if log.get("comment_id") == leaf_c["id"]]
         assert matching_logs
         assert matching_logs[0]["moderator_id"] == "[deleted]"
         assert matching_logs[0]["moderator_name"] == "Deleted User"
@@ -794,7 +794,7 @@ def test_delete_account_cleans_private_data_and_anonymizes_threads(dev_client):
         in_memory_store.delete_note(note_id)
         for cid in [cid for cid, c in list(in_memory_store.comments.items()) if c.get("note_id") == note_id]:
             del in_memory_store.comments[cid]
-        in_memory_store.audit_logs = [l for l in in_memory_store.audit_logs if l.get("note_id") != note_id]
+        in_memory_store.audit_logs = [log for log in in_memory_store.audit_logs if log.get("note_id") != note_id]
 
 
 def test_public_profile_filters_recent_comments_by_viewer_permissions(dev_mode):

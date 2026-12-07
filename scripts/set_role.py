@@ -31,7 +31,7 @@ def main():
     db = get_mongo_db()
     if db is None:
         print("\n[!] MongoDB Atlas connection is not configured or unavailable.")
-        print(f"    Check your MONGODB_URI setting in .env.")
+        print("    Check your MONGODB_URI setting in .env.")
         sys.exit(1)
 
     if sys.argv[1] == "--list":
@@ -76,7 +76,7 @@ def main():
         print("    Ensure the student has logged in at least once via Google GIS.")
         sys.exit(1)
 
-    res = db[Collections.USERS].update_one(
+    db[Collections.USERS].update_one(
         {"_id": user["_id"]},
         {"$set": {"role": new_role}}
     )
