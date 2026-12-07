@@ -10,9 +10,9 @@ on:
         default: "cn-t5-l02"
         type: string
       require_auth:
-        description: "Fail if SMOKE_BEARER_TOKEN is missing"
+        description: "Require authenticated smoke checks (default true)"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -38,7 +38,8 @@ jobs:
       - name: Run read-only production smoke script
         env:
           SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL || 'https://sst-study-platform.vercel.app' }}
+          SMOKE_CLIENT_SECRET: ${{ secrets.SMOKE_CLIENT_SECRET }}
           SMOKE_BEARER_TOKEN: ${{ secrets.SMOKE_BEARER_TOKEN }}
           SMOKE_NOTE_ID: ${{ inputs.note_id }}
-          SMOKE_REQUIRE_AUTH: ${{ inputs.require_auth }}
+          SMOKE_REQUIRE_AUTH: ${{ github.event_name == 'workflow_dispatch' && inputs.require_auth || 'true' }}
         run: python scripts/smoke_prod.py

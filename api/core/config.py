@@ -121,6 +121,7 @@ class Settings(BaseModel):
     # Observability / Server-Timing Exposure
     ENABLE_SERVER_TIMING: Optional[bool] = Field(default=None)
     SERVER_TIMING_DEBUG_TOKEN: str = Field(default="")
+    SMOKE_CLIENT_SECRET: str = Field(default="")
 
     # HTML Lecture Storage & Protected Content Delivery
     LECTURE_STORAGE_BACKEND: Literal["local", "s3", "worker_assets"] = Field(default="local")
@@ -261,6 +262,7 @@ class Settings(BaseModel):
             REFRESH_TOKEN_EXPIRE_DAYS=_env_int("REFRESH_TOKEN_EXPIRE_DAYS", 7),
             MONGODB_URI=_env_str("MONGODB_URI", ""),
             MONGODB_DB_NAME=_env_str("MONGODB_DB_NAME", "sst_study"),
+            SMOKE_CLIENT_SECRET=_env_str("SMOKE_CLIENT_SECRET", ""),
             UPSTASH_REDIS_REST_URL=_env_str("UPSTASH_REDIS_REST_URL", ""),
             UPSTASH_REDIS_REST_TOKEN=_env_str("UPSTASH_REDIS_REST_TOKEN", ""),
             OPENAI_API_KEY=_env_str("OPENAI_API_KEY", ""),

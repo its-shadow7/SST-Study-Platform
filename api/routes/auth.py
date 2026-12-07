@@ -1,3 +1,4 @@
+import hmac
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,7 @@ from api.core.rate_limiter import check_rate_limit_async, enforce_rate_limit
 from api.core.security import (
     clear_auth_cookies,
     create_access_jwt,
+    create_smoke_readonly_jwt,
     decode_access_jwt,
     extract_batch_info,
     extract_sub_from_expired_or_valid_jwt,
@@ -294,6 +296,40 @@ async def refresh_session(
     set_auth_cookies(response, new_access_jwt, new_raw_refresh)
 
     return AuthResponse(user=_to_user_response(user_doc, batch_info), csrf_token=csrf_token)
+
+
+@router.post("/api/auth/smoke-token")
+async def issue_smoke_readonly_token(request: Request):
+    """
+    Mints a short-lived (120s) read-only JWT for automated production smoke checks
+    when presented with the configured SMOKE_CLIENT_SECRET in `X-Smoke-Secret`.
+    """
+    await check_rate_limit_async(
+        request,
+        action="smoke_token",
+        identifier="smoke",
+        max_requests=30,
+        window_seconds=60,
+    )
+    configured_secret = (settings.SMOKE_CLIENT_SECRET or "").strip()
+    if len(configured_secret) < 32:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Read-only smoke token endpoint is not configured.",
+        )
+    provided_secret = (request.headers.get("x-smoke-secret") or "").strip()
+    if not provided_secret or not hmac.compare_digest(provided_secret, configured_secret):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid smoke client secret.",
+        )
+    token = create_smoke_readonly_jwt(ttl_seconds=120)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_in": 120,
+        "scope": "read_only_smoke",
+    }
 
 
 def _resolve_logout_caller_sub(request: Request, repos: RepositoryBundle) -> Optional[str]:

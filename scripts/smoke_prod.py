@@ -50,6 +50,23 @@ def _http_get_json(
         return exc.code, None, elapsed_ms
 
 
+def _http_post_json(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 15.0,
+) -> Tuple[int, Any, float]:
+    req = urllib.request.Request(url, data=b"", method="POST", headers=headers or {})
+    start = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            elapsed_ms = round((time.perf_counter() - start) * 1000, 1)
+            return resp.status, json.loads(raw), elapsed_ms
+    except urllib.error.HTTPError as exc:
+        elapsed_ms = round((time.perf_counter() - start) * 1000, 1)
+        return exc.code, None, elapsed_ms
+
+
 def _record_result(name: str, ok: bool, latency_ms: float, detail: str = "") -> bool:
     tag = "PASS" if ok else "FAIL"
     suffix = f" ({detail})" if detail else ""
@@ -62,7 +79,12 @@ def main() -> int:
     parser.add_argument(
         "--require-auth",
         action="store_true",
-        help="Fail if SMOKE_BEARER_TOKEN is missing instead of skipping authenticated checks.",
+        help="Fail if SMOKE_CLIENT_SECRET / SMOKE_BEARER_TOKEN is missing instead of skipping authenticated checks.",
+    )
+    parser.add_argument(
+        "--health-only",
+        action="store_true",
+        help="Run only unauthenticated health, readiness, curriculum, and nonce checks.",
     )
     args = parser.parse_args()
     require_auth = args.require_auth or os.environ.get("SMOKE_REQUIRE_AUTH", "").strip() in ("1", "true", "yes")
@@ -81,7 +103,10 @@ def main() -> int:
         return 1
 
     note_id = (os.environ.get("SMOKE_NOTE_ID") or "cn-t5-l02").strip()
+    smoke_secret = (os.environ.get("SMOKE_CLIENT_SECRET") or "").strip()
     bearer_token = (os.environ.get("SMOKE_BEARER_TOKEN") or "").strip()
+    expected_version_raw = (os.environ.get("SMOKE_EXPECTED_VERSION") or "").strip()
+    expected_checksum = (os.environ.get("SMOKE_EXPECTED_CHECKSUM") or "").strip()
 
     failures = 0
 
@@ -144,11 +169,34 @@ def main() -> int:
         _record_result("GET /api/auth/nonce", False, 0.0, f"error={type(exc).__name__}")
         failures += 1
 
-    # 5. Authenticated read-only checks
+    if args.health_only:
+        if failures:
+            print(f"Pre-activation health smoke finished with {failures} failure(s).", file=sys.stderr)
+            return 1
+        print("All pre-activation health/readiness checks passed.")
+        return 0
+
+    # 5. Authenticated read-only checks (prefer short-lived service JWT via SMOKE_CLIENT_SECRET)
+    if not bearer_token and smoke_secret:
+        try:
+            code, tok_body, ms = _http_post_json(
+                f"{base_url}/api/auth/smoke-token",
+                headers={"X-Smoke-Secret": smoke_secret},
+            )
+            if code == 200 and isinstance(tok_body, dict) and tok_body.get("access_token"):
+                bearer_token = str(tok_body["access_token"])
+                _record_result("POST /api/auth/smoke-token", True, ms, f"status={code}")
+            else:
+                _record_result("POST /api/auth/smoke-token", False, ms, f"status={code}")
+                failures += 1
+        except Exception as exc:
+            _record_result("POST /api/auth/smoke-token", False, 0.0, f"error={type(exc).__name__}")
+            failures += 1
+
     if not bearer_token:
         msg = (
             "Authenticated endpoints (/api/notes, note detail, comments) skipped — "
-            "SMOKE_BEARER_TOKEN not provided."
+            "neither SMOKE_CLIENT_SECRET nor SMOKE_BEARER_TOKEN provided."
         )
         if require_auth:
             _record_result("Authenticated smoke checks", False, 0.0, msg)
@@ -182,6 +230,18 @@ def main() -> int:
                 and body.get("note_id") == note_id
                 and isinstance(body.get("sections"), list)
             )
+            pkg = body.get("html_package") if isinstance(body, dict) else None
+            if ok and isinstance(body, dict) and body.get("content_format") == "html_package":
+                ok = (
+                    isinstance(pkg, dict)
+                    and isinstance(pkg.get("current_version"), int)
+                    and pkg.get("current_version", 0) >= 1
+                    and bool(pkg.get("content_checksum"))
+                )
+            if ok and expected_version_raw:
+                ok = isinstance(pkg, dict) and int(pkg.get("current_version", -1)) == int(expected_version_raw)
+            if ok and expected_checksum:
+                ok = isinstance(pkg, dict) and pkg.get("content_checksum") == expected_checksum
             if not _record_result(f"GET /api/notes/{note_id}", ok, ms, f"status={code}"):
                 failures += 1
         except Exception as exc:

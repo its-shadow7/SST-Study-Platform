@@ -380,6 +380,33 @@ def create_access_jwt(sub: str, email: str, role: Optional[str] = None) -> str:
     )
 
 
+def create_smoke_readonly_jwt(ttl_seconds: int = 120) -> str:
+    """
+    Creates a short-lived RS256 access JWT scoped strictly to read-only smoke checks.
+    Cannot be used for mutations (POST/PATCH/DELETE) or moderator/admin routes.
+    """
+    pem_bytes = settings.get_private_key_pem()
+    if not pem_bytes:
+        raise RuntimeError("JWT_PRIVATE_KEY_B64 is not configured.")
+
+    now = datetime.now(timezone.utc)
+    safe_ttl = max(30, min(int(ttl_seconds), 300))
+    exp = now + timedelta(seconds=safe_ttl)
+    kid = _derive_kid()
+    payload = {
+        "iss": settings.JWT_ISSUER,
+        "aud": settings.JWT_AUDIENCE,
+        "sub": "service:smoke-readonly",
+        "email": "smoke-readonly@internal.local",
+        "role": "smoke_readonly",
+        "scope": "read_only_smoke",
+        "iat": int(now.timestamp()),
+        "exp": int(exp.timestamp()),
+        "jti": secrets.token_hex(16),
+    }
+    return jwt.encode(payload, pem_bytes, algorithm="RS256", headers={"kid": kid})
+
+
 def decode_access_jwt(token_str: str) -> Dict:
     pem_bytes = settings.get_public_key_pem()
     if not pem_bytes:

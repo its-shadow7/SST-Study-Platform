@@ -44,7 +44,7 @@ def _timed_call(timer: Optional[RequestTimer], metric: str, fn, *args):
             timer.add(metric, (time.perf_counter() - start) * 1000.0)
 
 
-def _extract_and_verify_jwt_sub(request: Request) -> str:
+def _extract_and_verify_jwt_claims(request: Request) -> dict:
     """Extracts cookie/Bearer JWT and validates signature/claims before any DB query."""
     access_token = request.cookies.get("access_token")
     if not access_token:
@@ -58,8 +58,12 @@ def _extract_and_verify_jwt_sub(request: Request) -> str:
             detail="Authentication required: No access token provided.",
         )
 
-    claims = decode_access_jwt(access_token)
-    return claims.get("sub")
+    return decode_access_jwt(access_token)
+
+
+def _extract_and_verify_jwt_sub(request: Request) -> str:
+    """Extracts cookie/Bearer JWT and returns verified subject claim."""
+    return _extract_and_verify_jwt_claims(request).get("sub")
 
 
 def _authorize_user_doc(user: Optional[dict]) -> dict:
@@ -103,6 +107,27 @@ def _authorize_note_doc(doc: Optional[dict], clean_id: str, user: dict) -> dict:
     return doc
 
 
+def _smoke_principal_from_claims(claims: dict, request: Request) -> Optional[dict]:
+    if claims.get("scope") == "read_only_smoke" and claims.get("sub") == "service:smoke-readonly":
+        if request.method not in ("GET", "HEAD"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Read-only smoke principal cannot perform mutations.",
+            )
+        return {
+            "_id": "service:smoke-readonly",
+            "user_id": "service:smoke-readonly",
+            "google_sub_id": "service:smoke-readonly",
+            "email": "smoke-readonly@internal.local",
+            "display_name": "Read-Only Smoke Monitor",
+            "role": "smoke_readonly",
+            "status": "active",
+            "is_smoke_readonly": True,
+            "max_allowed_term": settings.TOTAL_TERMS,
+        }
+    return None
+
+
 def get_current_student(request: Request) -> dict:
     """
     Synchronous dependency (executed by FastAPI in the worker threadpool).
@@ -111,7 +136,11 @@ def get_current_student(request: Request) -> dict:
     Returns active user document with user_id mapped to stringified _id.
     """
     with measure_stage("auth_work"):
-        sub = _extract_and_verify_jwt_sub(request)
+        claims = _extract_and_verify_jwt_claims(request)
+        smoke_user = _smoke_principal_from_claims(claims, request)
+        if smoke_user is not None:
+            return smoke_user
+        sub = claims.get("sub")
         repos = get_repositories()
     with measure_sequential_db("db_user"):
         user = repos.users.get_by_sub(sub)
@@ -146,6 +175,8 @@ def require_moderator(request: Request) -> dict:
 
 def get_user_max_allowed_term(user: dict) -> int:
     """Calculates max allowed curriculum term for user, with moderator/admin full bypass."""
+    if user.get("is_smoke_readonly"):
+        return settings.TOTAL_TERMS
     role = user.get("role", "student")
     if role in ("moderator", "admin"):
         return settings.TOTAL_TERMS
@@ -217,7 +248,12 @@ def authenticate_and_require_note_access(
     loader = repos.notes.get_access_meta if metadata_only else repos.notes.get_by_id
 
     with measure_stage("auth_work"):
-        sub = _extract_and_verify_jwt_sub(request)
+        claims = _extract_and_verify_jwt_claims(request)
+        smoke_user = _smoke_principal_from_claims(claims, request)
+        if smoke_user is not None:
+            doc = require_note_access(clean_id, smoke_user, repos, metadata_only=metadata_only)
+            return smoke_user, doc
+        sub = claims.get("sub")
 
     db_start = time.perf_counter()
     user_fut = _DB_READ_EXECUTOR.submit(
