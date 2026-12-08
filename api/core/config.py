@@ -64,6 +64,7 @@ class Settings(BaseModel):
     JWT_AUDIENCE: str = Field(default="sst-students")
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=15, ge=1)
     REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=7, ge=1)
+    REFRESH_ROTATION_GRACE_SECONDS: int = Field(default=10, ge=0, le=60)
 
     # Database
     MONGODB_URI: str = Field(default="")
@@ -122,6 +123,8 @@ class Settings(BaseModel):
     ENABLE_SERVER_TIMING: Optional[bool] = Field(default=None)
     SERVER_TIMING_DEBUG_TOKEN: str = Field(default="")
     SMOKE_CLIENT_SECRET: str = Field(default="")
+    SENTRY_DSN: str = Field(default="")
+    SENTRY_TRACES_SAMPLE_RATE: float = Field(default=0.0, ge=0.0, le=1.0)
 
     # HTML Lecture Storage & Protected Content Delivery
     LECTURE_STORAGE_BACKEND: Literal["local", "s3", "worker_assets"] = Field(default="local")
@@ -260,6 +263,7 @@ class Settings(BaseModel):
             JWT_AUDIENCE=_env_str("JWT_AUDIENCE", "sst-students"),
             ACCESS_TOKEN_EXPIRE_MINUTES=_env_int("ACCESS_TOKEN_EXPIRE_MINUTES", 15),
             REFRESH_TOKEN_EXPIRE_DAYS=_env_int("REFRESH_TOKEN_EXPIRE_DAYS", 7),
+            REFRESH_ROTATION_GRACE_SECONDS=_env_int("REFRESH_ROTATION_GRACE_SECONDS", 10),
             MONGODB_URI=_env_str("MONGODB_URI", ""),
             MONGODB_DB_NAME=_env_str("MONGODB_DB_NAME", "sst_study"),
             SMOKE_CLIENT_SECRET=_env_str("SMOKE_CLIENT_SECRET", ""),

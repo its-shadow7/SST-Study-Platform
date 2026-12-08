@@ -2,6 +2,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from api.core.dependencies import get_current_student
+from api.core.rate_limiter import check_rate_limit
 from api.core.security import validate_csrf
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.comment import NotificationItem, NotificationListResponse
@@ -33,6 +34,7 @@ def mark_notification_as_read(
 ):
     """Synchronous handler (threadpool): marks a notification as read."""
     validate_csrf(request, expected_sub=user.get("google_sub_id"))
+    check_rate_limit(request, action="notification_read", identifier=user["user_id"], max_requests=60, window_seconds=60)
     clean_id = notif_id.strip()
     if not repos.notifications.mark_read(clean_id, user["user_id"]):
         raise HTTPException(
@@ -50,5 +52,6 @@ def mark_all_notifications_read(
 ):
     """Synchronous handler (threadpool): marks all user notifications as read."""
     validate_csrf(request, expected_sub=user.get("google_sub_id"))
+    check_rate_limit(request, action="notification_read", identifier=user["user_id"], max_requests=60, window_seconds=60)
     count = repos.notifications.mark_all_read(user["user_id"])
     return {"success": True, "marked_count": count}

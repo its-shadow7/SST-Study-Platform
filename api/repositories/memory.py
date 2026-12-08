@@ -76,6 +76,17 @@ class _InMemoryUsersRepo:
     def rotate_session(self, old_hash: str, new_hash: str, new_expires: datetime) -> bool:
         return self._store.rotate_session(old_hash, new_hash, new_expires)
 
+    def consume_refresh_session(
+        self,
+        old_hash: str,
+        new_hash: str,
+        new_expires: datetime,
+        grace_seconds: int = 10,
+    ) -> Tuple[str, Optional[dict]]:
+        return self._store.consume_refresh_session(
+            old_hash, new_hash, new_expires, grace_seconds=grace_seconds
+        )
+
     def revoke_session(self, refresh_hash: str) -> None:
         self._store.revoke_session(refresh_hash)
 
@@ -685,6 +696,16 @@ class _InMemoryNotificationsRepo:
         link: Optional[str] = None,
     ) -> None:
         self._store.add_notification(user_id, notif_type, title, message, link)
+
+    def create_many(self, notifications: List[dict]) -> None:
+        for item in notifications:
+            self._store.add_notification(
+                item["user_id"],
+                item["notif_type"],
+                item["title"],
+                item["message"],
+                item.get("link"),
+            )
 
     def list_for_user(self, user_id: str, limit: int = 20) -> Tuple[List[dict], int]:
         items = self._store.get_notifications(user_id, limit=limit)

@@ -194,6 +194,7 @@ export default {
         'Cache-Control': 'private, max-age=300',
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
+        'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
         'Content-Security-Policy': csp,
       },
     });

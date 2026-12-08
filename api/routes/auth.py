@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 
 from api.core.config import settings
 from api.core.dependencies import (
@@ -27,6 +28,7 @@ from api.core.security import (
     invalidate_csrf_token,
     is_dev_mock_login_allowed,
     is_special_email,
+    set_access_cookie,
     set_auth_cookies,
     validate_csrf,
     verify_google_id_token,
@@ -169,15 +171,31 @@ def _create_google_login_session(
 def _rotate_refresh_session(
     refresh_token: str,
     repos: RepositoryBundle,
-) -> tuple[dict, dict, str, str, str]:
-    """Synchronous refresh session validation, rotation, and CSRF creation (threadpool)."""
+) -> tuple[str, dict, dict, str, Optional[str], str]:
+    """Synchronous refresh session validation, atomic rotation/grace handling, and CSRF creation."""
     old_hash = hash_token(refresh_token)
-    session = repos.users.get_active_session(old_hash)
-    if not session:
-        raise HTTPException(status_code=401, detail="Refresh session is expired or revoked.")
+    new_raw_refresh, new_refresh_hash = generate_refresh_token()
+    new_expires = datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    outcome, session = repos.users.consume_refresh_session(
+        old_hash,
+        new_refresh_hash,
+        new_expires,
+        grace_seconds=settings.REFRESH_ROTATION_GRACE_SECONDS,
+    )
+    if outcome == "reused":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token reuse detected; session revoked.",
+        )
+    if outcome == "invalid" or not session:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh session is expired, revoked, or already rotated.",
+        )
 
     user_doc = repos.users.get_by_id(session["user_id"])
     if not user_doc or user_doc.get("status") != "active":
+        repos.users.revoke_session(session.get("refresh_token_hash", old_hash))
         raise HTTPException(status_code=401, detail="Account is disabled or not found.")
 
     email = user_doc["email"]
@@ -186,19 +204,11 @@ def _rotate_refresh_session(
         email, allow_dev_keywords=is_dev_mock_login_allowed()
     )
 
-    new_raw_refresh, new_refresh_hash = generate_refresh_token()
-    new_expires = datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
-    rotated = repos.users.rotate_session(old_hash, new_refresh_hash, new_expires)
-    if not rotated:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh session is expired, revoked, or already rotated.",
-        )
-
     user_role = user_doc.get("role") or ("admin" if is_special_email(email) else "student")
     new_access_jwt = create_access_jwt(sub=sub, email=email, role=user_role)
     csrf_token = generate_csrf_token(sub=sub)
-    return user_doc, batch_info, new_access_jwt, new_raw_refresh, csrf_token
+    rotated_raw = new_raw_refresh if outcome == "rotated" else None
+    return outcome, user_doc, batch_info, new_access_jwt, rotated_raw, csrf_token
 
 
 @router.get("/api/auth/nonce")
@@ -270,30 +280,45 @@ async def refresh_session(
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     """Async handler: awaits async rate limiter, offloads blocking session rotation."""
+    validate_csrf(request, require_token=False)
+
     refresh_token = request.cookies.get("refresh_token")
     if not refresh_token:
-        raise HTTPException(status_code=401, detail="Missing refresh token cookie.")
+        err_resp = JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"detail": "Missing refresh token cookie."},
+        )
+        clear_auth_cookies(err_resp)
+        return err_resp
 
     await check_rate_limit_async(
         request,
         action="refresh",
-        identifier=refresh_token[:16],
+        identifier="refresh_ip",
         max_requests=settings.RATE_LIMIT_REFRESH_MAX,
         window_seconds=settings.RATE_LIMIT_REFRESH_WINDOW,
     )
 
     try:
-        user_doc, batch_info, new_access_jwt, new_raw_refresh, csrf_token = await run_in_threadpool(
+        outcome, user_doc, batch_info, new_access_jwt, new_raw_refresh, csrf_token = await run_in_threadpool(
             _rotate_refresh_session,
             refresh_token,
             repos,
         )
     except HTTPException as exc:
         if exc.status_code in (401, 403):
-            clear_auth_cookies(response)
+            err_resp = JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": exc.detail},
+            )
+            clear_auth_cookies(err_resp)
+            return err_resp
         raise
 
-    set_auth_cookies(response, new_access_jwt, new_raw_refresh)
+    if outcome == "rotated" and new_raw_refresh:
+        set_auth_cookies(response, new_access_jwt, new_raw_refresh)
+    else:
+        set_access_cookie(response, new_access_jwt)
 
     return AuthResponse(user=_to_user_response(user_doc, batch_info), csrf_token=csrf_token)
 
@@ -555,19 +580,20 @@ def list_bookmarks(
 
 
 @router.put("/api/bookmarks/{note_id}", response_model=BookmarkActionResponse)
-def add_bookmark(
+async def add_bookmark(
     note_id: str,
     request: Request,
     response: Response,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Synchronous handler (threadpool): bookmarks an accessible lecture note."""
+    """Bookmarks an accessible lecture note."""
     validate_csrf(request, expected_sub=user.get("google_sub_id"))
-    note = require_note_access(note_id, user, repos, metadata_only=True)
+    await check_rate_limit_async(request, action="bookmark", identifier=user["user_id"], max_requests=60, window_seconds=60)
+    note = await run_in_threadpool(require_note_access, note_id, user, repos, metadata_only=True)
     clean_note_id = note["note_id"]
 
-    created = repos.bookmarks.add(user["user_id"], clean_note_id)
+    created = await run_in_threadpool(repos.bookmarks.add, user["user_id"], clean_note_id)
     if created:
         response.status_code = status.HTTP_201_CREATED
         return BookmarkActionResponse(note_id=clean_note_id, status="created")
@@ -575,13 +601,14 @@ def add_bookmark(
 
 
 @router.delete("/api/bookmarks/{note_id}", status_code=204)
-def delete_bookmark(
+async def delete_bookmark(
     note_id: str,
     request: Request,
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Synchronous handler (threadpool): removes a bookmark."""
+    """Removes a bookmark."""
     validate_csrf(request, expected_sub=user.get("google_sub_id"))
-    repos.bookmarks.remove(user["user_id"], note_id.lower().strip())
+    await check_rate_limit_async(request, action="bookmark", identifier=user["user_id"], max_requests=60, window_seconds=60)
+    await run_in_threadpool(repos.bookmarks.remove, user["user_id"], note_id.lower().strip())
     return Response(status_code=204)

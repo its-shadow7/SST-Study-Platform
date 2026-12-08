@@ -108,6 +108,12 @@ export const App: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col font-sans selection:bg-blue-500/30">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[100] focus:px-3 focus:py-2 focus:rounded-lg focus:bg-blue-600 focus:text-white focus:text-xs focus:font-semibold focus:shadow-lg"
+      >
+        Skip to main content
+      </a>
       {/* Global Navbar (shown everywhere except login wall) */}
       {!isLoginPage && (
         <Navbar
@@ -135,7 +141,7 @@ export const App: React.FC = () => {
       )}
 
       {/* Main Content Router */}
-      <div className="flex-1 flex flex-col">
+      <main id="main-content" tabIndex={-1} className="flex-1 flex flex-col focus:outline-none">
         <ErrorBoundary>
           <Suspense fallback={<PageLoadingFallback />}>
             <Routes>
@@ -352,7 +358,7 @@ export const App: React.FC = () => {
             </Routes>
           </Suspense>
         </ErrorBoundary>
-      </div>
+      </main>
 
       {/* Global Command Palette Search Overlay */}
       <SearchModal

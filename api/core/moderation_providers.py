@@ -19,6 +19,27 @@ _FAILURE_LOG_INTERVAL_SECONDS = 60.0
 _obs_lock = threading.Lock()
 _last_provider_state: Dict[str, tuple[str, Optional[str]]] = {}
 _last_failure_log_ts: Dict[str, float] = {}
+_openai_async_client: Optional[httpx.AsyncClient] = None
+
+
+def _get_openai_async_client() -> httpx.AsyncClient:
+    """Return a shared pooled AsyncClient for OpenAI moderation requests."""
+    global _openai_async_client
+    if _openai_async_client is None or _openai_async_client.is_closed:
+        _openai_async_client = httpx.AsyncClient(
+            timeout=4.0,
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+    return _openai_async_client
+
+
+async def close_moderation_clients() -> None:
+    """Close shared HTTP client resources used by moderation providers."""
+    global _openai_async_client
+    client = _openai_async_client
+    _openai_async_client = None
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 def reset_moderation_observability() -> None:
@@ -168,15 +189,15 @@ class OpenAIModerationProvider:
             )
 
         try:
-            async with httpx.AsyncClient(timeout=4.0) as client:
-                resp = await client.post(
-                    "https://api.openai.com/v1/moderations",
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={"input": text},
-                )
+            client = _get_openai_async_client()
+            resp = await client.post(
+                "https://api.openai.com/v1/moderations",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={"input": text},
+            )
         except httpx.TimeoutException:
             _record_provider_observation(self.name, "unavailable", "timeout")
             return ModerationProviderResult(

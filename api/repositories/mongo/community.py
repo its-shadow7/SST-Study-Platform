@@ -709,24 +709,9 @@ class _MongoCommentsRepo:
                     {
                         "$lookup": {
                             "from": Collections.NOTES,
-                            "let": {"nid": "$_clean_note_id"},
+                            "localField": "_clean_note_id",
+                            "foreignField": "note_id",
                             "pipeline": [
-                                {
-                                    "$match": {
-                                        "$expr": {
-                                            "$eq": [
-                                                {
-                                                    "$toLower": {
-                                                        "$trim": {
-                                                            "input": {"$ifNull": ["$note_id", ""]}
-                                                        }
-                                                    }
-                                                },
-                                                "$$nid",
-                                            ]
-                                        }
-                                    }
-                                },
                                 {
                                     "$project": {
                                         "_id": 0,
@@ -843,6 +828,27 @@ class _MongoNotificationsRepo:
             })
         except Exception as exc:
             logger.warning("Failed to save notification: %s", exc)
+
+    def create_many(self, notifications: List[dict]) -> None:
+        if not notifications:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        docs = [
+            {
+                "user_id": item["user_id"],
+                "type": item["notif_type"],
+                "title": item["title"],
+                "message": item["message"],
+                "link": item.get("link"),
+                "read": False,
+                "created_at": now_iso,
+            }
+            for item in notifications
+        ]
+        try:
+            self._col.insert_many(docs, ordered=False)
+        except Exception as exc:
+            logger.warning("Failed to batch-save notifications: %s", exc)
 
     def list_for_user(self, user_id: str, limit: int = 20) -> Tuple[List[dict], int]:
         items = []

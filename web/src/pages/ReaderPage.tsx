@@ -425,7 +425,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
       />
 
       {/* 2. Center Island: Reading Workspace */}
-      <main className="flex-1 min-w-0 flex flex-col items-center px-3 sm:px-5 py-4 overflow-y-auto">
+      <section aria-label="Lecture reading workspace" className="flex-1 min-w-0 flex flex-col items-center px-3 sm:px-5 py-4 overflow-y-auto">
         {/* Zen Mode un-collapse button (when collapsed on desktop) */}
         {isZenMode && (
           <button
@@ -937,7 +937,7 @@ export const ReaderPage: React.FC<ReaderPageProps> = ({
             </article>
           )}
         </div>
-      </main>
+      </section>
 
       {/* Contextual Selection / Edit Annotation Toolbar */}
       {(pendingSelection || editingAnnotation) && (

@@ -180,15 +180,16 @@ sequenceDiagram
 | Collection | Key Indexes & Purpose |
 | :--- | :--- |
 | `users` | `google_sub_id` (unique), `username` (unique, sparse); role (`student`/`moderator`/`admin`), `active_term`, `batch_year`, `max_allowed_term` |
-| `sessions` | `refresh_token_hash` (unique), TTL on `expires_at`; supports atomic refresh rotation & revocation |
+| `sessions` | `refresh_token_hash` (unique), `previous_refresh_token_hash` (sparse), `user_id`, TTL on `expires_at`; supports atomic refresh rotation & concurrency grace |
 | `notes` | `note_id` (unique), compound index `(approval_status, term_number, subject_code)`; Schema v1 Markdown & Schema v2 `html_package` metadata + immutable version list |
 | `bookmarks` | Compound unique `(user_id, note_id)`, sorted by `(user_id, created_at)` |
 | `annotations` | Compound keyset indexes `(user_id, lecture_id, created_at, _id)` & `(user_id, created_at, _id)`; W3C-style passage highlights, notes, tags, and `collection_id` |
 | `annotation_collections` | Compound unique `(user_id, name)`; personal highlight organization folders |
+| `annotation_quotas` | Atomic per-user and per-lecture annotation quota counters |
 | `quiz_attempts` | Compound unique `(user_id, note_id)`; server-graded `selected_answers`, `checked_questions`, `score`, `percentage` |
-| `comments` | Compound cursor indexes `(note_id, parent_id, score, created_at, _id)`, `(note_id, parent_id, created_at, _id)`, `(status, updated_at, created_at, _id)`, plus `user_id` |
+| `comments` | Compound cursor indexes `(note_id, parent_id, score, created_at, _id)`, `(note_id, parent_id, created_at, _id)`, `(status, updated_at, created_at, _id)`, `(parent_id, status)`, plus `user_id` |
 | `moderation_logs` | Indexed by `(created_at, _id)`; audit trail for note CRUD, lecture publish/rollback, manual `approved`/`deleted` resolutions, and `auto_quarantined` events |
-| `notifications` | User inbox for comment `reply`, `comment_status`, and `report_resolved` events |
+| `notifications` | Indexed by `(user_id, created_at desc)` & `(user_id, read)`; user inbox for `reply`, `comment_status`, and `report_resolved` events |
 | `nonces` & `csrf_tokens` | Single-use login nonces (`300s` TTL) and session-bound CSRF tokens (`expires_at` TTL) |
 
 ### REST API Endpoints
@@ -259,7 +260,7 @@ SST-Study-Platform/
 │   ├── smoke_prod.py            # Read-only production HTTP smoke check script
 │   ├── set_role.py              # CLI to list users or set student / moderator / admin role
 │   └── clean_db.py              # Database cleanup helper preserving SPECIAL_EMAILS
-├── tests/                       # Unit/API Pytest specs (InMemory) + 9 MongoDB 7 + 4 Redis 7 integration tests
+├── tests/                       # Unit/API Pytest specs (InMemory) + 16 MongoDB 7 + 4 Redis 7 integration tests
 ├── web/                         # React 19 + TypeScript + Vite + Tailwind + KaTeX + Vitest + Playwright E2E
 ├── .github/workflows/           # ci.yml (PR/push CI + ci-gate) & production-smoke.yml (deployment_status + dispatch)
 ├── pyproject.toml               # Ruff Python static analysis configuration
@@ -323,7 +324,7 @@ npm run clean:db                                          # Clean test records w
 
 ## Automated Testing, CI & Deployment
 
-GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs Ruff lint + fixture schema checks, backend unit/API Pytest specs, **9** live MongoDB 7 integration tests, **4** live Redis 7 Lua & nonce integration tests, TypeScript checks, Vitest tests, **8** Playwright Chromium E2E tests, the Vite production build, and a synthetic lecture CLI roundtrip (`ci-gate`) on every push and pull request to `main`. A separate workflow ([`.github/workflows/production-smoke.yml`](.github/workflows/production-smoke.yml)) executes [`scripts/smoke_prod.py`](scripts/smoke_prod.py) on `Production` `deployment_status` success or manual `workflow_dispatch` for read-only live verification:
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs Ruff lint + fixture schema checks, backend unit/API Pytest specs, **16** live MongoDB 7 integration tests, **4** live Redis 7 Lua & nonce integration tests, TypeScript checks, Vitest tests, **8** Playwright Chromium E2E tests, the Vite production build, and a synthetic lecture CLI roundtrip (`ci-gate`) on every push and pull request to `main`. A separate workflow ([`.github/workflows/production-smoke.yml`](.github/workflows/production-smoke.yml)) executes [`scripts/smoke_prod.py`](scripts/smoke_prod.py) on `Production` `deployment_status` success or manual `workflow_dispatch` for read-only live verification:
 
 ```bash
 # Backend unit & API tests (InMemoryStore by default)
@@ -347,6 +348,9 @@ SMOKE_BASE_URL="https://your-deployment.vercel.app" python scripts/smoke_prod.py
 For production on **Vercel** ([`vercel.json`](vercel.json)), configure all required production variables (`ENVIRONMENT=production`, `ALLOW_DEV_MOCK_LOGIN=false`, `COOKIE_SECURE=true`, HTTPS `APP_ORIGIN`, `JWT_*`, `MONGODB_URI`, `UPSTASH_REDIS_REST_*`, `GOOGLE_CLIENT_ID` / `VITE_GOOGLE_CLIENT_ID`, and moderation policy `OPENAI_MODERATION_ENABLED` / `MODERATION_UNAVAILABLE_POLICY`) in the Vercel Dashboard, run `python scripts/seed_db.py` (or `npm run bootstrap`) to apply database indexes and fixtures, and deploy from `main`.
 
 ### Further Reading
+- **Backup & Disaster Recovery:** [`docs/BACKUP_AND_RECOVERY.md`](docs/BACKUP_AND_RECOVERY.md)
+- **Operational Troubleshooting:** [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)
+- **Security Audit Report:** [`docs/SECURITY_AUDIT_REPORT.md`](docs/SECURITY_AUDIT_REPORT.md)
 - **Onboarding Guide:** [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md)
 - **Topological Backend Walkthrough (All 36 Python Files):** [`docs/BACKEND_LINE_BY_LINE_GUIDE.md`](docs/BACKEND_LINE_BY_LINE_GUIDE.md)
 - **Full Technical Specification:** [`docs/AI_PROJECT_CONTEXT.md`](docs/AI_PROJECT_CONTEXT.md)

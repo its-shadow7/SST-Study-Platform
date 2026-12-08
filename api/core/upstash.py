@@ -1,12 +1,47 @@
-"""Unified Upstash Redis REST client (sync & async) using httpx."""
+"""Unified Upstash Redis REST client (sync & async) using pooled httpx clients."""
 import logging
-from typing import Any, List
+import threading
+from typing import Any, List, Optional
 import httpx
 from fastapi import HTTPException
 
 from api.core.config import settings
 
 logger = logging.getLogger("api.core.upstash")
+
+_CLIENT_LIMITS = httpx.Limits(max_connections=20, max_keepalive_connections=10)
+_sync_client: Optional[httpx.Client] = None
+_async_client: Optional[httpx.AsyncClient] = None
+_sync_client_lock = threading.Lock()
+
+
+def _get_sync_client() -> httpx.Client:
+    global _sync_client
+    if _sync_client is not None and not _sync_client.is_closed:
+        return _sync_client
+    with _sync_client_lock:
+        if _sync_client is None or _sync_client.is_closed:
+            _sync_client = httpx.Client(limits=_CLIENT_LIMITS)
+        return _sync_client
+
+
+def _get_async_client() -> httpx.AsyncClient:
+    global _async_client
+    if _async_client is None or _async_client.is_closed:
+        _async_client = httpx.AsyncClient(limits=_CLIENT_LIMITS)
+    return _async_client
+
+
+async def close_upstash_clients() -> None:
+    """Closes pooled Upstash sync and async HTTP clients cleanly during shutdown."""
+    global _sync_client, _async_client
+    with _sync_client_lock:
+        if _sync_client is not None and not _sync_client.is_closed:
+            _sync_client.close()
+        _sync_client = None
+    if _async_client is not None and not _async_client.is_closed:
+        await _async_client.aclose()
+    _async_client = None
 
 
 def is_upstash_configured() -> bool:
@@ -29,8 +64,8 @@ def upstash_exec(cmd: list, timeout: float = 3.0, raise_on_error: bool = False) 
         return None
     url = f"{settings.UPSTASH_REDIS_REST_URL.rstrip('/')}/"
     try:
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.post(url, json=cmd, headers=_auth_headers())
+        client = _get_sync_client()
+        resp = client.post(url, json=cmd, headers=_auth_headers(), timeout=timeout)
         return _parse_command_response(resp)
     except HTTPException:
         if raise_on_error:
@@ -88,8 +123,8 @@ def _parse_command_response(resp: httpx.Response) -> Any:
 async def _post_upstash_async(path_suffix: str, payload: Any, parser, timeout: float = 5.0) -> Any:
     url = f"{settings.UPSTASH_REDIS_REST_URL.rstrip('/')}{path_suffix}"
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(url, json=payload, headers=_auth_headers())
+        client = _get_async_client()
+        resp = await client.post(url, json=payload, headers=_auth_headers(), timeout=timeout)
         return parser(resp)
     except HTTPException:
         raise
@@ -104,8 +139,8 @@ async def _post_upstash_async(path_suffix: str, payload: Any, parser, timeout: f
 def _post_upstash_sync(path_suffix: str, payload: Any, parser, timeout: float = 5.0) -> Any:
     url = f"{settings.UPSTASH_REDIS_REST_URL.rstrip('/')}{path_suffix}"
     try:
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.post(url, json=payload, headers=_auth_headers())
+        client = _get_sync_client()
+        resp = client.post(url, json=payload, headers=_auth_headers(), timeout=timeout)
         return parser(resp)
     except HTTPException:
         raise

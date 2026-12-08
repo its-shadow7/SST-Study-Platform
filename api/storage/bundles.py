@@ -9,11 +9,34 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict
 
-from api.storage.base import ContentStorageAdapter, sanitize_storage_key
+from api.storage.base import ContentStorageAdapter, StorageSecurityError, sanitize_storage_key
 
 
 class BundleValidationError(ValueError):
     """Raised when a built lecture bundle fails manifest or integrity verification."""
+
+
+def _resolve_contained_file(root_dir: Path, rel_path: str) -> Path:
+    """
+    Validates `rel_path` lexically, rejects symlinks inside `root_dir`, and enforces
+    post-resolution containment inside `root_dir.resolve()`.
+    """
+    try:
+        clean_rel = sanitize_storage_key(rel_path)
+    except StorageSecurityError as exc:
+        raise BundleValidationError(str(exc)) from exc
+
+    root_resolved = root_dir.resolve()
+    cursor = root_dir
+    for part in clean_rel.split("/"):
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise BundleValidationError(f"Symlink rejected in lecture bundle: {clean_rel}")
+
+    target = (root_resolved / clean_rel).resolve()
+    if target == root_resolved or not target.is_relative_to(root_resolved):
+        raise BundleValidationError(f"Path escapes bundle root: {clean_rel}")
+    return target
 
 
 def _guess_content_type(rel_path: str) -> str:
@@ -34,7 +57,7 @@ def _guess_content_type(rel_path: str) -> str:
 
 def verify_built_bundle(dist_dir: Path, expected_note_id: str) -> Dict[str, Any]:
     """Verifies manifest.json, file integrity, and overall bundle checksum."""
-    manifest_path = dist_dir / "manifest.json"
+    manifest_path = _resolve_contained_file(dist_dir, "manifest.json")
     if not manifest_path.is_file():
         raise BundleValidationError(f"Missing manifest.json in {dist_dir}")
 
@@ -55,10 +78,11 @@ def verify_built_bundle(dist_dir: Path, expected_note_id: str) -> Dict[str, Any]
     has_index = False
     bundle_hasher = hashlib.sha256()
     for entry in files:
-        rel = sanitize_storage_key(str(entry.get("path", "")))
+        raw_rel = str(entry.get("path", ""))
+        file_path = _resolve_contained_file(dist_dir, raw_rel)
+        rel = sanitize_storage_key(raw_rel)
         if rel == "index.html":
             has_index = True
-        file_path = (dist_dir / rel).resolve()
         if not file_path.is_file():
             raise BundleValidationError(f"Manifest file missing on disk: {rel}")
         data = file_path.read_bytes()
@@ -104,10 +128,10 @@ def publish_bundle_to_storage(
 
     for entry in manifest["files"]:
         rel = sanitize_storage_key(entry["path"])
-        data = (dist_path / rel).read_bytes()
+        data = _resolve_contained_file(dist_path, rel).read_bytes()
         storage.put_object(f"{storage_prefix}/{rel}", data, content_type=_guess_content_type(rel))
 
-    manifest_bytes = (dist_path / "manifest.json").read_bytes()
+    manifest_bytes = _resolve_contained_file(dist_path, "manifest.json").read_bytes()
     storage.put_object(manifest_key, manifest_bytes, content_type="application/json; charset=utf-8")
 
     return {

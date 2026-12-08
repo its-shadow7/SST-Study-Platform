@@ -198,7 +198,7 @@ def _persist_comment_and_notify(
     )
     comment_id = created["id"]
 
-    if clean_parent_id and parent and parent.get("user_id") != user_id:
+    if clean_parent_id and parent and parent.get("user_id") != user_id and comment_status != "quarantined":
         try:
             repos.notifications.create(
                 user_id=parent["user_id"],

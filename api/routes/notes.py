@@ -9,6 +9,7 @@ from api.core.dependencies import (
     get_user_max_allowed_term,
     require_moderator,
 )
+from api.core.rate_limiter import check_rate_limit
 from api.core.security import validate_csrf
 from api.core.timing import measure_stage
 from api.repositories import RepositoryBundle, get_repositories
@@ -60,6 +61,7 @@ def create_note(
 ):
     """Synchronous handler (threadpool): creates a new course lecture note."""
     validate_csrf(request, expected_sub=user.get("google_sub_id"))
+    check_rate_limit(request, action="notes_write", identifier=user["user_id"], max_requests=30, window_seconds=60)
     note_data = body.model_dump()
     note_data["last_updated"] = datetime.now(timezone.utc).isoformat()
     note_data["schema_version"] = 1
@@ -95,6 +97,7 @@ def update_note(
 ):
     """Synchronous handler (threadpool): updates or upserts an existing course lecture note."""
     validate_csrf(request, expected_sub=user.get("google_sub_id"))
+    check_rate_limit(request, action="notes_write", identifier=user["user_id"], max_requests=30, window_seconds=60)
     note_data = body.model_dump()
     note_data["note_id"] = note_id
     note_data["last_updated"] = datetime.now(timezone.utc).isoformat()
@@ -125,6 +128,7 @@ def delete_note(
 ):
     """Synchronous handler (threadpool): deletes a course lecture note."""
     validate_csrf(request, expected_sub=user.get("google_sub_id"))
+    check_rate_limit(request, action="notes_write", identifier=user["user_id"], max_requests=30, window_seconds=60)
     deleted = repos.notes.delete(note_id)
     if not deleted:
         raise HTTPException(

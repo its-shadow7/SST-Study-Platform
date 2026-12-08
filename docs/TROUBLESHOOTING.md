@@ -1,0 +1,33 @@
+# Troubleshooting Guide
+
+## 1. Local Development
+
+### FastAPI / `TestClient` hangs on Windows Sandbox
+- Restricted Windows sandboxes block loopback socketpair creation needed by AnyIO's blocking portal (`TestClient`). Run pytest outside the restricted network sandbox or use native WSL2/Linux.
+
+### Mock Login Returns `401` or `403`
+- Confirm `ENVIRONMENT=development` and `ALLOW_DEV_MOCK_LOGIN=true` in `.env`.
+- Mock student emails must match the SST roll-number format (e.g., `name.24bcs10000@sst.scaler.com`) unless listed in `SPECIAL_EMAILS`.
+- `POST /api/auth/google` checks the `Origin` header against `APP_ORIGIN` (default `http://localhost:5173`). Pass matching `Origin` or update `APP_ORIGIN`.
+
+### Auth Refresh Logs User Out Unexpectedly
+- Concurrent tabs share a single refresh-token rotation lock (`navigator.locks` + `BroadcastChannel('sst-auth-sync')`).
+- Server-side `REFRESH_ROTATION_GRACE_SECONDS` (default `10`) allows brief overlap for genuine concurrent requests without weakening post-grace replay revocation.
+- Check `/api/health/ready` if MongoDB or Upstash Redis is unreachable.
+
+## 2. Production & Content Delivery
+
+### `/api/health/ready` Returns `503`
+- `ENVIRONMENT=production` fails closed if MongoDB `ping` fails at startup or during readiness checks.
+- Verify `MONGODB_URI`, IP allowlisting on MongoDB Atlas, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, and RS256 keypair env vars.
+
+### HTML Lecture Iframe Fails to Load
+- Verify `CONTENT_ORIGIN` matches the deployed Cloudflare Worker URL (no trailing slash).
+- Confirm `CONTENT_CAPABILITY_SECRET` matches between Vercel (`api`) and Cloudflare Worker secrets.
+- Check Cloudflare Worker `bundle_checksum` verification in `.github/workflows/lecture-release.yml`.
+
+## 3. CI & Tooling
+- **Linting:** `ruff check api/ scripts/ tests/`
+- **Backend Unit/API Tests:** `pytest tests/ --ignore=tests/integration -v`
+- **Frontend Unit Tests & Build:** `npm --prefix web test` and `npm --prefix web run build`
+- **E2E Tests:** `npm --prefix web run test:e2e`

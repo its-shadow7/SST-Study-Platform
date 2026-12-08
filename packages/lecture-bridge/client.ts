@@ -29,7 +29,7 @@ export interface RestoreHighlightsResult {
 
 const CONTEXT_CHARS = 48;
 
-function collectBlockTextNodes(blockEl: HTMLElement): {
+export function collectBlockTextNodes(blockEl: HTMLElement): {
   fullText: string;
   segments: { node: Text; start: number; end: number }[];
 } {
@@ -63,6 +63,90 @@ function collectBlockTextNodes(blockEl: HTMLElement): {
   return {
     fullText: segments.map((s) => s.node.nodeValue || '').join(''),
     segments,
+  };
+}
+
+export function resolveBoundaryOffset(
+  segments: { node: Text; start: number; end: number }[],
+  container: Node,
+  offset: number
+): number {
+  if (segments.length === 0) return 0;
+
+  if (container.nodeType === Node.TEXT_NODE) {
+    const exact = segments.find((seg) => seg.node === container);
+    if (exact) {
+      const clamped = Math.max(0, Math.min(offset, exact.end - exact.start));
+      return exact.start + clamped;
+    }
+  }
+
+  const boundary = document.createRange();
+  boundary.setStart(container, offset);
+  boundary.collapse(true);
+
+  const probe = document.createRange();
+  for (const seg of segments) {
+    probe.setStart(seg.node, 0);
+    probe.collapse(true);
+    if (boundary.compareBoundaryPoints(Range.START_TO_START, probe) <= 0) {
+      return seg.start;
+    }
+    const len = seg.end - seg.start;
+    probe.setStart(seg.node, len);
+    probe.collapse(true);
+    if (boundary.compareBoundaryPoints(Range.START_TO_START, probe) <= 0) {
+      return seg.end;
+    }
+  }
+
+  return segments[segments.length - 1].end;
+}
+
+export function computeSelectionAnchor(
+  rootEl: HTMLElement,
+  blockEl: HTMLElement,
+  sectionEl: HTMLElement,
+  range: Range
+): AnnotationAnchor | null {
+  if (!rootEl.contains(blockEl) || range.collapsed) {
+    return null;
+  }
+
+  const { fullText, segments } = collectBlockTextNodes(blockEl);
+  if (!fullText || segments.length === 0) {
+    return null;
+  }
+
+  const rawStart = resolveBoundaryOffset(segments, range.startContainer, range.startOffset);
+  const rawEnd = resolveBoundaryOffset(segments, range.endContainer, range.endOffset);
+  const lo = Math.min(rawStart, rawEnd);
+  const hi = Math.max(rawStart, rawEnd);
+  if (hi <= lo) {
+    return null;
+  }
+
+  const rawSlice = fullText.slice(lo, hi);
+  const leadingWs = rawSlice.length - rawSlice.trimStart().length;
+  const trailingWs = rawSlice.length - rawSlice.trimEnd().length;
+  const startOffset = lo + leadingWs;
+  const endOffset = Math.max(startOffset, hi - trailingWs);
+  const selectedText = fullText.slice(startOffset, endOffset);
+  if (!selectedText) {
+    return null;
+  }
+
+  const prefix = fullText.slice(Math.max(0, startOffset - CONTEXT_CHARS), startOffset);
+  const suffix = fullText.slice(endOffset, endOffset + CONTEXT_CHARS);
+
+  return {
+    sectionId: sectionEl.getAttribute('data-sst-section-id') || '',
+    blockId: blockEl.getAttribute('data-sst-block-id') || '',
+    selectedText,
+    prefix,
+    suffix,
+    startOffset,
+    endOffset,
   };
 }
 
@@ -346,8 +430,6 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
     if (!rootEl) return;
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
-    const selectedText = sel.toString().trim();
-    if (!selectedText) return;
 
     const range = sel.getRangeAt(0);
     const commonEl =
@@ -365,25 +447,12 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
       return;
     }
 
-    const { fullText } = collectBlockTextNodes(blockEl);
-    const startOffset = fullText.indexOf(selectedText);
-    const endOffset = startOffset >= 0 ? startOffset + selectedText.length : 0;
-    const prefix =
-      startOffset >= 0 ? fullText.slice(Math.max(0, startOffset - CONTEXT_CHARS), startOffset) : '';
-    const suffix =
-      startOffset >= 0 ? fullText.slice(endOffset, endOffset + CONTEXT_CHARS) : '';
+    const anchor = computeSelectionAnchor(rootEl, blockEl, sectionEl, range);
+    if (!anchor) {
+      return;
+    }
 
     const rect = range.getBoundingClientRect();
-    const anchor: AnnotationAnchor = {
-      sectionId: sectionEl.getAttribute('data-sst-section-id') || '',
-      blockId: blockEl.getAttribute('data-sst-block-id') || '',
-      selectedText,
-      prefix,
-      suffix,
-      startOffset: Math.max(0, startOffset),
-      endOffset: Math.max(0, endOffset),
-    };
-
     send({
       type: 'sst:bridge:selection',
       protocolVersion: BRIDGE_PROTOCOL_VERSION,

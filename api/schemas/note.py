@@ -33,10 +33,10 @@ def _validate_term_consistency(term: str, term_number: Optional[int]) -> None:
 
 
 class NoteSection(BaseModel):
-    section_id: str = Field(..., description="Unique slug for section within the note")
-    heading: str = Field(..., description="Section title")
-    body: str = Field(..., description="Markdown and LaTeX formatted body content")
-    citations: List[str] = Field(default_factory=list, description="Academic citations and references")
+    section_id: str = Field(..., min_length=1, max_length=128, description="Unique slug for section within the note")
+    heading: str = Field(..., min_length=1, max_length=300, description="Section title")
+    body: str = Field(..., max_length=100_000, description="Markdown and LaTeX formatted body content")
+    citations: List[str] = Field(default_factory=list, max_length=50, description="Academic citations and references")
 
 
 class StudentQuizOption(BaseModel):
@@ -93,7 +93,7 @@ class StudentNoteQuiz(_NoteQuizBase):
 
 
 class NoteQuiz(_NoteQuizBase):
-    questions: List[QuizQuestion] = Field(default_factory=list, description="Quiz questions")
+    questions: List[QuizQuestion] = Field(default_factory=list, max_length=100, description="Quiz questions")
 
 
 class HtmlPackageVersion(BaseModel):
@@ -224,11 +224,11 @@ class NoteUpsertRequest(BaseModel):
     term_number: Optional[int] = Field(None, ge=1, le=32, description="Integer term number")
     subject_code: str = Field(..., description="Subject code e.g. 'CML'")
     topic_title: str = Field(..., description="Topic title")
-    tags: List[str] = Field(default_factory=list)
-    learning_objectives: List[str] = Field(default_factory=list)
-    summary: str = Field(..., description="Summary")
-    key_takeaways: List[str] = Field(default_factory=list)
-    sections: List[NoteSection] = Field(default_factory=list)
+    tags: List[str] = Field(default_factory=list, max_length=30)
+    learning_objectives: List[str] = Field(default_factory=list, max_length=50)
+    summary: str = Field(..., max_length=10_000, description="Summary")
+    key_takeaways: List[str] = Field(default_factory=list, max_length=50)
+    sections: List[NoteSection] = Field(default_factory=list, max_length=100)
     quiz: Optional[NoteQuiz] = Field(default=None)
     approval_status: Literal["draft", "approved"] = Field("approved")
     last_updated: Optional[str] = Field(None, description="Optional ISO timestamp")

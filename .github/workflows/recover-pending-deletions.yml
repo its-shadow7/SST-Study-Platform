@@ -61,8 +61,13 @@ jobs:
           INPUT_CONFIRM: ${{ inputs.confirm }}
           INPUT_LIMIT: ${{ inputs.limit }}
         run: |
-          ARGS="--limit ${INPUT_LIMIT:-50}"
-          if [ "$INPUT_CONFIRM" = "true" ]; then
-            ARGS="$ARGS --confirm"
+          LIMIT="${INPUT_LIMIT:-50}"
+          if ! [[ "$LIMIT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid limit input: must be a positive integer" >&2
+            exit 1
           fi
-          python scripts/recover_pending_deletions.py $ARGS
+          ARGS=(--limit "$LIMIT")
+          if [ "$INPUT_CONFIRM" = "true" ]; then
+            ARGS+=(--confirm)
+          fi
+          python scripts/recover_pending_deletions.py "${ARGS[@]}"

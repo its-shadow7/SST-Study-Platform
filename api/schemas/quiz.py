@@ -1,5 +1,5 @@
 from typing import Dict, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class SaveQuizAttemptRequest(BaseModel):
@@ -15,6 +15,13 @@ class SaveQuizAttemptRequest(BaseModel):
         False,
         description="Whether the entire quiz has been submitted/completed"
     )
+
+    @field_validator("selected_answers", "checked_questions")
+    @classmethod
+    def check_dict_size(cls, value):
+        if len(value) > 200:
+            raise ValueError("Quiz attempt payload cannot exceed 200 question entries.")
+        return value
 
 
 class QuestionFeedback(BaseModel):

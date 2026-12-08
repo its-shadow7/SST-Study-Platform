@@ -87,6 +87,9 @@ function walkFilesSorted(dirPath, baseDir = dirPath) {
   const entries = fs.readdirSync(dirPath, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
     const full = path.join(dirPath, entry.name);
+    if (entry.isSymbolicLink()) {
+      throw new Error(`Symlink rejected in lecture bundle: ${full}`);
+    }
     if (entry.isDirectory()) {
       results.push(...walkFilesSorted(full, baseDir));
     } else {
@@ -144,8 +147,28 @@ function assertSafeRelPath(rel) {
   }
 }
 
+function assertContainedRealPath(rootDir, relPath) {
+  const realRoot = fs.realpathSync(rootDir);
+  let cursor = rootDir;
+  for (const seg of relPath.split('/')) {
+    cursor = path.join(cursor, seg);
+    if (fs.existsSync(cursor) && fs.lstatSync(cursor).isSymbolicLink()) {
+      throw new Error(`Symlink rejected in lecture bundle: ${relPath}`);
+    }
+  }
+  const target = path.resolve(realRoot, relPath);
+  if (!fs.existsSync(target)) {
+    return target;
+  }
+  const realTarget = fs.realpathSync(target);
+  if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+    throw new Error(`Path escapes bundle root: ${relPath}`);
+  }
+  return realTarget;
+}
+
 function verifyBundleDir(dir, expectedNoteId, { maxFileBytes = MAX_FILE_BYTES } = {}) {
-  const manifestPath = path.join(dir, 'manifest.json');
+  const manifestPath = assertContainedRealPath(dir, 'manifest.json');
   if (!fs.existsSync(manifestPath) || !fs.statSync(manifestPath).isFile()) {
     throw new Error(`Missing manifest.json in ${dir}`);
   }
@@ -175,7 +198,7 @@ function verifyBundleDir(dir, expectedNoteId, { maxFileBytes = MAX_FILE_BYTES } 
     listedPaths.add(rel);
     if (rel === 'index.html') hasIndex = true;
 
-    const fullPath = path.join(dir, rel);
+    const fullPath = assertContainedRealPath(dir, rel);
     if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
       throw new Error(`Manifest file missing on disk: ${rel} in ${dir}`);
     }
@@ -453,8 +476,11 @@ function cmdPreview(opts) {
   const server = http.createServer((req, res) => {
     const reqUrl = (req.url || '/').split('?')[0];
     const relPath = reqUrl === '/' ? 'index.html' : reqUrl.replace(/^\/+/, '');
-    const targetPath = path.resolve(resolvedRoot, relPath);
-    if (!targetPath.startsWith(resolvedRoot + path.sep) && targetPath !== resolvedRoot) {
+    let targetPath;
+    try {
+      assertSafeRelPath(relPath);
+      targetPath = assertContainedRealPath(resolvedRoot, relPath);
+    } catch {
       res.writeHead(403, { 'Content-Type': 'text/plain' });
       res.end('Forbidden');
       return;

@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
-import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
+import { SyntaxHighlighter, vscDarkPlus } from '../prismConfig';
 import { Copy, Check } from 'lucide-react';
 
 export const CommentCodeBlock: React.FC<{ language: string; value: string }> = ({

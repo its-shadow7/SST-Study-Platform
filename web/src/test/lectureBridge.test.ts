@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
   BRIDGE_PROTOCOL_VERSION,
+  computeSelectionAnchor,
+  collectBlockTextNodes,
   isLectureToParentMessage,
   isParentToLectureMessage,
   isValidBridgeMessage,
@@ -243,5 +245,115 @@ describe('SST Lecture Bridge Protocol & Anchoring', () => {
     expect(isLectureToParentMessage(selectionMsg(0, 6))).toBe(true);
     expect(isParentToLectureMessage(restoreMsg(4, 4))).toBe(true);
     expect(isParentToLectureMessage(restoreMsg(0, 6))).toBe(true);
+  });
+
+  it('maps repeated identical phrases to their exact selected occurrence (not first indexOf)', () => {
+    const root = document.createElement('div');
+    root.setAttribute('data-sst-lecture-root', '');
+    root.innerHTML = `
+      <section data-sst-section-id="sec-1">
+        <article data-sst-block-id="blk-rep">
+          <p>First time: gradient step. Second time: gradient step. Third time: gradient step.</p>
+        </article>
+      </section>
+    `;
+
+    const sectionEl = root.querySelector('section') as HTMLElement;
+    const blockEl = root.querySelector('article') as HTMLElement;
+    const textNode = blockEl.querySelector('p')!.firstChild as Text;
+    const nodeText = textNode.nodeValue!;
+    const blockFullText = collectBlockTextNodes(blockEl).fullText;
+    const nodeSecondIdx = nodeText.indexOf('gradient step', nodeText.indexOf('gradient step') + 1);
+    const nodeThirdIdx = nodeText.indexOf('gradient step', nodeSecondIdx + 1);
+    const blockSecondIdx = blockFullText.indexOf('gradient step', blockFullText.indexOf('gradient step') + 1);
+    const blockThirdIdx = blockFullText.indexOf('gradient step', blockSecondIdx + 1);
+
+    const range2 = document.createRange();
+    range2.setStart(textNode, nodeSecondIdx);
+    range2.setEnd(textNode, nodeSecondIdx + 'gradient step'.length);
+    const anchor2 = computeSelectionAnchor(root, blockEl, sectionEl, range2);
+    expect(anchor2).not.toBeNull();
+    expect(anchor2!.startOffset).toBe(blockSecondIdx);
+    expect(anchor2!.endOffset).toBe(blockSecondIdx + 'gradient step'.length);
+    expect(anchor2!.prefix).toContain('Second time: ');
+
+    const range3 = document.createRange();
+    range3.setStart(textNode, nodeThirdIdx);
+    range3.setEnd(textNode, nodeThirdIdx + 'gradient step'.length);
+    const anchor3 = computeSelectionAnchor(root, blockEl, sectionEl, range3);
+    expect(anchor3!.startOffset).toBe(blockThirdIdx);
+    expect(anchor3!.prefix).toContain('Third time: ');
+
+    // Round-trip highlight restoration highlights only the 2nd occurrence
+    const restoreRes = restoreHighlightsInRoot(root, [
+      { ...anchor2!, annotationId: 'ann-2nd', color: 'green' },
+    ]);
+    expect(restoreRes.anchoredIds).toEqual(['ann-2nd']);
+    const mark = root.querySelector('mark.sst-highlight')!;
+    expect(mark.previousSibling?.textContent).toContain('Second time: ');
+  });
+
+  it('computes exact offsets across nested inline elements, cross-element boundaries, and line breaks', () => {
+    const root = document.createElement('div');
+    root.setAttribute('data-sst-lecture-root', '');
+    root.innerHTML = `
+      <section data-sst-section-id="sec-nested">
+        <article data-sst-block-id="blk-nested">
+          <p>Intro text before <strong>bold <code>code</code>\n  span</strong> and <em>italic tail</em> end.</p>
+        </article>
+      </section>
+    `;
+
+    const sectionEl = root.querySelector('section') as HTMLElement;
+    const blockEl = root.querySelector('article') as HTMLElement;
+    const { fullText } = collectBlockTextNodes(blockEl);
+    const pEl = blockEl.querySelector('p')!;
+    const codeText = pEl.querySelector('code')!.firstChild as Text;
+    const emText = pEl.querySelector('em')!.firstChild as Text;
+
+    // Select starting inside <code> with leading space inside <strong> and ending inside <em>
+    const range = document.createRange();
+    range.setStart(pEl.querySelector('strong')!.firstChild as Text, 4); // starts at ' ' before 'code'
+    range.setEnd(emText, 'italic'.length);
+
+    const anchor = computeSelectionAnchor(root, blockEl, sectionEl, range);
+    expect(anchor).not.toBeNull();
+    expect(anchor!.selectedText).toBe('code\n  span and italic');
+    expect(fullText.slice(anchor!.startOffset, anchor!.endOffset)).toBe(anchor!.selectedText);
+
+    // Round-trip highlight restoration wraps the exact multi-node range
+    const restoreRes = restoreHighlightsInRoot(root, [
+      { ...anchor!, annotationId: 'ann-cross', color: 'blue' },
+    ]);
+    expect(restoreRes.anchoredIds).toEqual(['ann-cross']);
+    const marks = root.querySelectorAll('mark.sst-highlight[data-sst-annotation-id="ann-cross"]');
+    const wrappedText = Array.from(marks).map((m) => m.textContent).join('');
+    expect(wrappedText).toBe('code\n  span and italic');
+    expect(codeText.nodeValue).toBe('code');
+  });
+
+  it('maps element-level Range boundaries accurately without indexOf collisions', () => {
+    const root = document.createElement('div');
+    root.setAttribute('data-sst-lecture-root', '');
+    root.innerHTML = `
+      <section data-sst-section-id="sec-elem">
+        <article data-sst-block-id="blk-elem">
+          <p>alpha</p>
+          <p>alpha</p>
+        </article>
+      </section>
+    `;
+
+    const sectionEl = root.querySelector('section') as HTMLElement;
+    const blockEl = root.querySelector('article') as HTMLElement;
+    const secondP = blockEl.querySelectorAll('p')[1];
+    const range = document.createRange();
+    range.selectNodeContents(secondP);
+
+    const anchor = computeSelectionAnchor(root, blockEl, sectionEl, range);
+    expect(anchor).not.toBeNull();
+    expect(anchor!.selectedText).toBe('alpha');
+    expect(anchor!.startOffset).toBeGreaterThan(5);
+    expect(anchor!.prefix).toContain('alpha');
   });
 });

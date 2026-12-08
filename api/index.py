@@ -14,12 +14,17 @@ from fastapi.responses import JSONResponse
 
 from api.core.collections import Collections
 from api.core.config import settings
+from api.core.logging_config import configure_logging
+from api.core.moderation_providers import close_moderation_clients
+from api.core.upstash import close_upstash_clients
 from api.core.database import (
+    close_mongo_client,
     ensure_in_memory_seeded,
     ensure_mongo_indexes,
     get_mongo_db,
     in_memory_store,
     seed_initial_notes,
+    verify_mongo_connection,
 )
 from api.core.dependencies import (
     get_current_student,
@@ -45,8 +50,35 @@ from api.routes import (
     annotations_router,
 )
 
-logging.basicConfig(level=logging.INFO)
+configure_logging(json_logs=settings.is_production, level=logging.INFO)
 logger = logging.getLogger("api.main")
+
+
+def _scrub_sentry_event(event, _hint):
+    request_data = event.get("request")
+    if isinstance(request_data, dict):
+        request_data.pop("cookies", None)
+        headers = request_data.get("headers")
+        if isinstance(headers, dict):
+            for key in list(headers.keys()):
+                if key.lower() in {"authorization", "cookie", "x-csrf-token", "x-smoke-client-secret"}:
+                    headers[key] = "[REDACTED]"
+    return event
+
+
+if settings.SENTRY_DSN:
+    try:
+        import sentry_sdk
+
+        sentry_sdk.init(
+            dsn=settings.SENTRY_DSN,
+            environment=settings.ENVIRONMENT,
+            traces_sample_rate=settings.SENTRY_TRACES_SAMPLE_RATE,
+            send_default_pii=False,
+            before_send=_scrub_sentry_event,
+        )
+    except ImportError:
+        logger.warning("SENTRY_DSN is set but sentry-sdk is not installed; skipping Sentry initialization.")
 
 
 def _init_dev_startup(db) -> None:
@@ -73,30 +105,37 @@ async def lifespan(app: FastAPI):
         logger.critical(msg)
         raise RuntimeError(msg)
 
-    db = await run_in_threadpool(get_mongo_db)
     if settings.is_production:
-        if db is None:
-            msg = "Production startup aborted: MongoDB database connection is unavailable."
+        try:
+            await run_in_threadpool(verify_mongo_connection)
+        except Exception as exc:
+            msg = f"Production startup aborted: MongoDB connectivity ping failed ({exc})."
             logger.critical(msg)
-            raise RuntimeError(msg)
+            raise RuntimeError(msg) from exc
         logger.info(
-            "Production startup ready: skipping runtime index DDL and fixture seeding "
+            "Production startup ready: MongoDB ping verified; skipping runtime index DDL and fixture seeding "
             "(handled explicitly via scripts/seed_db.py)."
         )
     else:
+        db = await run_in_threadpool(get_mongo_db)
         try:
             await run_in_threadpool(_init_dev_startup, db)
             logger.info("Development startup initialization completed.")
         except Exception as exc:
             logger.warning("Development startup initialization encountered a warning: %s", exc)
-    yield
+    try:
+        yield
+    finally:
+        await close_moderation_clients()
+        await close_upstash_clients()
+        await run_in_threadpool(close_mongo_client)
 
 
 app = FastAPI(
     title="SST Study Platform API",
     version="1.1",
-    docs_url="/api/docs",
-    openapi_url="/api/openapi.json",
+    docs_url=None if settings.is_production else "/api/docs",
+    openapi_url=None if settings.is_production else "/api/openapi.json",
     lifespan=lifespan,
 )
 
@@ -161,17 +200,64 @@ def _get_or_create_request_id(request: Request) -> str:
     return req_id
 
 
+_MAX_API_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
+
+
+def _apply_security_headers(response) -> None:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if settings.is_production:
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
+
+
 @app.middleware("http")
 async def request_context_logging_middleware(request: Request, call_next):
     req_id = _get_or_create_request_id(request)
     timer, timer_token = start_request_timer()
     start = time.perf_counter()
     try:
+        if request.url.path.startswith("/api/") and request.method in ("POST", "PUT", "PATCH"):
+            raw_cl = request.headers.get("content-length")
+            if raw_cl:
+                try:
+                    if int(raw_cl) > _MAX_API_BODY_BYTES:
+                        resp = JSONResponse(
+                            status_code=413,
+                            content={
+                                "error": "PAYLOAD_TOO_LARGE",
+                                "message": "Request body exceeds maximum allowed size (2 MiB).",
+                                "request_id": req_id,
+                            },
+                        )
+                        resp.headers["X-Request-ID"] = req_id
+                        _apply_security_headers(resp)
+                        return resp
+                except ValueError:
+                    pass
+            body = await request.body()
+            if len(body) > _MAX_API_BODY_BYTES:
+                resp = JSONResponse(
+                    status_code=413,
+                    content={
+                        "error": "PAYLOAD_TOO_LARGE",
+                        "message": "Request body exceeds maximum allowed size (2 MiB).",
+                        "request_id": req_id,
+                    },
+                )
+                resp.headers["X-Request-ID"] = req_id
+                _apply_security_headers(resp)
+                return resp
+
         response = await call_next(request)
     finally:
         reset_request_timer(timer_token)
     duration_ms = round((time.perf_counter() - start) * 1000, 2)
     response.headers["X-Request-ID"] = req_id
+    _apply_security_headers(response)
     if should_expose_server_timing(request, settings):
         response.headers["Server-Timing"] = timer.format_server_timing(duration_ms)
     logger.info(
@@ -236,10 +322,14 @@ async def http_exception_handler(request: Request, exc: HTTPException):
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     request_id = _get_or_create_request_id(request)
-    logger.warning("Validation error [req_id=%s]: %s", request_id, exc.errors())
+    sanitized_errors = [
+        {k: v for k, v in err.items() if k != "input"}
+        for err in exc.errors()
+    ]
+    logger.warning("Validation error [req_id=%s]: %s", request_id, sanitized_errors)
     err_msgs = [
         f"{'.'.join(str(loc) for loc in err.get('loc', []))}: {err.get('msg')}"
-        for err in exc.errors()
+        for err in sanitized_errors
     ]
     summary_msg = "; ".join(err_msgs) if err_msgs else "The request payload failed validation."
     return JSONResponse(
@@ -248,7 +338,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
             "error": "VALIDATION_ERROR",
             "message": summary_msg,
             "request_id": request_id,
-            "details": jsonable_encoder(exc.errors()),
+            "details": jsonable_encoder(sanitized_errors),
         },
     )
 

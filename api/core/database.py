@@ -27,6 +27,8 @@ def ensure_mongo_indexes(db) -> None:
     db[Collections.USERS].create_index("username", unique=True, sparse=True)
     db[Collections.USERS].create_index([("status", 1), ("deletion_started_at", 1)])
     db[Collections.SESSIONS].create_index("refresh_token_hash", unique=True)
+    db[Collections.SESSIONS].create_index("user_id")
+    db[Collections.SESSIONS].create_index("previous_refresh_token_hash", sparse=True)
     try:
         db[Collections.SESSIONS].create_index("expires_at", expireAfterSeconds=0)
     except Exception:
@@ -47,7 +49,10 @@ def ensure_mongo_indexes(db) -> None:
         [("note_id", 1), ("parent_id", 1), ("created_at", -1), ("_id", -1)]
     )
     db[Collections.COMMENTS].create_index([("user_id", 1), ("status", 1), ("created_at", -1)])
+    db[Collections.COMMENTS].create_index([("parent_id", 1), ("status", 1)])
     db[Collections.COMMENTS].create_index([("status", 1), ("updated_at", -1), ("created_at", -1), ("_id", -1)])
+    db[Collections.NOTIFICATIONS].create_index([("user_id", 1), ("created_at", -1)])
+    db[Collections.NOTIFICATIONS].create_index([("user_id", 1), ("read", 1)])
     db[Collections.MODERATION_LOGS].create_index([("created_at", -1), ("_id", -1)])
     db[Collections.QUIZ_ATTEMPTS].create_index([("user_id", 1), ("note_id", 1)], unique=True)
 
@@ -109,6 +114,27 @@ def get_mongo_db():
         except Exception as exc:
             logger.error("Failed to connect to MongoDB Atlas: %s", exc)
             return None
+
+
+def verify_mongo_connection() -> None:
+    """Executes a synchronous MongoDB ping command to verify live connectivity at startup."""
+    db = get_mongo_db()
+    if db is None:
+        raise RuntimeError("MongoDB database connection is unavailable.")
+    db.command("ping")
+
+
+def close_mongo_client() -> None:
+    """Closes the singleton MongoClient cleanly during application shutdown."""
+    global _mongo_client, _mongo_db
+    with _mongo_init_lock:
+        if _mongo_client is not None:
+            try:
+                _mongo_client.close()
+            except Exception as exc:
+                logger.warning("Error closing MongoDB client on shutdown: %s", exc)
+        _mongo_client = None
+        _mongo_db = None
 
 
 _ensure_mongo_indexes = ensure_mongo_indexes

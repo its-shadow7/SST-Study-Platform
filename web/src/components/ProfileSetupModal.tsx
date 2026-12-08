@@ -76,7 +76,10 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({ isOpen }) 
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-md animate-in fade-in duration-200">
-      <div 
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="profile-setup-title"
         className="relative w-full max-w-lg rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#0d0e12] p-6 sm:p-8 shadow-2xl space-y-6 text-zinc-800 dark:text-zinc-200 overflow-hidden"
       >
         {/* Glow accent */}
@@ -92,7 +95,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({ isOpen }) 
                 Special Access Account
               </span>
             </div>
-            <h2 className="text-xl font-bold tracking-tight text-zinc-900 dark:text-zinc-100">
+            <h2 id="profile-setup-title" className="text-xl font-bold tracking-tight text-zinc-900 dark:text-zinc-100">
               Welcome to SST Study Platform
             </h2>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
@@ -117,11 +120,12 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({ isOpen }) 
         <form onSubmit={handleSubmit} className="space-y-4 text-xs">
           {/* Full Name */}
           <div className="space-y-1.5">
-            <label className="text-zinc-700 dark:text-zinc-300 font-medium flex items-center gap-1.5">
+            <label htmlFor="profile-display-name" className="text-zinc-700 dark:text-zinc-300 font-medium flex items-center gap-1.5">
               <UserIcon className="w-3.5 h-3.5 text-zinc-400" />
               Full Name / Display Name
             </label>
             <input
+              id="profile-display-name"
               type="text"
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
@@ -132,7 +136,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({ isOpen }) 
 
           {/* Username */}
           <div className="space-y-1.5">
-            <label className="text-zinc-700 dark:text-zinc-300 font-medium flex items-center gap-1.5">
+            <label htmlFor="profile-username" className="text-zinc-700 dark:text-zinc-300 font-medium flex items-center gap-1.5">
               <AtSign className="w-3.5 h-3.5 text-zinc-400" />
               Public Handle / Username
             </label>
@@ -141,6 +145,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({ isOpen }) 
                 @
               </span>
               <input
+                id="profile-username"
                 type="text"
                 value={username}
                 onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ''))}
@@ -153,11 +158,12 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({ isOpen }) 
 
           {/* Active Curriculum Term */}
           <div className="space-y-1.5">
-            <label className="text-zinc-700 dark:text-zinc-300 font-medium flex items-center gap-1.5">
+            <label htmlFor="profile-active-term" className="text-zinc-700 dark:text-zinc-300 font-medium flex items-center gap-1.5">
               <BookOpen className="w-3.5 h-3.5 text-zinc-400" />
               Default Starting Term
             </label>
             <select
+              id="profile-active-term"
               value={activeTerm}
               onChange={(e) => setActiveTerm(Number(e.target.value))}
               className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-50 dark:bg-[#14151a] border border-zinc-200 dark:border-white/10 focus:border-blue-500 focus:ring-1 focus:ring-blue-500 text-zinc-900 dark:text-zinc-100 outline-none transition-all cursor-pointer"
@@ -172,7 +178,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({ isOpen }) 
 
           {/* Bio / Role */}
           <div className="space-y-1.5">
-            <label className="text-zinc-700 dark:text-zinc-300 font-medium flex items-center justify-between">
+            <label htmlFor="profile-bio" className="text-zinc-700 dark:text-zinc-300 font-medium flex items-center justify-between">
               <span className="flex items-center gap-1.5">
                 <FileText className="w-3.5 h-3.5 text-zinc-400" />
                 Bio / Role Description
@@ -180,6 +186,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({ isOpen }) 
               <span className="text-[10px] text-zinc-400 dark:text-zinc-500 font-mono">{bio.length}/300</span>
             </label>
             <textarea
+              id="profile-bio"
               value={bio}
               onChange={(e) => setBio(e.target.value)}
               placeholder="e.g. Academic Mentor / Visiting Faculty / SST Scholar"
@@ -191,11 +198,12 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({ isOpen }) 
 
           {/* Avatar URL (Optional) */}
           <div className="space-y-1.5">
-            <label className="text-zinc-700 dark:text-zinc-300 font-medium flex items-center gap-1.5">
+            <label htmlFor="profile-avatar-url" className="text-zinc-700 dark:text-zinc-300 font-medium flex items-center gap-1.5">
               <ImageIcon className="w-3.5 h-3.5 text-zinc-400" />
               Avatar Image URL <span className="text-zinc-400 dark:text-zinc-500 font-normal">(Optional)</span>
             </label>
             <input
+              id="profile-avatar-url"
               type="url"
               value={avatarUrl}
               onChange={(e) => setAvatarUrl(e.target.value)}

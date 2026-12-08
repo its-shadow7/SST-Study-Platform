@@ -96,10 +96,12 @@ export const Navbar: React.FC<NavbarProps> = ({
           ) : (
             user && (
               <button
+                type="button"
                 onClick={() => setMobileNavOpen((prev) => !prev)}
                 className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] md:hidden transition-colors"
                 title="Toggle navigation"
                 aria-label="Toggle global navigation"
+                aria-expanded={mobileNavOpen}
               >
                 {mobileNavOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
               </button>

@@ -2,7 +2,8 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, act, waitFor } from '@testing-library/react';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
-import { api, ApiError } from '@/services/apiClient';
+import * as apiClient from '@/services/apiClient';
+import type { ApiError } from '@/services/apiClient';
 
 const ProfileProbe: React.FC<{ onResult: (msg: string) => void }> = ({ onResult }) => {
   const { user, loading, updateProfile } = useAuth();
@@ -31,6 +32,8 @@ const ProfileProbe: React.FC<{ onResult: (msg: string) => void }> = ({ onResult 
 describe('AuthProvider updateProfile regression', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    apiClient.__resetApiClientAuthStateForTests();
+    sessionStorage.clear();
   });
 
   const initialUser = {
@@ -44,8 +47,12 @@ describe('AuthProvider updateProfile regression', () => {
   };
 
   it('rejects on network failure and preserves previous authenticated user state', async () => {
-    vi.spyOn(api, 'post').mockResolvedValueOnce({ user: initialUser, csrf_token: 'csrf-1' });
-    vi.spyOn(api, 'patch').mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    vi.spyOn(apiClient, 'refreshAuthSession').mockResolvedValueOnce({
+      status: 'ok',
+      user: initialUser,
+      csrf_token: 'csrf-1',
+    });
+    vi.spyOn(apiClient.api, 'patch').mockRejectedValueOnce(new TypeError('Failed to fetch'));
     const results: string[] = [];
 
     render(
@@ -68,13 +75,17 @@ describe('AuthProvider updateProfile regression', () => {
   });
 
   it('rejects on HTTP 500 server error and never claims success in dev mode', async () => {
-    vi.spyOn(api, 'post').mockResolvedValueOnce({ user: initialUser, csrf_token: 'csrf-1' });
+    vi.spyOn(apiClient, 'refreshAuthSession').mockResolvedValueOnce({
+      status: 'ok',
+      user: initialUser,
+      csrf_token: 'csrf-1',
+    });
     const serverErr: ApiError = {
       error: 'SERVER_ERROR',
       message: 'Database unavailable',
       status: 500,
     };
-    vi.spyOn(api, 'patch').mockRejectedValueOnce(serverErr);
+    vi.spyOn(apiClient.api, 'patch').mockRejectedValueOnce(serverErr);
     const results: string[] = [];
 
     render(

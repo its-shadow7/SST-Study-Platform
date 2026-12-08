@@ -1,6 +1,13 @@
 import React, { createContext, useContext, useState, useEffect, useRef, ReactNode } from 'react';
 import { User } from '../types/note';
-import { api, getCsrfToken, setCsrfToken } from '../services/apiClient';
+import {
+  api,
+  getCsrfToken,
+  publishAuthSync,
+  refreshAuthSession,
+  setCsrfToken,
+  subscribeAuthSync,
+} from '../services/apiClient';
 import { buildAuthCacheScope, setNotesCacheScope } from '../services/notesService';
 import { clearPrivateQueryCache } from '../app/providers/QueryProvider';
 
@@ -41,30 +48,38 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const initAuth = async () => {
     setLoading(true);
     try {
-      // Always call /api/auth/refresh on load — it's the only endpoint that returns
-      // both the user AND a fresh CSRF token. /api/users/me never returns csrf_token,
-      // so using it here would leave us without a CSRF token after a page reload,
-      // breaking logout and delete account.
-      const authData = await api.post<{ user: User; csrf_token: string }>('/api/auth/refresh');
-      applyAuthenticatedUser(authData.user);
-      setCsrfToken(authData.csrf_token);
-      setError(null);
-    } catch {
-      applyAuthenticatedUser(null);
-      setCsrfToken(null);
+      const result = await refreshAuthSession();
+      if (result.status === 'ok') {
+        applyAuthenticatedUser(result.user);
+        setCsrfToken(result.csrf_token);
+        setError(null);
+      } else if (result.status === 'unauthenticated') {
+        applyAuthenticatedUser(null);
+        setCsrfToken(null);
+      } else {
+        setError('Unable to reach server to verify session.');
+      }
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    // React Strict Mode intentionally runs effects twice in development. A refresh
-    // token is rotated on use, so two concurrent calls race: one succeeds and the
-    // other receives 401 for the already-rotated token. Keep initialization to one
-    // request per mounted provider.
-    if (hasInitializedAuth.current) return;
-    hasInitializedAuth.current = true;
-    void initAuth();
+    const unsubscribe = subscribeAuthSync((evt) => {
+      if (evt.type === 'refreshed') {
+        applyAuthenticatedUser(evt.user);
+        setError(null);
+      } else if (evt.type === 'logged-out') {
+        applyAuthenticatedUser(null);
+      }
+    });
+
+    if (!hasInitializedAuth.current) {
+      hasInitializedAuth.current = true;
+      void initAuth();
+    }
+
+    return unsubscribe;
   }, []);
 
   const loginWithGoogle = async (idToken: string, nonce?: string) => {
@@ -77,7 +92,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       }
       const res = await api.post<{ user: User; csrf_token: string }>('/api/auth/google', payload);
       applyAuthenticatedUser(res.user);
-      setCsrfToken(res.csrf_token);
+      publishAuthSync({ type: 'refreshed', user: res.user, csrfToken: res.csrf_token });
     } catch (err: any) {
       setError(err.message || 'Google sign-in failed');
       throw err;
@@ -92,7 +107,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setError(null);
       const res = await api.post<{ user: User; csrf_token: string }>('/api/auth/google', { id_token: `mock:${email}` });
       applyAuthenticatedUser(res.user);
-      setCsrfToken(res.csrf_token);
+      publishAuthSync({ type: 'refreshed', user: res.user, csrfToken: res.csrf_token });
     } catch (err: any) {
       if (import.meta.env.DEV && (!err.status || err.status >= 500)) {
         console.warn('Backend server unavailable; activating local dev login bypass.');
@@ -132,9 +147,6 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const logout = async () => {
     try {
-      // A restored session normally already has a CSRF token. If browser storage
-      // was cleared while the HttpOnly session cookies survived, renew it before
-      // attempting a state-changing request.
       if (!getCsrfToken()) {
         const restored = await refreshSession();
         if (!restored) return;
@@ -144,7 +156,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       console.warn('Logout error', err);
     } finally {
       applyAuthenticatedUser(null);
-      setCsrfToken(null);
+      publishAuthSync({ type: 'logged-out' });
     }
   };
 
@@ -165,19 +177,21 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
 
     applyAuthenticatedUser(null);
-    setCsrfToken(null);
+    publishAuthSync({ type: 'logged-out' });
   };
 
   const refreshSession = async (): Promise<boolean> => {
-    try {
-      const res = await api.post<{ user: User; csrf_token: string }>('/api/auth/refresh');
-      applyAuthenticatedUser(res.user);
-      setCsrfToken(res.csrf_token);
+    const result = await refreshAuthSession({ force: true });
+    if (result.status === 'ok') {
+      applyAuthenticatedUser(result.user);
+      setCsrfToken(result.csrf_token);
       return true;
-    } catch {
-      applyAuthenticatedUser(null);
-      return false;
     }
+    if (result.status === 'unauthenticated') {
+      applyAuthenticatedUser(null);
+      setCsrfToken(null);
+    }
+    return false;
   };
 
   const updateProfile = async (updates: {

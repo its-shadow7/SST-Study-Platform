@@ -202,7 +202,7 @@ export const NoteStudioPage: React.FC = () => {
         </div>
       </header>
 
-      <main className="flex-1 flex overflow-hidden">
+      <section aria-label="Note studio workspace" className="flex-1 flex overflow-hidden">
         {activeTab === 'editor' && (
           <div className="flex-1 flex flex-col lg:flex-row overflow-hidden">
             <div className="w-full lg:w-1/2 border-r border-zinc-200 dark:border-white/[0.08] overflow-y-auto p-4 sm:p-6 space-y-6">
@@ -256,7 +256,7 @@ export const NoteStudioPage: React.FC = () => {
             onImport={handleJsonImport}
           />
         )}
-      </main>
+      </section>
 
       <StudioDeleteModal
         isOpen={deleteConfirmOpen}

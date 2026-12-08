@@ -94,8 +94,26 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
         <div className="flex items-center justify-between">
           <div
             className={`flex items-center gap-2.5 ${!isDeleted && comment.username ? 'cursor-pointer group/author' : ''}`}
+            role={!isDeleted && comment.username && onViewProfile ? 'button' : undefined}
+            tabIndex={!isDeleted && comment.username && onViewProfile ? 0 : undefined}
+            aria-label={
+              !isDeleted && comment.username && onViewProfile
+                ? `View profile of @${comment.username}`
+                : undefined
+            }
             onClick={() => {
               if (!isDeleted && comment.username && onViewProfile) {
+                onViewProfile(comment.username);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (
+                !isDeleted &&
+                comment.username &&
+                onViewProfile &&
+                (e.key === 'Enter' || e.key === ' ')
+              ) {
+                e.preventDefault();
                 onViewProfile(comment.username);
               }
             }}

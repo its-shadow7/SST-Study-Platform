@@ -137,10 +137,13 @@ export const NotificationsDropdown: React.FC = () => {
   return (
     <div className="relative" ref={dropdownRef}>
       <button
+        type="button"
         onClick={() => setIsOpen((prev) => !prev)}
         className="relative p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-white/5 transition-colors"
         title="Notifications"
         aria-label="View notifications"
+        aria-expanded={isOpen}
+        aria-haspopup="true"
       >
         <Bell className="w-4 h-4" />
         {unreadCount > 0 && (
@@ -151,7 +154,11 @@ export const NotificationsDropdown: React.FC = () => {
       </button>
 
       {isOpen && (
-        <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-2xl border border-zinc-200 dark:border-zinc-700/60 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xl shadow-xl dark:shadow-2xl shadow-zinc-900/10 dark:shadow-black/80 z-50 text-zinc-900 dark:text-zinc-100 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+        <div
+          role="region"
+          aria-label="Notifications"
+          className="absolute right-0 mt-2 w-80 sm:w-96 rounded-2xl border border-zinc-200 dark:border-zinc-700/60 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xl shadow-xl dark:shadow-2xl shadow-zinc-900/10 dark:shadow-black/80 z-50 text-zinc-900 dark:text-zinc-100 overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+        >
           {/* Header */}
           <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-200 dark:border-white/10 bg-zinc-50/80 dark:bg-white/[0.02]">
             <div className="flex items-center gap-2">
@@ -199,7 +206,15 @@ export const NotificationsDropdown: React.FC = () => {
               notifications.map((n) => (
                 <div
                   key={n.id}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => void handleMarkAsRead(n)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      void handleMarkAsRead(n);
+                    }
+                  }}
                   className={`flex items-start gap-3 p-3.5 cursor-pointer transition-colors ${
                     !n.read
                       ? 'bg-blue-50/70 hover:bg-blue-100/70 dark:bg-blue-500/[0.07] dark:hover:bg-blue-500/[0.12]'

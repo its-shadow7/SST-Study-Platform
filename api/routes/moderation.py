@@ -4,6 +4,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from api.core.dependencies import require_roles
+from api.core.rate_limiter import check_rate_limit
 from api.core.security import validate_csrf
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.comment import (
@@ -56,6 +57,7 @@ def resolve_moderation_item(
 ):
     """Synchronous handler (threadpool): resolves a flagged or quarantined comment."""
     validate_csrf(request, expected_sub=user.get("google_sub_id"))
+    check_rate_limit(request, action="moderation_resolve", identifier=user["user_id"], max_requests=60, window_seconds=60)
     clean_id = comment_id.strip()
     action = payload.action
 
@@ -110,15 +112,19 @@ def resolve_moderation_item(
                 link=f"/read/{note_id}#comments",
             )
 
-    for rep_id in target.get("reported_by", []):
-        if rep_id != mod_id and rep_id != author_id:
-            repos.notifications.create(
-                user_id=rep_id,
-                notif_type="report_resolved",
-                title="Report Resolved",
-                message=f"A comment you reported on '{note_id}' has been reviewed and resolved.",
-                link=f"/read/{note_id}?commentId={clean_id}#comment-{clean_id}",
-            )
+    reporter_notifications = [
+        {
+            "user_id": rep_id,
+            "notif_type": "report_resolved",
+            "title": "Report Resolved",
+            "message": f"A comment you reported on '{note_id}' has been reviewed and resolved.",
+            "link": f"/read/{note_id}?commentId={clean_id}#comment-{clean_id}",
+        }
+        for rep_id in target.get("reported_by", [])
+        if rep_id != mod_id and rep_id != author_id
+    ]
+    if reporter_notifications:
+        repos.notifications.create_many(reporter_notifications)
 
     logger.info("Moderation item resolved: comment_id=%s, action=%s, moderator=%s", clean_id, action, mod_id)
     return ResolveModerationResponse(

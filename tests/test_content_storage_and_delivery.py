@@ -119,6 +119,43 @@ def test_publish_bundle_validation_and_immutability(tmp_path):
         publish_bundle_to_storage(storage, "test-html-lec", dist_v1, version=2)
 
 
+def test_bundle_containment_and_symlink_rejection(tmp_path, monkeypatch):
+    """Bundle verification rejects traversal, symlink components, and out-of-root targets."""
+    import json
+    from api.storage.bundles import _resolve_contained_file, verify_built_bundle
+
+    dist_dir = tmp_path / "dist_sym"
+    _create_sample_dist(dist_dir, note_id="test-sym-lec")
+
+    # Reject traversal paths in manifest
+    manifest_path = dist_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["files"].append({"path": "../outside.txt", "bytes": 4, "sha256": "0" * 64})
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(BundleValidationError):
+        verify_built_bundle(dist_dir, expected_note_id="test-sym-lec")
+
+    # Reset clean bundle and test symlink rejection (both real OS symlink if permitted & mocked Path.is_symlink)
+    dist_clean = tmp_path / "dist_clean"
+    _create_sample_dist(dist_clean, note_id="test-sym-lec")
+    outside_secret = tmp_path / "host_secret.txt"
+    outside_secret.write_text("SECRET_ENV", encoding="utf-8")
+
+    # Normal file resolves inside root cleanly
+    resolved_index = _resolve_contained_file(dist_clean, "index.html")
+    assert resolved_index == (dist_clean / "index.html").resolve()
+
+    # Simulated symlink component check (works regardless of Windows symlink privilege)
+    orig_is_symlink = type(dist_clean).is_symlink
+    monkeypatch.setattr(
+        type(dist_clean),
+        "is_symlink",
+        lambda self: self.name == "index.html" or orig_is_symlink(self),
+    )
+    with pytest.raises(BundleValidationError, match="Symlink rejected"):
+        _resolve_contained_file(dist_clean, "index.html")
+
+
 def test_content_capability_and_isolated_gateway(tmp_path, monkeypatch):
     storage_dir = tmp_path / "gw_store"
     storage = LocalFilesystemStorage(storage_dir)

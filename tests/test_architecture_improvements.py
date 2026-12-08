@@ -699,12 +699,30 @@ def test_production_startup_skips_runtime_seeding_and_index_ddl(monkeypatch):
     monkeypatch.setattr("api.index.ensure_mongo_indexes", fail_indexes)
     monkeypatch.setattr("api.index.seed_initial_notes", fail_seed_initial)
 
+    class _FakeDB(dict):
+        def __init__(self, name):
+            super().__init__(_fake_db=name)
+            self.ping_calls = 0
+
+        def command(self, cmd):
+            if cmd == "ping":
+                self.ping_calls += 1
+                return {"ok": 1}
+            raise ValueError(cmd)
+
+    fake_db_instance = _FakeDB(settings.MONGODB_DB_NAME)
+
     class _FakeClient:
+        closed = False
+
         def __init__(self, *args, **kwargs):
             self._dbs = {}
 
         def __getitem__(self, name):
-            return {"_fake_db": name}
+            return fake_db_instance
+
+        def close(self):
+            _FakeClient.closed = True
 
     monkeypatch.setattr(database, "_mongo_client", None)
     monkeypatch.setattr(database, "_mongo_db", None)
@@ -715,10 +733,46 @@ def test_production_startup_skips_runtime_seeding_and_index_ddl(monkeypatch):
 
     async def _run():
         async with lifespan(app):
-            pass
+            assert fake_db_instance.ping_calls == 1
 
     asyncio.run(_run())
     assert calls == {"indexes": 0, "seed_initial": 0, "seed_mongo": 0}
+    assert _FakeClient.closed is True
+
+
+def test_production_startup_aborts_when_mongo_ping_fails(monkeypatch):
+    """Production lifespan must execute MongoDB ping and fail closed when unreachable."""
+    from api.core import database
+    from api.index import lifespan
+    from scripts.generate_keys import generate_keys
+
+    priv_b64, pub_b64 = generate_keys()
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "JWT_PRIVATE_KEY_B64", priv_b64)
+    monkeypatch.setattr(settings, "JWT_PUBLIC_KEY_B64", pub_b64)
+    monkeypatch.setattr(settings, "MONGODB_URI", "mongodb+srv://user:pass@cluster.example.invalid/db")
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_URL", "https://redis.upstash.io")
+    monkeypatch.setattr(settings, "UPSTASH_REDIS_REST_TOKEN", "token")
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "client-id.apps.googleusercontent.com")
+    monkeypatch.setattr(settings, "COOKIE_SECURE", True)
+    monkeypatch.setattr(settings, "ALLOW_DEV_MOCK_LOGIN", False)
+    monkeypatch.setattr(settings, "APP_ORIGIN", "https://study.sst.dev")
+    monkeypatch.setattr(settings, "LECTURE_STORAGE_BACKEND", "worker_assets")
+    monkeypatch.setattr(settings, "CONTENT_ORIGIN", "https://sst-lecture-content.example.workers.dev")
+    monkeypatch.setattr(settings, "CONTENT_CAPABILITY_SECRET", "a" * 64)
+
+    class _FailingDB:
+        def command(self, _cmd):
+            raise RuntimeError("ServerSelectionTimeoutError: connection refused")
+
+    monkeypatch.setattr(database, "get_mongo_db", lambda: _FailingDB())
+
+    async def _run():
+        async with lifespan(app):
+            pass
+
+    with pytest.raises(RuntimeError, match="MongoDB connectivity ping failed"):
+        asyncio.run(_run())
 
 
 

@@ -211,11 +211,15 @@ jobs:
           CONTENT_ORIGIN: ${{ secrets.CONTENT_ORIGIN }}
           CONTENT_CAPABILITY_SECRET: ${{ secrets.CONTENT_CAPABILITY_SECRET }}
         run: |
-          ARGS="--id $LECTURE_ID --verify-worker-only"
+          ARGS=(--id "$LECTURE_ID" --verify-worker-only)
           if [ -n "$TARGET_VERSION" ]; then
-            ARGS="$ARGS --version $TARGET_VERSION"
+            if ! [[ "$TARGET_VERSION" =~ ^[1-9][0-9]*$ ]]; then
+              echo "Invalid version input: must be a positive integer" >&2
+              exit 1
+            fi
+            ARGS+=(--version "$TARGET_VERSION")
           fi
-          if ! python scripts/publish_lecture.py $ARGS; then
+          if ! python scripts/publish_lecture.py "${ARGS[@]}"; then
             echo "FAILURE_REASON=Live Worker manifest or asset verification failed" >> "$GITHUB_ENV"
             exit 1
           fi
@@ -242,11 +246,15 @@ jobs:
           CONTENT_ORIGIN: ${{ secrets.CONTENT_ORIGIN }}
           CONTENT_CAPABILITY_SECRET: ${{ secrets.CONTENT_CAPABILITY_SECRET }}
         run: |
-          ARGS="--id $LECTURE_ID --actor $RELEASE_ACTOR --json-out $RUNNER_TEMP/activation.json"
+          ARGS=(--id "$LECTURE_ID" --actor "$RELEASE_ACTOR" --json-out "$RUNNER_TEMP/activation.json")
           if [ -n "$TARGET_VERSION" ]; then
-            ARGS="$ARGS --version $TARGET_VERSION"
+            if ! [[ "$TARGET_VERSION" =~ ^[1-9][0-9]*$ ]]; then
+              echo "Invalid version input: must be a positive integer" >&2
+              exit 1
+            fi
+            ARGS+=(--version "$TARGET_VERSION")
           fi
-          if ! python scripts/publish_lecture.py $ARGS; then
+          if ! python scripts/publish_lecture.py "${ARGS[@]}"; then
             echo "ACTIVATION_STATUS=failed" >> "$GITHUB_ENV"
             echo "FAILURE_REASON=MongoDB CAS activation failed" >> "$GITHUB_ENV"
             exit 1

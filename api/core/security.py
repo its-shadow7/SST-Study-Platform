@@ -242,6 +242,9 @@ def is_dev_mock_login_allowed() -> bool:
     return bool(settings.ALLOW_DEV_MOCK_LOGIN)
 
 
+_google_auth_request = google_requests.Request()
+
+
 def verify_google_id_token(token_str: str, expected_nonce: Optional[str] = None) -> Dict:
     in_dev_mode = is_dev_mock_login_allowed()
     if token_str.startswith("mock:"):
@@ -289,7 +292,7 @@ def verify_google_id_token(token_str: str, expected_nonce: Optional[str] = None)
     try:
         id_info = google_id_token.verify_oauth2_token(
             token_str,
-            google_requests.Request(),
+            _google_auth_request,
             settings.GOOGLE_CLIENT_ID
         )
     except Exception as e:
@@ -732,7 +735,7 @@ def invalidate_csrf_token(token: str) -> None:
         _csrf_store.pop(clean, None)
 
 
-def set_auth_cookies(response: Response, access_token: str, refresh_token: str) -> None:
+def set_access_cookie(response: Response, access_token: str) -> None:
     response.set_cookie(
         key="access_token",
         value=access_token,
@@ -742,6 +745,10 @@ def set_auth_cookies(response: Response, access_token: str, refresh_token: str) 
         samesite=settings.COOKIE_SAMESITE,
         path="/"
     )
+
+
+def set_auth_cookies(response: Response, access_token: str, refresh_token: str) -> None:
+    set_access_cookie(response, access_token)
     response.set_cookie(
         key="refresh_token",
         value=refresh_token,

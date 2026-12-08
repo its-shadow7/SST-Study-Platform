@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from api.core.config import settings
 from api.core.content_capability import mint_content_capability
 from api.core.dependencies import get_current_student, require_moderator, require_note_access
+from api.core.rate_limiter import check_rate_limit
 from api.core.security import validate_csrf
 from api.repositories import RepositoryBundle, get_repositories
 
@@ -29,6 +30,7 @@ def issue_content_session(
     path-scoped capability URL on the separate content origin.
     """
     validate_csrf(request, expected_sub=user["google_sub_id"])
+    check_rate_limit(request, action="content_session", identifier=user["user_id"], max_requests=120, window_seconds=60)
     clean_id = note_id.lower().strip()
     doc = require_note_access(clean_id, user, repos)
 
@@ -79,6 +81,7 @@ def rollback_lecture_version(
 ):
     """Switches `html_package.current_version` to an existing immutable version without deleting artifacts."""
     validate_csrf(request, expected_sub=user["google_sub_id"])
+    check_rate_limit(request, action="content_rollback", identifier=user["user_id"], max_requests=20, window_seconds=60)
     clean_id = note_id.lower().strip()
     now_iso = datetime.now(timezone.utc).isoformat()
     actor = user.get("email") or user.get("user_id")

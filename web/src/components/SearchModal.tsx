@@ -86,15 +86,19 @@ export const SearchModal: React.FC<SearchModalProps> = ({
 
       {/* Command Palette Card */}
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Search study notes"
         className="relative w-full max-w-xl rounded-xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#0d0d10] shadow-2xl overflow-hidden z-10 flex flex-col"
         onKeyDown={handleKeyDown}
       >
         {/* Search Input Bar */}
         <div className="flex items-center px-4 py-3.5 border-b border-zinc-200 dark:border-white/[0.08] bg-zinc-50/80 dark:bg-black/40">
-          <Search className="w-4 h-4 text-zinc-400 mr-3 shrink-0" />
+          <Search className="w-4 h-4 text-zinc-400 mr-3 shrink-0" aria-hidden="true" />
           <input
             ref={inputRef}
             type="text"
+            aria-label="Search study notes, subjects, or tags"
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -104,7 +108,9 @@ export const SearchModal: React.FC<SearchModalProps> = ({
             className="w-full bg-transparent text-sm text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 dark:placeholder-zinc-500 focus:outline-none"
           />
           <button
+            type="button"
             onClick={onClose}
+            aria-label="Close search"
             className="p-1 rounded text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/5 transition-colors"
           >
             <X className="w-4 h-4" />

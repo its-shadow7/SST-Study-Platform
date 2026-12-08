@@ -630,8 +630,11 @@ def test_dev_mock_login_consumes_nonce_when_provided(dev_client):
 
 def test_concurrent_refresh_rotation_is_atomic(dev_client):
     """
-    Two simultaneous /api/auth/refresh calls with the same refresh cookie must rotate
-    atomically: exactly one succeeds (200) and issues a persisted token, and the second fails (401).
+    Two simultaneous /api/auth/refresh calls with the same refresh cookie:
+    - Exactly one atomically rotates and issues a new refresh_token cookie.
+    - The concurrent in-flight caller succeeds via the short grace window without
+      overwriting refresh_token or accidentally logging the user out.
+    - The winner's rotated refresh token remains valid for subsequent requests.
     """
     from concurrent.futures import ThreadPoolExecutor
     from api.index import app
@@ -653,20 +656,93 @@ def test_concurrent_refresh_rotation_is_atomic(dev_client):
         r1 = f1.result()
         r2 = f2.result()
 
-    statuses = sorted([r1.status_code, r2.status_code])
-    assert statuses == [200, 401], f"Unexpected concurrent refresh statuses: {[r1.status_code, r2.status_code]}"
+    assert [r1.status_code, r2.status_code] == [200, 200], (
+        f"Unexpected concurrent refresh statuses: {[r1.status_code, r2.status_code]}"
+    )
 
-    winner = r1 if r1.status_code == 200 else r2
-    loser = r2 if r1.status_code == 200 else r1
-    assert "refresh_token" in winner.cookies
-    assert not loser.cookies.get("refresh_token")
+    rotators = [r for r in (r1, r2) if r.cookies.get("refresh_token")]
+    grace_callers = [r for r in (r1, r2) if not r.cookies.get("refresh_token")]
+    assert len(rotators) == 1, "Exactly one concurrent refresh may rotate the refresh_token cookie"
+    assert len(grace_callers) == 1, "Concurrent grace caller must not overwrite refresh_token cookie"
+    assert "access_token" in grace_callers[0].cookies
+    assert grace_callers[0].json().get("csrf_token")
 
     # Winner's rotated refresh token works cleanly
     follow_up = dev_client.post(
         "/api/auth/refresh",
-        headers={"Cookie": f"refresh_token={winner.cookies['refresh_token']}", "origin": "http://localhost:5173"},
+        headers={"Cookie": f"refresh_token={rotators[0].cookies['refresh_token']}", "origin": "http://localhost:5173"},
     )
     assert follow_up.status_code == 200
+
+
+def test_refresh_replay_after_grace_revokes_session_and_clears_cookies(dev_client):
+    """Replaying a rotated refresh token outside the grace window revokes the whole session."""
+    from datetime import datetime, timedelta, timezone
+    from api.core.in_memory_store import in_memory_store
+    from api.core.security import hash_token
+
+    login_resp = dev_client.post("/api/auth/google", json={"id_token": "mock:student.25bcs334@sst.scaler.com"})
+    assert login_resp.status_code == 200
+    r0 = login_resp.cookies["refresh_token"]
+
+    rot = dev_client.post(
+        "/api/auth/refresh",
+        headers={"Cookie": f"refresh_token={r0}", "origin": "http://localhost:5173"},
+    )
+    assert rot.status_code == 200
+    r1 = rot.cookies["refresh_token"]
+    assert r1 and r1 != r0
+
+    # Expire the grace window for r0
+    sess = in_memory_store.sessions[hash_token(r1)]
+    sess["previous_token_expires_at"] = datetime.now(timezone.utc) - timedelta(seconds=1)
+
+    replay = dev_client.post(
+        "/api/auth/refresh",
+        headers={"Cookie": f"refresh_token={r0}", "origin": "http://localhost:5173"},
+    )
+    assert replay.status_code == 401
+    set_cookie_hdr = " ".join(replay.headers.get_list("set-cookie"))
+    assert "refresh_token=" in set_cookie_hdr
+    assert "Max-Age=0" in set_cookie_hdr or "max-age=0" in set_cookie_hdr.lower()
+
+    # The entire session family (including r1) is now revoked
+    victim = dev_client.post(
+        "/api/auth/refresh",
+        headers={"Cookie": f"refresh_token={r1}", "origin": "http://localhost:5173"},
+    )
+    assert victim.status_code == 401
+
+
+def test_expired_or_unknown_refresh_clears_cookies_explicitly(dev_client):
+    """401/403 from /api/auth/refresh must actually emit Set-Cookie clearing headers."""
+    resp = dev_client.post(
+        "/api/auth/refresh",
+        headers={"Cookie": "refresh_token=nonexistent_token_abc123", "origin": "http://localhost:5173"},
+    )
+    assert resp.status_code == 401
+    set_cookie_hdr = " ".join(resp.headers.get_list("set-cookie")).lower()
+    assert "access_token=" in set_cookie_hdr
+    assert "refresh_token=" in set_cookie_hdr
+    assert "max-age=0" in set_cookie_hdr
+
+
+def test_refresh_rate_limit_keyed_by_ip_not_cookie_prefix(dev_client, monkeypatch):
+    """Varying refresh_token cookie prefixes must not bypass the refresh rate limiter."""
+    captured = []
+
+    async def _fake_rl(request, action, identifier, max_requests, window_seconds):
+        captured.append((action, identifier))
+
+    monkeypatch.setattr("api.routes.auth.check_rate_limit_async", _fake_rl)
+
+    for prefix in ("aaaa1111bbbb2222xxxx", "zzzz9999yyyy8888wwww"):
+        dev_client.post(
+            "/api/auth/refresh",
+            headers={"Cookie": f"refresh_token={prefix}", "origin": "http://localhost:5173"},
+        )
+
+    assert captured == [("refresh", "refresh_ip"), ("refresh", "refresh_ip")]
 
 
 def test_delete_account_cleans_private_data_and_anonymizes_threads(dev_client):

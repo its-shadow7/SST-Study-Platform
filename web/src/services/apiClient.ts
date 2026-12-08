@@ -1,3 +1,5 @@
+import type { User } from '../types/note';
+
 let currentCsrfToken: string | null =
   typeof window !== 'undefined' ? sessionStorage.getItem('sst_csrf_token') : null;
 
@@ -26,19 +28,152 @@ export interface ApiError {
   status: number;
 }
 
-let refreshPromise: Promise<string | null> | null = null;
+export type RefreshSessionResult =
+  | { status: 'ok'; user: User; csrf_token: string }
+  | { status: 'unauthenticated' }
+  | { status: 'network_error' };
+
+type AuthSyncEvent =
+  | { type: 'refreshed'; user: User; csrfToken: string; ts: number }
+  | { type: 'logged-out'; ts: number };
+
+const AUTH_CHANNEL_NAME = 'sst-auth-sync';
+const AUTH_LOCK_NAME = 'sst-auth-refresh';
+const RECENT_REFRESH_WINDOW_MS = 3000;
+
+let authEpoch = 0;
+let lastRefreshedState: { user: User; csrfToken: string; ts: number } | null = null;
+let refreshPromise: Promise<RefreshSessionResult> | null = null;
+const authSyncListeners = new Set<(event: AuthSyncEvent) => void>();
+let broadcastChannel: BroadcastChannel | null = null;
+
+function ensureBroadcastChannel(): BroadcastChannel | null {
+  if (broadcastChannel || typeof BroadcastChannel === 'undefined') {
+    return broadcastChannel;
+  }
+  try {
+    broadcastChannel = new BroadcastChannel(AUTH_CHANNEL_NAME);
+    broadcastChannel.onmessage = (msg: MessageEvent<AuthSyncEvent>) => {
+      const payload = msg?.data;
+      if (!payload || typeof payload !== 'object') return;
+      if (payload.type === 'refreshed' && payload.user && payload.csrfToken) {
+        authEpoch += 1;
+        setCsrfToken(payload.csrfToken);
+        lastRefreshedState = {
+          user: payload.user,
+          csrfToken: payload.csrfToken,
+          ts: typeof payload.ts === 'number' ? payload.ts : Date.now(),
+        };
+        authSyncListeners.forEach((listener) => listener(payload));
+      } else if (payload.type === 'logged-out') {
+        authEpoch += 1;
+        setCsrfToken(null);
+        lastRefreshedState = null;
+        authSyncListeners.forEach((listener) => listener(payload));
+      }
+    };
+  } catch {
+    broadcastChannel = null;
+  }
+  return broadcastChannel;
+}
+
+if (typeof window !== 'undefined') {
+  ensureBroadcastChannel();
+}
+
+export function subscribeAuthSync(listener: (event: AuthSyncEvent) => void): () => void {
+  ensureBroadcastChannel();
+  authSyncListeners.add(listener);
+  return () => {
+    authSyncListeners.delete(listener);
+  };
+}
+
+export function publishAuthSync(
+  event:
+    | { type: 'refreshed'; user: User; csrfToken: string }
+    | { type: 'logged-out' }
+): void {
+  authEpoch += 1;
+  const ts = Date.now();
+  const fullEvent: AuthSyncEvent =
+    event.type === 'refreshed'
+      ? { type: 'refreshed', user: event.user, csrfToken: event.csrfToken, ts }
+      : { type: 'logged-out', ts };
+
+  if (fullEvent.type === 'refreshed') {
+    setCsrfToken(fullEvent.csrfToken);
+    lastRefreshedState = {
+      user: fullEvent.user,
+      csrfToken: fullEvent.csrfToken,
+      ts,
+    };
+  } else {
+    setCsrfToken(null);
+    lastRefreshedState = null;
+  }
+
+  try {
+    ensureBroadcastChannel()?.postMessage(fullEvent);
+  } catch {
+    // Best-effort cross-tab sync
+  }
+  authSyncListeners.forEach((listener) => listener(fullEvent));
+}
+
+export function __resetApiClientAuthStateForTests(): void {
+  authEpoch = 0;
+  lastRefreshedState = null;
+  refreshPromise = null;
+  authSyncListeners.clear();
+  if (broadcastChannel) {
+    try {
+      broadcastChannel.close();
+    } catch {
+      // Ignore close errors in test teardown
+    }
+    broadcastChannel = null;
+  }
+}
+
+async function withCrossTabLock<T>(fn: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator !== 'undefined' ? (navigator as any).locks : undefined;
+  if (locks && typeof locks.request === 'function') {
+    return locks.request(AUTH_LOCK_NAME, () => fn());
+  }
+  return fn();
+}
 
 /**
- * Deduplicated auth session refresh.
- * Calls /api/auth/refresh to rotate refresh token, obtain fresh cookies,
- * and fetch a renewed server-side registered CSRF token.
+ * Deduplicated, cross-tab coordinated auth session refresh.
+ * Calls /api/auth/refresh under Web Locks (when available), shares results via
+ * BroadcastChannel, protects against out-of-order responses, and avoids false
+ * logouts on transient network/5xx errors.
  */
-export async function refreshAuthSession(): Promise<string | null> {
+export async function refreshAuthSession(
+  options: { force?: boolean } = {}
+): Promise<RefreshSessionResult> {
   if (refreshPromise) {
     return refreshPromise;
   }
 
-  refreshPromise = (async () => {
+  refreshPromise = withCrossTabLock(async () => {
+    // If another tab just refreshed within RECENT_REFRESH_WINDOW_MS, reuse it
+    if (
+      !options.force &&
+      lastRefreshedState &&
+      Date.now() - lastRefreshedState.ts <= RECENT_REFRESH_WINDOW_MS &&
+      getCsrfToken() === lastRefreshedState.csrfToken
+    ) {
+      return {
+        status: 'ok' as const,
+        user: lastRefreshedState.user,
+        csrf_token: lastRefreshedState.csrfToken,
+      };
+    }
+
+    const startEpoch = authEpoch;
     try {
       const response = await fetch('/api/auth/refresh', {
         method: 'POST',
@@ -48,22 +183,49 @@ export async function refreshAuthSession(): Promise<string | null> {
         },
       });
 
+      if (response.status === 401 || response.status === 403) {
+        if (authEpoch === startEpoch) {
+          publishAuthSync({ type: 'logged-out' });
+        }
+        return { status: 'unauthenticated' as const };
+      }
+
       if (!response.ok) {
-        return null;
+        return { status: 'network_error' as const };
       }
 
       const data = await response.json();
-      if (data?.csrf_token) {
-        setCsrfToken(data.csrf_token);
-        return data.csrf_token as string;
+      // Ignore stale responses if a newer login/logout already updated authEpoch
+      if (authEpoch !== startEpoch) {
+        if (lastRefreshedState) {
+          return {
+            status: 'ok' as const,
+            user: lastRefreshedState.user,
+            csrf_token: lastRefreshedState.csrfToken,
+          };
+        }
+        return { status: 'unauthenticated' as const };
       }
-      return null;
+
+      if (data?.user && data?.csrf_token) {
+        publishAuthSync({
+          type: 'refreshed',
+          user: data.user as User,
+          csrfToken: data.csrf_token as string,
+        });
+        return {
+          status: 'ok' as const,
+          user: data.user as User,
+          csrf_token: data.csrf_token as string,
+        };
+      }
+      return { status: 'unauthenticated' as const };
     } catch {
-      return null;
+      return { status: 'network_error' as const };
     } finally {
       refreshPromise = null;
     }
-  })();
+  });
 
   return refreshPromise;
 }
@@ -107,8 +269,9 @@ async function request<T>(
 
     // Auto-refresh CSRF / session token and retry mutation once
     if (!isRetry && (isCsrfError || isAuthError) && !endpoint.includes('/api/auth/refresh')) {
-      const newCsrf = await refreshAuthSession();
-      if (newCsrf) {
+      const refreshResult = await refreshAuthSession();
+      if (refreshResult.status === 'ok') {
+        const newCsrf = refreshResult.csrf_token;
         const retryHeaders = new Headers(options.headers || {});
         if (!retryHeaders.has('Content-Type') && options.body && typeof options.body === 'string') {
           retryHeaders.set('Content-Type', 'application/json');

@@ -2,7 +2,7 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, act, waitFor } from '@testing-library/react';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
-import { api } from '@/services/apiClient';
+import { __resetApiClientAuthStateForTests, api } from '@/services/apiClient';
 import {
   clearNotesCache,
   fetchNoteById,
@@ -42,6 +42,8 @@ const AuthCacheProbe: React.FC = () => {
 describe('Frontend notes cache isolation (Priority 1A)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    __resetApiClientAuthStateForTests();
+    sessionStorage.clear();
     setNotesCacheScope(null);
     clearNotesCache();
   });

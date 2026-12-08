@@ -1,7 +1,8 @@
 """MongoDB users & refresh sessions repository implementation."""
 import re
-from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Optional, Tuple
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from api.repositories.collections import Collections
@@ -321,8 +322,19 @@ class _MongoUsersRepo:
         return session
 
     def rotate_session(self, old_hash: str, new_hash: str, new_expires: datetime) -> bool:
+        outcome, _ = self.consume_refresh_session(old_hash, new_hash, new_expires, grace_seconds=0)
+        return outcome == "rotated"
+
+    def consume_refresh_session(
+        self,
+        old_hash: str,
+        new_hash: str,
+        new_expires: datetime,
+        grace_seconds: int = 10,
+    ) -> Tuple[str, Optional[dict]]:
         now_utc = datetime.now(timezone.utc)
-        res = self._sessions.update_one(
+        grace_until = now_utc + timedelta(seconds=max(0, grace_seconds))
+        rotated_doc = self._sessions.find_one_and_update(
             {
                 "refresh_token_hash": old_hash,
                 "revoked_at": None,
@@ -331,12 +343,48 @@ class _MongoUsersRepo:
             {
                 "$set": {
                     "refresh_token_hash": new_hash,
+                    "previous_refresh_token_hash": old_hash,
+                    "previous_token_expires_at": grace_until,
                     "last_used_at": now_utc,
                     "expires_at": new_expires,
                 }
             },
+            return_document=ReturnDocument.AFTER,
         )
-        return res.modified_count == 1
+        if rotated_doc is not None:
+            return "rotated", rotated_doc
+
+        prior_doc = self._sessions.find_one({"previous_refresh_token_hash": old_hash})
+        if prior_doc is None:
+            # Check if old_hash exists but was already revoked directly
+            revoked_doc = self._sessions.find_one({"refresh_token_hash": old_hash, "revoked_at": {"$ne": None}})
+            if revoked_doc is not None:
+                return "reused", None
+            return "invalid", None
+
+        if prior_doc.get("revoked_at") is not None:
+            return "reused", None
+
+        sess_exp = prior_doc.get("expires_at")
+        if sess_exp is not None:
+            if sess_exp.tzinfo is None:
+                sess_exp = sess_exp.replace(tzinfo=timezone.utc)
+            if sess_exp <= now_utc:
+                return "invalid", None
+
+        grace_exp = prior_doc.get("previous_token_expires_at")
+        if grace_exp is not None:
+            if grace_exp.tzinfo is None:
+                grace_exp = grace_exp.replace(tzinfo=timezone.utc)
+            if now_utc <= grace_exp:
+                return "grace", prior_doc
+
+        # Replay of rotated token outside grace window -> revoke entire session family
+        self._sessions.update_one(
+            {"_id": prior_doc["_id"], "revoked_at": None},
+            {"$set": {"revoked_at": now_utc}},
+        )
+        return "reused", None
 
     def revoke_session(self, refresh_hash: str) -> None:
         self._sessions.update_one(
