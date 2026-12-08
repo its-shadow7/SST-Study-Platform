@@ -12,20 +12,31 @@ _SECRET_PATTERNS = (
     (re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE), r"\1[REDACTED]"),
     (
         re.compile(
-            r"((?:sst_access|sst_refresh|sst_csrf|token|password|secret|api_key)\s*[=:]\s*)[^\s,;\"']+",
+            r'(["\']?(?:access_token|refresh_token|csrf_token|sst_access|sst_refresh|sst_csrf|token|password|secret|api_key)["\']?\s*[=:]\s*["\']?)[^"\'\s,;}\]]+',
             re.IGNORECASE,
         ),
         r"\1[REDACTED]",
     ),
     (
-        re.compile(r"(mongodb(?:\+srv)?://[^:\s/]+:)[^@\s]+(@)", re.IGNORECASE),
+        re.compile(
+            r'(["\']?(?:x-csrf-token|x-smoke-secret|x-debug-timing)["\']?\s*[=:]\s*["\']?)[^"\'\r\n,}\]]+',
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r"(/c/)[A-Za-z0-9\-_.~+/=]+(/)", re.IGNORECASE),
+        r"\1[REDACTED]\2",
+    ),
+    (
+        re.compile(r"(mongodb(?:\+srv)?://[^:\s/@]+:)[^\s]+(@[^\s/]+)", re.IGNORECASE),
         r"\1[REDACTED]\2",
     ),
 )
 
 
 def redact_sensitive_text(value: str) -> str:
-    """Scrub bearer tokens, session cookies, credentials, and MongoDB passwords."""
+    """Scrub bearer tokens, cookies, JSON secrets, capability URLs, headers, and MongoDB URIs."""
     result = value
     for pattern, replacement in _SECRET_PATTERNS:
         result = pattern.sub(replacement, result)
@@ -42,9 +53,18 @@ class SensitiveDataFilter(logging.Filter):
             if redacted != rendered:
                 record.msg = redacted
                 record.args = ()
+            if record.exc_text:
+                record.exc_text = redact_sensitive_text(record.exc_text)
         except Exception:
             pass
         return True
+
+
+class RedactingTextFormatter(logging.Formatter):
+    """Plain-text formatter that redacts secrets in both messages and exception tracebacks."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_sensitive_text(super().format(record))
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -76,9 +96,10 @@ def configure_logging(json_logs: bool = False, level: int = logging.INFO) -> Non
     formatter: logging.Formatter = (
         JsonLogFormatter()
         if json_logs
-        else logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+        else RedactingTextFormatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
     )
     for handler in root.handlers:
-        handler.setFormatter(formatter)
+        if type(handler).__name__ != "LogCaptureHandler":
+            handler.setFormatter(formatter)
         if not any(isinstance(f, SensitiveDataFilter) for f in handler.filters):
             handler.addFilter(redaction_filter)

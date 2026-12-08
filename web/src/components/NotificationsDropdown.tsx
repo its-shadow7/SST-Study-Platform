@@ -25,6 +25,7 @@ export const NotificationsDropdown: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [markingAll, setMarkingAll] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const navigate = useNavigate();
 
   const fetchNotifications = useCallback(async (showSpinner = false) => {
@@ -64,7 +65,10 @@ export const NotificationsDropdown: React.FC = () => {
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setIsOpen(false);
+      if (e.key === 'Escape') {
+        setIsOpen(false);
+        triggerRef.current?.focus();
+      }
     };
 
     if (isOpen) {
@@ -137,13 +141,14 @@ export const NotificationsDropdown: React.FC = () => {
   return (
     <div className="relative" ref={dropdownRef}>
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setIsOpen((prev) => !prev)}
         className="relative p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-white/5 transition-colors"
         title="Notifications"
         aria-label="View notifications"
         aria-expanded={isOpen}
-        aria-haspopup="true"
+        aria-controls="notifications-popover"
       >
         <Bell className="w-4 h-4" />
         {unreadCount > 0 && (
@@ -155,6 +160,7 @@ export const NotificationsDropdown: React.FC = () => {
 
       {isOpen && (
         <div
+          id="notifications-popover"
           role="region"
           aria-label="Notifications"
           className="absolute right-0 mt-2 w-80 sm:w-96 rounded-2xl border border-zinc-200 dark:border-zinc-700/60 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xl shadow-xl dark:shadow-2xl shadow-zinc-900/10 dark:shadow-black/80 z-50 text-zinc-900 dark:text-zinc-100 overflow-hidden animate-in fade-in zoom-in-95 duration-150"

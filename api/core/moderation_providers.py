@@ -1,4 +1,5 @@
 """Pluggable content moderation providers with explicit availability and fallback policy."""
+import asyncio
 from dataclasses import dataclass, field
 import json
 import logging
@@ -19,27 +20,52 @@ _FAILURE_LOG_INTERVAL_SECONDS = 60.0
 _obs_lock = threading.Lock()
 _last_provider_state: Dict[str, tuple[str, Optional[str]]] = {}
 _last_failure_log_ts: Dict[str, float] = {}
-_openai_async_client: Optional[httpx.AsyncClient] = None
+_openai_async_clients: Dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
+_openai_clients_lock = threading.Lock()
 
 
 def _get_openai_async_client() -> httpx.AsyncClient:
-    """Return a shared pooled AsyncClient for OpenAI moderation requests."""
-    global _openai_async_client
-    if _openai_async_client is None or _openai_async_client.is_closed:
-        _openai_async_client = httpx.AsyncClient(
-            timeout=4.0,
-            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
-        )
-    return _openai_async_client
+    """Return a loop-local pooled AsyncClient for OpenAI moderation requests."""
+    loop = asyncio.get_running_loop()
+    with _openai_clients_lock:
+        for dead_loop in [lp for lp in _openai_async_clients if lp.is_closed()]:
+            _openai_async_clients.pop(dead_loop, None)
+        client = _openai_async_clients.get(loop)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(
+                timeout=4.0,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
+            _openai_async_clients[loop] = client
+        return client
+
+
+def _discard_openai_client_for_current_loop() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    with _openai_clients_lock:
+        _openai_async_clients.pop(loop, None)
 
 
 async def close_moderation_clients() -> None:
     """Close shared HTTP client resources used by moderation providers."""
-    global _openai_async_client
-    client = _openai_async_client
-    _openai_async_client = None
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+
+    with _openai_clients_lock:
+        client = _openai_async_clients.pop(current_loop, None) if current_loop else None
+        for dead_loop in [lp for lp in list(_openai_async_clients.keys()) if lp.is_closed()]:
+            _openai_async_clients.pop(dead_loop, None)
+
     if client is not None and not client.is_closed:
-        await client.aclose()
+        try:
+            await client.aclose()
+        except Exception as exc:
+            logger.warning("Failed to close OpenAI moderation HTTP client: %s", exc)
 
 
 def reset_moderation_observability() -> None:
@@ -212,6 +238,7 @@ class OpenAIModerationProvider:
                 error_code="connection_error",
             )
         except Exception:
+            _discard_openai_client_for_current_loop()
             _record_provider_observation(self.name, "unavailable", "unexpected_error")
             return ModerationProviderResult(
                 provider=self.name,

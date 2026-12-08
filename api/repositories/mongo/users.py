@@ -322,7 +322,9 @@ class _MongoUsersRepo:
         return session
 
     def rotate_session(self, old_hash: str, new_hash: str, new_expires: datetime) -> bool:
-        outcome, _ = self.consume_refresh_session(old_hash, new_hash, new_expires, grace_seconds=0)
+        outcome, _ = self.consume_refresh_session(
+            old_hash, new_hash, new_expires, grace_seconds=0, revoke_on_replay=False
+        )
         return outcome == "rotated"
 
     def consume_refresh_session(
@@ -331,6 +333,7 @@ class _MongoUsersRepo:
         new_hash: str,
         new_expires: datetime,
         grace_seconds: int = 10,
+        revoke_on_replay: bool = True,
     ) -> Tuple[str, Optional[dict]]:
         now_utc = datetime.now(timezone.utc)
         grace_until = now_utc + timedelta(seconds=max(0, grace_seconds))
@@ -347,47 +350,68 @@ class _MongoUsersRepo:
                     "previous_token_expires_at": grace_until,
                     "last_used_at": now_utc,
                     "expires_at": new_expires,
-                }
+                },
+                "$push": {
+                    "rotated_token_hashes": {
+                        "$each": [old_hash],
+                        "$slice": -20,
+                    }
+                },
             },
             return_document=ReturnDocument.AFTER,
         )
         if rotated_doc is not None:
             return "rotated", rotated_doc
 
-        prior_doc = self._sessions.find_one({"previous_refresh_token_hash": old_hash})
-        if prior_doc is None:
-            # Check if old_hash exists but was already revoked directly
-            revoked_doc = self._sessions.find_one({"refresh_token_hash": old_hash, "revoked_at": {"$ne": None}})
-            if revoked_doc is not None:
-                return "reused", None
+        candidate_doc = self._sessions.find_one(
+            {
+                "$or": [
+                    {"previous_refresh_token_hash": old_hash},
+                    {"rotated_token_hashes": old_hash},
+                    {"refresh_token_hash": old_hash, "revoked_at": {"$ne": None}},
+                ]
+            }
+        )
+        if candidate_doc is None:
             return "invalid", None
 
-        if prior_doc.get("revoked_at") is not None:
+        if candidate_doc.get("revoked_at") is not None:
             return "reused", None
 
-        sess_exp = prior_doc.get("expires_at")
+        sess_exp = candidate_doc.get("expires_at")
         if sess_exp is not None:
             if sess_exp.tzinfo is None:
                 sess_exp = sess_exp.replace(tzinfo=timezone.utc)
             if sess_exp <= now_utc:
                 return "invalid", None
 
-        grace_exp = prior_doc.get("previous_token_expires_at")
-        if grace_exp is not None:
-            if grace_exp.tzinfo is None:
-                grace_exp = grace_exp.replace(tzinfo=timezone.utc)
-            if now_utc <= grace_exp:
-                return "grace", prior_doc
+        if (
+            candidate_doc.get("previous_refresh_token_hash") == old_hash
+            and grace_seconds > 0
+        ):
+            grace_exp = candidate_doc.get("previous_token_expires_at")
+            if grace_exp is not None:
+                if grace_exp.tzinfo is None:
+                    grace_exp = grace_exp.replace(tzinfo=timezone.utc)
+                if now_utc < grace_exp:
+                    return "grace", candidate_doc
 
-        # Replay of rotated token outside grace window -> revoke entire session family
-        self._sessions.update_one(
-            {"_id": prior_doc["_id"], "revoked_at": None},
-            {"$set": {"revoked_at": now_utc}},
-        )
+        # Replay of rotated/ancestor token outside grace window -> revoke entire session family
+        if revoke_on_replay:
+            self._sessions.update_one(
+                {"_id": candidate_doc["_id"], "revoked_at": None},
+                {"$set": {"revoked_at": now_utc}},
+            )
         return "reused", None
 
     def revoke_session(self, refresh_hash: str) -> None:
         self._sessions.update_one(
-            {"refresh_token_hash": refresh_hash},
+            {
+                "$or": [
+                    {"refresh_token_hash": refresh_hash},
+                    {"previous_refresh_token_hash": refresh_hash},
+                    {"rotated_token_hashes": refresh_hash},
+                ]
+            },
             {"$set": {"revoked_at": datetime.now(timezone.utc)}},
         )

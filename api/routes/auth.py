@@ -89,6 +89,7 @@ def _validate_login_origin(request: Request, in_dev_mode: bool) -> None:
                 "http://127.0.0.1:5174",
                 "http://localhost:3000",
                 "http://localhost:8000",
+                "http://127.0.0.1:8000",
             }
         if clean_origin not in allowed:
             raise HTTPException(status_code=403, detail="Forbidden: Origin mismatch on login.")
@@ -200,9 +201,13 @@ def _rotate_refresh_session(
 
     email = user_doc["email"]
     sub = user_doc["google_sub_id"]
-    batch_info = _resolve_batch_info_or_forbid(
-        email, allow_dev_keywords=is_dev_mock_login_allowed()
-    )
+    try:
+        batch_info = _resolve_batch_info_or_forbid(
+            email, allow_dev_keywords=is_dev_mock_login_allowed()
+        )
+    except HTTPException:
+        repos.users.revoke_session(session.get("refresh_token_hash", old_hash))
+        raise
 
     user_role = user_doc.get("role") or ("admin" if is_special_email(email) else "student")
     new_access_jwt = create_access_jwt(sub=sub, email=email, role=user_role)
@@ -282,11 +287,16 @@ async def refresh_session(
     """Async handler: awaits async rate limiter, offloads blocking session rotation."""
     validate_csrf(request, require_token=False)
 
+    req_id = getattr(request.state, "request_id", None)
     refresh_token = request.cookies.get("refresh_token")
     if not refresh_token:
         err_resp = JSONResponse(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            content={"detail": "Missing refresh token cookie."},
+            content={
+                "error": "UNAUTHORIZED",
+                "message": "Missing refresh token cookie.",
+                "request_id": req_id,
+            },
         )
         clear_auth_cookies(err_resp)
         return err_resp
@@ -309,7 +319,11 @@ async def refresh_session(
         if exc.status_code in (401, 403):
             err_resp = JSONResponse(
                 status_code=exc.status_code,
-                content={"detail": exc.detail},
+                content={
+                    "error": "UNAUTHORIZED" if exc.status_code == 401 else "FORBIDDEN",
+                    "message": str(exc.detail),
+                    "request_id": req_id,
+                },
             )
             clear_auth_cookies(err_resp)
             return err_resp
@@ -588,7 +602,7 @@ async def add_bookmark(
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     """Bookmarks an accessible lecture note."""
-    validate_csrf(request, expected_sub=user.get("google_sub_id"))
+    await run_in_threadpool(validate_csrf, request, expected_sub=user.get("google_sub_id"))
     await check_rate_limit_async(request, action="bookmark", identifier=user["user_id"], max_requests=60, window_seconds=60)
     note = await run_in_threadpool(require_note_access, note_id, user, repos, metadata_only=True)
     clean_note_id = note["note_id"]
@@ -608,7 +622,7 @@ async def delete_bookmark(
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     """Removes a bookmark."""
-    validate_csrf(request, expected_sub=user.get("google_sub_id"))
+    await run_in_threadpool(validate_csrf, request, expected_sub=user.get("google_sub_id"))
     await check_rate_limit_async(request, action="bookmark", identifier=user["user_id"], max_requests=60, window_seconds=60)
     await run_in_threadpool(repos.bookmarks.remove, user["user_id"], note_id.lower().strip())
     return Response(status_code=204)

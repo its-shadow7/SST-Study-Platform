@@ -92,46 +92,34 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
         } space-y-2.5`}
       >
         <div className="flex items-center justify-between">
-          <div
-            className={`flex items-center gap-2.5 ${!isDeleted && comment.username ? 'cursor-pointer group/author' : ''}`}
-            role={!isDeleted && comment.username && onViewProfile ? 'button' : undefined}
-            tabIndex={!isDeleted && comment.username && onViewProfile ? 0 : undefined}
-            aria-label={
-              !isDeleted && comment.username && onViewProfile
-                ? `View profile of @${comment.username}`
-                : undefined
-            }
-            onClick={() => {
-              if (!isDeleted && comment.username && onViewProfile) {
-                onViewProfile(comment.username);
-              }
-            }}
-            onKeyDown={(e) => {
-              if (
-                !isDeleted &&
-                comment.username &&
-                onViewProfile &&
-                (e.key === 'Enter' || e.key === ' ')
-              ) {
-                e.preventDefault();
-                onViewProfile(comment.username);
-              }
-            }}
-          >
-            <CommentAvatar
-              avatarUrl={isDeleted ? null : comment.avatar_url}
-              name={isDeleted ? 'Deleted' : comment.username || 'student'}
-            />
-            <div className="flex items-center gap-2 flex-wrap">
-              <span
-                className={`text-xs font-semibold ${
-                  !isDeleted && comment.username
-                    ? 'text-zinc-900 dark:text-zinc-200 group-hover/author:text-blue-600 dark:group-hover/author:text-blue-400 group-hover/author:underline underline-offset-2'
-                    : 'text-zinc-900 dark:text-zinc-200'
-                }`}
+          <div className="flex items-center gap-2.5">
+            {!isDeleted && comment.username && onViewProfile ? (
+              <button
+                type="button"
+                className="flex items-center gap-2.5 cursor-pointer group/author text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded"
+                aria-label={`View profile of @${comment.username}`}
+                onClick={() => onViewProfile(comment.username!)}
               >
-                {isDeleted ? 'Deleted User' : `@${comment.username || 'student'}`}
-              </span>
+                <CommentAvatar
+                  avatarUrl={comment.avatar_url}
+                  name={comment.username || 'student'}
+                />
+                <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-200 group-hover/author:text-blue-600 dark:group-hover/author:text-blue-400 group-hover/author:underline underline-offset-2">
+                  @{comment.username || 'student'}
+                </span>
+              </button>
+            ) : (
+              <>
+                <CommentAvatar
+                  avatarUrl={isDeleted ? null : comment.avatar_url}
+                  name={isDeleted ? 'Deleted' : comment.username || 'student'}
+                />
+                <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-200">
+                  {isDeleted ? 'Deleted User' : `@${comment.username || 'student'}`}
+                </span>
+              </>
+            )}
+            <div className="flex items-center gap-2 flex-wrap">
               {!isDeleted && <RoleBadge role={comment.author_role} size="sm" />}
               <span className="text-zinc-400 dark:text-zinc-600 text-xs">•</span>
               <span className="text-xs text-zinc-500 dark:text-zinc-400">
@@ -178,7 +166,7 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
                     <span className="text-zinc-500 dark:text-zinc-400">{children}</span>
                   ),
                 code({ node, inline, className, children, ...props }: any) {
-                  const match = /language-(\w+)/.exec(className || '');
+                  const match = /language-([^\s]+)/.exec(className || '');
                   const codeString = String(children).replace(/\n$/, '');
                   if (!inline && (match || codeString.includes('\n'))) {
                     return <CommentCodeBlock language={match ? match[1] : ''} value={codeString} />;

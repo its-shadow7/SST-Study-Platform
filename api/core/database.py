@@ -29,6 +29,7 @@ def ensure_mongo_indexes(db) -> None:
     db[Collections.SESSIONS].create_index("refresh_token_hash", unique=True)
     db[Collections.SESSIONS].create_index("user_id")
     db[Collections.SESSIONS].create_index("previous_refresh_token_hash", sparse=True)
+    db[Collections.SESSIONS].create_index("rotated_token_hashes", sparse=True)
     try:
         db[Collections.SESSIONS].create_index("expires_at", expireAfterSeconds=0)
     except Exception:
@@ -121,7 +122,11 @@ def verify_mongo_connection() -> None:
     db = get_mongo_db()
     if db is None:
         raise RuntimeError("MongoDB database connection is unavailable.")
-    db.command("ping")
+    try:
+        db.command("ping")
+    except Exception:
+        close_mongo_client()
+        raise
 
 
 def close_mongo_client() -> None:
@@ -212,6 +217,8 @@ __all__ = [
     "in_memory_store",
     "is_special_email",
     "get_mongo_db",
+    "verify_mongo_connection",
+    "close_mongo_client",
     "get_db_or_fail",
     "ensure_mongo_indexes",
     "bootstrap_database",

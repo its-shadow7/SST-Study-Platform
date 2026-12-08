@@ -1,7 +1,8 @@
 """Unified Upstash Redis REST client (sync & async) using pooled httpx clients."""
+import asyncio
 import logging
 import threading
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 import httpx
 from fastapi import HTTPException
 
@@ -11,8 +12,9 @@ logger = logging.getLogger("api.core.upstash")
 
 _CLIENT_LIMITS = httpx.Limits(max_connections=20, max_keepalive_connections=10)
 _sync_client: Optional[httpx.Client] = None
-_async_client: Optional[httpx.AsyncClient] = None
+_async_clients: Dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
 _sync_client_lock = threading.Lock()
+_async_clients_lock = threading.Lock()
 
 
 def _get_sync_client() -> httpx.Client:
@@ -26,22 +28,53 @@ def _get_sync_client() -> httpx.Client:
 
 
 def _get_async_client() -> httpx.AsyncClient:
-    global _async_client
-    if _async_client is None or _async_client.is_closed:
-        _async_client = httpx.AsyncClient(limits=_CLIENT_LIMITS)
-    return _async_client
+    loop = asyncio.get_running_loop()
+    with _async_clients_lock:
+        for dead_loop in [lp for lp in _async_clients if lp.is_closed()]:
+            _async_clients.pop(dead_loop, None)
+        client = _async_clients.get(loop)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(limits=_CLIENT_LIMITS)
+            _async_clients[loop] = client
+        return client
+
+
+def _discard_async_client_for_current_loop() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    with _async_clients_lock:
+        _async_clients.pop(loop, None)
 
 
 async def close_upstash_clients() -> None:
-    """Closes pooled Upstash sync and async HTTP clients cleanly during shutdown."""
-    global _sync_client, _async_client
+    """Closes pooled Upstash sync and loop-local async HTTP clients cleanly during shutdown."""
+    global _sync_client
     with _sync_client_lock:
-        if _sync_client is not None and not _sync_client.is_closed:
-            _sync_client.close()
+        sync_client = _sync_client
         _sync_client = None
-    if _async_client is not None and not _async_client.is_closed:
-        await _async_client.aclose()
-    _async_client = None
+    if sync_client is not None and not sync_client.is_closed:
+        try:
+            sync_client.close()
+        except Exception as exc:
+            logger.warning("Failed to close sync Upstash HTTP client: %s", exc)
+
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+
+    with _async_clients_lock:
+        current_client = _async_clients.pop(current_loop, None) if current_loop else None
+        for dead_loop in [lp for lp in list(_async_clients.keys()) if lp.is_closed()]:
+            _async_clients.pop(dead_loop, None)
+
+    if current_client is not None and not current_client.is_closed:
+        try:
+            await current_client.aclose()
+        except Exception as exc:
+            logger.warning("Failed to close async Upstash HTTP client: %s", exc)
 
 
 def is_upstash_configured() -> bool:
@@ -129,6 +162,7 @@ async def _post_upstash_async(path_suffix: str, payload: Any, parser, timeout: f
     except HTTPException:
         raise
     except Exception as exc:
+        _discard_async_client_for_current_loop()
         logger.error("Upstash Redis request error: %s", exc)
         raise HTTPException(
             status_code=503,

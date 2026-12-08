@@ -1750,6 +1750,47 @@ def test_mongo_concurrent_publish_previous_version_and_first_activation_rollback
         )
 
 
+def test_mongo_refresh_grace_multihop_replay_and_notification_batch(mongo_db):
+    """Verifies real MongoDB consume_refresh_session grace/replay, winner preservation, and create_many."""
+    repos = build_mongo_repositories(mongo_db)
+    u = repos.users.upsert_on_login(
+        sub=f"mhop_{uuid.uuid4().hex[:8]}",
+        email=f"mhop_{uuid.uuid4().hex[:6]}.25bcs10@sst.scaler.com",
+        display_name="Multihop User",
+        avatar_url=None,
+        batch_info={"batch_year": 2025, "year_of_study": 2, "max_allowed_term": 8},
+        is_special=False,
+    )
+    uid = u["user_id"]
+    exp = datetime.now(timezone.utc) + timedelta(days=7)
+
+    # 1. rotate_session concurrent miss never revokes winner
+    repos.users.create_session(uid, "mhop_r0", exp)
+    assert repos.users.rotate_session("mhop_r0", "mhop_r1", exp) is True
+    assert repos.users.rotate_session("mhop_r0", "mhop_r_loser", exp) is False
+    assert repos.users.get_active_session("mhop_r1") is not None
+
+    # 2. Grace window accepts previous token, then multi-hop replay revokes entire session
+    out1, _ = repos.users.consume_refresh_session("mhop_r1", "mhop_r2", exp, grace_seconds=10)
+    assert out1 == "rotated"
+    out_grace, _ = repos.users.consume_refresh_session("mhop_r1", "mhop_r_unused", exp, grace_seconds=10)
+    assert out_grace == "grace"
+    out2, _ = repos.users.consume_refresh_session("mhop_r2", "mhop_r3", exp, grace_seconds=10)
+    assert out2 == "rotated"
+    out_replay, _ = repos.users.consume_refresh_session("mhop_r0", "mhop_evil", exp, grace_seconds=10)
+    assert out_replay == "reused"
+    assert repos.users.get_active_session("mhop_r3") is None
+
+    # 3. notifications.create_many batch insert and read ordering
+    repos.notifications.create_many([
+        {"user_id": uid, "notif_type": "system", "title": "Batch A", "message": "Msg A"},
+        {"user_id": uid, "notif_type": "system", "title": "Batch B", "message": "Msg B"},
+    ])
+    items, unread = repos.notifications.list_for_user(uid, limit=10)
+    assert unread == 2
+    assert {i["title"] for i in items} == {"Batch A", "Batch B"}
+
+
 
 
 

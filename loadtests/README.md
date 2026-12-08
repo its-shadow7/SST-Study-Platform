@@ -1,13 +1,17 @@
 # SST Study Platform Load Testing
 
-This directory provides reproducible load tests for core API endpoints (`/api/health`, `/api/auth/nonce`, `/api/auth/google`, `/api/auth/refresh`, `/api/notes`, `/api/notes/{id}`, `/api/notes/{id}/comments`, and `/api/notifications`).
+This directory provides reproducible load tests for isolated **read** (`/api/notes`, `/api/notes/{id}`, `/api/notes/{id}/comments`, `/api/notifications`) and **write** (`/api/bookmarks/{id}` PUT/DELETE, `/api/notes/{id}/quiz/attempt` PUT) workflows.
+
+## Safety Guardrail
+
+By default, `loadtests/load_test.py` calls `GET /api/health/ready` and **refuses to run** unless `checks.mongodb == "in_memory"` and `checks.redis == "in_memory"`. Only pass `--allow-non-local` when targeting an explicitly isolated staging environment (never production).
 
 ## Quick Run (No Extra Dependencies)
 
-Uses Python `asyncio` + `httpx`:
+Uses Python `asyncio` + `httpx` with a single shared pooled `AsyncClient` and separate warm-up (`--warmup`) and measurement (`--duration`) windows:
 
 ```bash
-python loadtests/load_test.py --base-url http://127.0.0.1:8000 --users 10 50 100 250 --duration 5
+python loadtests/load_test.py --base-url http://127.0.0.1:8019 --origin http://127.0.0.1:8019 --users 10 50 100 250 --write-users 10 --warmup 2 --duration 6
 ```
 
 ## Optional Locust Run
@@ -20,5 +24,5 @@ locust -f loadtests/locustfile.py --host http://127.0.0.1:8000
 
 ## Environment Notes
 
-- Local runs against `ENVIRONMENT=development` with `ALLOW_DEV_MOCK_LOGIN=true` use the in-memory repository and in-memory rate-limit counters.
-- Production deployments backed by MongoDB Atlas and Upstash Redis will exhibit different tail latencies due to network RTT to Atlas/Upstash and Vercel serverless cold starts.
+- Ensure `.env` remote URIs are blanked with a single space in PowerShell (`$env:MONGODB_URI=' '`, `$env:UPSTASH_REDIS_REST_URL=' '`, `$env:UPSTASH_REDIS_REST_TOKEN=' '`) so `load_dotenv()` does not re-inject `.env` cloud URIs.
+- Single-worker local Uvicorn benchmarks measure local FastAPI routing, JWT/CSRF logic, and middleware overhead; they do not replicate production Vercel horizontal scaling or MongoDB Atlas / Upstash network RTT.

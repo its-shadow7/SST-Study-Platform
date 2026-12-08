@@ -356,4 +356,35 @@ describe('SST Lecture Bridge Protocol & Anchoring', () => {
     expect(anchor!.startOffset).toBeGreaterThan(5);
     expect(anchor!.prefix).toContain('alpha');
   });
+
+  it('preserves line breaks across <br> and excludes KaTeX MathML duplicates', () => {
+    const root = document.createElement('div');
+    root.setAttribute('data-sst-lecture-root', '');
+    root.innerHTML = `
+      <section data-sst-section-id="sec-br">
+        <article data-sst-block-id="blk-br">
+          <p>line one<br>line two <span class="katex"><span class="katex-mathml"><annotation>x^2</annotation></span><span class="katex-html">x2</span></span></p>
+        </article>
+      </section>
+    `;
+
+    const sectionEl = root.querySelector('section') as HTMLElement;
+    const blockEl = root.querySelector('article') as HTMLElement;
+    const { fullText } = collectBlockTextNodes(blockEl);
+    expect(fullText.trim()).toBe('line one\nline two x2');
+    expect(fullText).not.toContain('x^2');
+
+    const pEl = blockEl.querySelector('p')!;
+    const range = document.createRange();
+    range.setStart(pEl.firstChild as Text, 5); // 'one'
+    range.setEnd(pEl.childNodes[2] as Text, 8); // 'line two'
+    const anchor = computeSelectionAnchor(root, blockEl, sectionEl, range);
+    expect(anchor).not.toBeNull();
+    expect(anchor!.selectedText).toBe('one\nline two');
+
+    const restoreRes = restoreHighlightsInRoot(root, [
+      { ...anchor!, annotationId: 'ann-br', color: 'yellow' },
+    ]);
+    expect(restoreRes.anchoredIds).toEqual(['ann-br']);
+  });
 });

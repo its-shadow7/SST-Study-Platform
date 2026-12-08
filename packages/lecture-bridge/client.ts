@@ -28,40 +28,72 @@ export interface RestoreHighlightsResult {
 }
 
 const CONTEXT_CHARS = 48;
+const MAX_SELECTION_TEXT_CHARS = 4000;
+const EXCLUDED_ANCESTOR_SELECTOR =
+  '[data-sst-no-annotate], script, style, noscript, svg, math, .katex-mathml, template, [hidden], button, input, textarea, select, option';
+
+function escapeCssIdent(value: string): string {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(value);
+  }
+  return value.replace(/["\\]/g, '\\$&');
+}
+
+function normalizeWs(value: string): string {
+  return value.replace(/\s+/g, ' ').trim();
+}
 
 export function collectBlockTextNodes(blockEl: HTMLElement): {
   fullText: string;
   segments: { node: Text; start: number; end: number }[];
 } {
   const segments: { node: Text; start: number; end: number }[] = [];
+  const parts: string[] = [];
   let cursor = 0;
 
-  const walker = document.createTreeWalker(blockEl, NodeFilter.SHOW_TEXT, {
-    acceptNode(node) {
-      const parent = node.parentElement;
-      if (!parent) return NodeFilter.FILTER_REJECT;
-      if (parent.closest('[data-sst-no-annotate]')) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      if (['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(parent.tagName)) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      return NodeFilter.FILTER_ACCEPT;
-    },
-  });
-
-  let current = walker.nextNode() as Text | null;
-  while (current) {
-    const text = current.nodeValue || '';
-    if (text.length > 0) {
-      segments.push({ node: current, start: cursor, end: cursor + text.length });
-      cursor += text.length;
+  const walker = document.createTreeWalker(
+    blockEl,
+    NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT,
+    {
+      acceptNode(node) {
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          const el = node as HTMLElement;
+          if (typeof el.matches === 'function' && el.matches(EXCLUDED_ANCESTOR_SELECTOR)) {
+            return NodeFilter.FILTER_REJECT;
+          }
+          if (el.tagName === 'BR') {
+            return NodeFilter.FILTER_ACCEPT;
+          }
+          return NodeFilter.FILTER_SKIP;
+        }
+        const parent = node.parentElement;
+        if (!parent || parent.closest(EXCLUDED_ANCESTOR_SELECTOR)) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
     }
-    current = walker.nextNode() as Text | null;
+  );
+
+  let current = walker.nextNode();
+  while (current) {
+    if (current.nodeType === Node.ELEMENT_NODE && (current as HTMLElement).tagName === 'BR') {
+      parts.push('\n');
+      cursor += 1;
+    } else if (current.nodeType === Node.TEXT_NODE) {
+      const textNode = current as Text;
+      const text = textNode.nodeValue || '';
+      if (text.length > 0) {
+        segments.push({ node: textNode, start: cursor, end: cursor + text.length });
+        parts.push(text);
+        cursor += text.length;
+      }
+    }
+    current = walker.nextNode();
   }
 
   return {
-    fullText: segments.map((s) => s.node.nodeValue || '').join(''),
+    fullText: parts.join(''),
     segments,
   };
 }
@@ -81,23 +113,31 @@ export function resolveBoundaryOffset(
     }
   }
 
-  const boundary = document.createRange();
-  boundary.setStart(container, offset);
-  boundary.collapse(true);
+  try {
+    const boundary = document.createRange();
+    const maxOffset =
+      container.nodeType === Node.TEXT_NODE
+        ? (container.nodeValue?.length ?? 0)
+        : container.childNodes.length;
+    boundary.setStart(container, Math.max(0, Math.min(offset, maxOffset)));
+    boundary.collapse(true);
 
-  const probe = document.createRange();
-  for (const seg of segments) {
-    probe.setStart(seg.node, 0);
-    probe.collapse(true);
-    if (boundary.compareBoundaryPoints(Range.START_TO_START, probe) <= 0) {
-      return seg.start;
+    const probe = document.createRange();
+    for (const seg of segments) {
+      probe.setStart(seg.node, 0);
+      probe.collapse(true);
+      if (boundary.compareBoundaryPoints(Range.START_TO_START, probe) <= 0) {
+        return seg.start;
+      }
+      const len = seg.end - seg.start;
+      probe.setStart(seg.node, len);
+      probe.collapse(true);
+      if (boundary.compareBoundaryPoints(Range.START_TO_START, probe) <= 0) {
+        return seg.end;
+      }
     }
-    const len = seg.end - seg.start;
-    probe.setStart(seg.node, len);
-    probe.collapse(true);
-    if (boundary.compareBoundaryPoints(Range.START_TO_START, probe) <= 0) {
-      return seg.end;
-    }
+  } catch {
+    return 0;
   }
 
   return segments[segments.length - 1].end;
@@ -109,7 +149,18 @@ export function computeSelectionAnchor(
   sectionEl: HTMLElement,
   range: Range
 ): AnnotationAnchor | null {
-  if (!rootEl.contains(blockEl) || range.collapsed) {
+  if (
+    !rootEl.contains(blockEl) ||
+    !blockEl.contains(range.startContainer) ||
+    !blockEl.contains(range.endContainer) ||
+    range.collapsed
+  ) {
+    return null;
+  }
+
+  const sectionId = (sectionEl.getAttribute('data-sst-section-id') || '').trim();
+  const blockId = (blockEl.getAttribute('data-sst-block-id') || '').trim();
+  if (!sectionId || !blockId) {
     return null;
   }
 
@@ -132,7 +183,7 @@ export function computeSelectionAnchor(
   const startOffset = lo + leadingWs;
   const endOffset = Math.max(startOffset, hi - trailingWs);
   const selectedText = fullText.slice(startOffset, endOffset);
-  if (!selectedText) {
+  if (!selectedText || selectedText.length > MAX_SELECTION_TEXT_CHARS) {
     return null;
   }
 
@@ -140,8 +191,8 @@ export function computeSelectionAnchor(
   const suffix = fullText.slice(endOffset, endOffset + CONTEXT_CHARS);
 
   return {
-    sectionId: sectionEl.getAttribute('data-sst-section-id') || '',
-    blockId: blockEl.getAttribute('data-sst-block-id') || '',
+    sectionId,
+    blockId,
     selectedText,
     prefix,
     suffix,
@@ -185,13 +236,20 @@ function findUnambiguousMatch(
 
   if (occurrences.length === 1) {
     const idx = occurrences[0];
-    // Verify at least partial context if prefix/suffix were stored and non-empty
+    // Verify exact partial context first, then normalized-whitespace context if HTML indentation changed
     const actualPrefix = fullText.slice(Math.max(0, idx - CONTEXT_CHARS), idx);
     const actualSuffix = fullText.slice(idx + target.length, idx + target.length + CONTEXT_CHARS);
-    if (item.prefix && !actualPrefix.endsWith(item.prefix.slice(-16))) {
-      return null;
-    }
-    if (item.suffix && !actualSuffix.startsWith(item.suffix.slice(0, 16))) {
+    const prefixOk =
+      !item.prefix ||
+      actualPrefix.endsWith(item.prefix.slice(-16)) ||
+      (normalizeWs(item.prefix).length > 0 &&
+        normalizeWs(actualPrefix).endsWith(normalizeWs(item.prefix).slice(-16)));
+    const suffixOk =
+      !item.suffix ||
+      actualSuffix.startsWith(item.suffix.slice(0, 16)) ||
+      (normalizeWs(item.suffix).length > 0 &&
+        normalizeWs(actualSuffix).startsWith(normalizeWs(item.suffix).slice(0, 16)));
+    if (!prefixOk || !suffixOk) {
       return null;
     }
     return { start: idx, end: idx + target.length };
@@ -272,7 +330,7 @@ export function restoreHighlightsInRoot(
 
   for (const item of items) {
     const blockEl = root.querySelector<HTMLElement>(
-      `[data-sst-block-id="${CSS?.escape ? CSS.escape(item.blockId) : item.blockId}"]`
+      `[data-sst-block-id="${escapeCssIdent(item.blockId)}"]`
     );
     if (!blockEl || blockEl.closest('[data-sst-no-annotate]')) {
       detachedIds.push(item.annotationId);
@@ -373,7 +431,7 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
         break;
       case 'sst:bridge:navigate_section': {
         if (!rootEl) break;
-        const escapedSec = CSS?.escape ? CSS.escape(msg.sectionId) : msg.sectionId;
+        const escapedSec = escapeCssIdent(msg.sectionId);
         const sec = rootEl.querySelector<HTMLElement>(
           `[data-sst-section-id="${escapedSec}"]`
         );
@@ -382,7 +440,7 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
       }
       case 'sst:bridge:jump_annotation': {
         if (!rootEl) break;
-        const escapedAnn = CSS?.escape ? CSS.escape(msg.annotationId) : msg.annotationId;
+        const escapedAnn = escapeCssIdent(msg.annotationId);
         const mark = rootEl.querySelector<HTMLElement>(
           `mark.sst-highlight[data-sst-annotation-id="${escapedAnn}"]`
         );
@@ -432,12 +490,20 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
 
     const range = sel.getRangeAt(0);
-    const commonEl =
-      range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
-        ? (range.commonAncestorContainer as HTMLElement)
-        : range.commonAncestorContainer.parentElement;
+    const asEl = (n: Node | null): HTMLElement | null =>
+      !n ? null : n.nodeType === Node.ELEMENT_NODE ? (n as HTMLElement) : n.parentElement;
+    const commonEl = asEl(range.commonAncestorContainer);
+    const startEl = asEl(range.startContainer);
+    const endEl = asEl(range.endContainer);
 
-    if (!commonEl || commonEl.closest('[data-sst-no-annotate], input, textarea, button, select')) {
+    if (
+      !commonEl ||
+      !startEl ||
+      !endEl ||
+      commonEl.closest(EXCLUDED_ANCESTOR_SELECTOR) ||
+      startEl.closest(EXCLUDED_ANCESTOR_SELECTOR) ||
+      endEl.closest(EXCLUDED_ANCESTOR_SELECTOR)
+    ) {
       return;
     }
 
@@ -445,6 +511,12 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
     const sectionEl = commonEl.closest<HTMLElement>('[data-sst-section-id]');
     if (!blockEl || !sectionEl || !rootEl.contains(blockEl)) {
       return;
+    }
+    const excludedChildren = blockEl.querySelectorAll('[data-sst-no-annotate], button, input, textarea, select');
+    for (const child of Array.from(excludedChildren)) {
+      if (typeof range.intersectsNode === 'function' && range.intersectsNode(child)) {
+        return;
+      }
     }
 
     const anchor = computeSelectionAnchor(rootEl, blockEl, sectionEl, range);

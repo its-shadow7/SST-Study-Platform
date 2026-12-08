@@ -129,7 +129,8 @@ describe('Phase 5 Accessibility Semantics', () => {
     );
 
     const profileBtn = screen.getByRole('button', { name: /view profile of @priya/i });
-    fireEvent.keyDown(profileBtn, { key: 'Enter' });
+    expect(profileBtn.tagName).toBe('BUTTON');
+    fireEvent.click(profileBtn);
     expect(onViewProfile).toHaveBeenCalledWith('priya');
   });
 });

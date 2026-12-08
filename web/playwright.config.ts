@@ -13,6 +13,11 @@ function createEphemeralJwtKeys() {
   };
 }
 
+const E2E_API_PORT = Number(process.env.E2E_API_PORT || 8100);
+const E2E_WEB_PORT = Number(process.env.E2E_WEB_PORT || 5179);
+const E2E_API_URL = `http://127.0.0.1:${E2E_API_PORT}`;
+const E2E_WEB_URL = `http://localhost:${E2E_WEB_PORT}`;
+
 const e2eJwtKeys =
   process.env.JWT_PRIVATE_KEY_B64 && process.env.JWT_PUBLIC_KEY_B64
     ? {
@@ -30,7 +35,7 @@ export default defineConfig({
   timeout: 30_000,
   reporter: process.env.CI ? 'github' : 'list',
   use: {
-    baseURL: 'http://localhost:5173',
+    baseURL: E2E_WEB_URL,
     trace: 'on-first-retry',
   },
   projects: [
@@ -41,15 +46,16 @@ export default defineConfig({
   ],
   webServer: [
     {
-      command: 'python -m uvicorn api.index:app --host 127.0.0.1 --port 8000',
+      command: `python -m uvicorn api.index:app --host 127.0.0.1 --port ${E2E_API_PORT}`,
       cwd: '..',
-      url: 'http://127.0.0.1:8000/api/health',
-      reuseExistingServer: !process.env.CI,
+      url: `${E2E_API_URL}/api/health`,
+      reuseExistingServer: false,
       timeout: 60_000,
       env: {
         ENVIRONMENT: 'development',
         ALLOW_DEV_MOCK_LOGIN: 'true',
         SPECIAL_EMAILS: 'special-admin@example.invalid',
+        APP_ORIGIN: E2E_WEB_URL,
         MONGODB_URI: ' ',
         UPSTASH_REDIS_REST_URL: ' ',
         UPSTASH_REDIS_REST_TOKEN: ' ',
@@ -58,10 +64,13 @@ export default defineConfig({
       },
     },
     {
-      command: 'npm run dev -- --port 5173 --strictPort',
-      url: 'http://localhost:5173',
-      reuseExistingServer: !process.env.CI,
+      command: `npm run dev -- --host localhost --port ${E2E_WEB_PORT} --strictPort`,
+      url: E2E_WEB_URL,
+      reuseExistingServer: false,
       timeout: 60_000,
+      env: {
+        VITE_API_PROXY_TARGET: E2E_API_URL,
+      },
     },
   ],
 });

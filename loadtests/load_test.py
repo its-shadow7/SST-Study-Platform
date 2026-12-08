@@ -1,8 +1,10 @@
-"""Async HTTP load test runner for the SST Study Platform API.
+"""Async HTTP load test runner for SST Study Platform.
 
-Uses Python asyncio + httpx (already in project dependencies) to benchmark
-latency (P50/P95/P99), throughput (RPS), and error rates across concurrency
-levels (default: 10, 50, 100, 250 virtual users).
+Fixes earlier single-client creation bottleneck (per-VU `httpx.AsyncClient` SSL
+context loading blocked the event loop ~500 ms per VU), adds warm-up vs
+measured windows, tests isolated read vs write workflows, prevents shared
+refresh-cookie collisions, and refuses to target live production storage unless
+explicitly overridden.
 """
 from __future__ import annotations
 
@@ -12,7 +14,7 @@ from dataclasses import dataclass, field
 import json
 import statistics
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
@@ -22,14 +24,26 @@ import httpx
 class EndpointStats:
     latencies_ms: List[float] = field(default_factory=list)
     status_counts: Dict[int, int] = field(default_factory=dict)
-    errors: int = 0
+    success_2xx: int = 0
+    errors_4xx: int = 0
+    errors_5xx_or_net: int = 0
 
-    def record(self, latency_ms: float, status_code: Optional[int], is_error: bool) -> None:
+    def record(self, latency_ms: float, status_code: Optional[int], net_error: bool) -> None:
         self.latencies_ms.append(latency_ms)
         if status_code is not None:
             self.status_counts[status_code] = self.status_counts.get(status_code, 0) + 1
-        if is_error:
-            self.errors += 1
+        if net_error or status_code is None or status_code >= 500:
+            self.errors_5xx_or_net += 1
+        elif 200 <= status_code < 300:
+            self.success_2xx += 1
+        else:
+            self.errors_4xx += 1
+
+
+@dataclass
+class SeedSession:
+    cookie_header: str
+    csrf_token: str
 
 
 def _percentile(sorted_values: List[float], pct: float) -> float:
@@ -49,119 +63,163 @@ def _default_origin(base_url: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
-async def _authenticate_session(
+async def _verify_isolated_target(
+    client: httpx.AsyncClient,
+    base_url: str,
+    allow_non_local: bool,
+) -> dict:
+    resp = await client.get(f"{base_url}/api/health/ready")
+    payload = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+    if resp.status_code != 200:
+        raise RuntimeError(f"Target readiness check failed ({resp.status_code}): {payload}")
+
+    checks = payload.get("checks", {})
+    mongo_status = str(checks.get("mongodb", ""))
+    redis_status = str(checks.get("redis", ""))
+    if not allow_non_local:
+        if mongo_status != "in_memory" or redis_status != "in_memory":
+            raise RuntimeError(
+                f"Refusing to run load test against non-isolated dependencies ({checks}); "
+                "ensure mongodb=='in_memory' and redis=='in_memory', or pass --allow-non-local for staging."
+            )
+    return payload
+
+
+async def _mint_seed_sessions(
+    client: httpx.AsyncClient,
     base_url: str,
     origin: str,
-    email: str,
-    timeout_s: float,
-) -> Dict[str, str]:
-    async with httpx.AsyncClient(timeout=timeout_s) as client:
-        nonce_resp = await client.get(f"{base_url}/api/auth/nonce")
-        if nonce_resp.status_code != 200:
-            raise RuntimeError(f"Nonce fetch failed: {nonce_resp.status_code} {nonce_resp.text}")
-        nonce = nonce_resp.json().get("nonce", "")
+    count: int = 8,
+) -> List[SeedSession]:
+    """Authenticate a small pool of student sessions without exceeding 15/min login limits."""
+    sessions: List[SeedSession] = []
+    for idx in range(count):
+        email = f"loadtest.24bcs{10000 + idx}@sst.scaler.com"
         login_resp = await client.post(
             f"{base_url}/api/auth/google",
-            json={"id_token": f"mock:{email}", "nonce": nonce},
+            json={"id_token": f"mock:{email}"},
             headers={"Origin": origin},
         )
         if login_resp.status_code != 200:
-            raise RuntimeError(f"Mock login failed: {login_resp.status_code} {login_resp.text}")
-        return dict(client.cookies)
+            raise RuntimeError(f"Mock login failed ({login_resp.status_code}): {login_resp.text}")
+        data = login_resp.json()
+        cookie_pairs = [f"{k}={v}" for k, v in login_resp.cookies.items()]
+        sessions.append(
+            SeedSession(
+                cookie_header="; ".join(cookie_pairs),
+                csrf_token=str(data.get("csrf_token") or ""),
+            )
+        )
+    return sessions
+
+
+def _select_operation(
+    workflow: str,
+    step: int,
+    note_id: str,
+    quiz_payload: dict,
+) -> Tuple[str, str, str, Optional[dict]]:
+    if workflow == "read":
+        ops = (
+            ("notes_list", "GET", "/api/notes", None),
+            ("note_detail", "GET", f"/api/notes/{note_id}", None),
+            ("note_comments", "GET", f"/api/notes/{note_id}/comments", None),
+            ("notifications", "GET", "/api/notifications", None),
+        )
+        return ops[step % len(ops)]
+
+    # Isolated write workflow: idempotent bookmark toggles + valid quiz progress save
+    op = step % 3
+    if op == 0:
+        return ("bookmark_put", "PUT", f"/api/bookmarks/{note_id}", None)
+    if op == 1:
+        return ("bookmark_delete", "DELETE", f"/api/bookmarks/{note_id}", None)
+    return (
+        "quiz_save",
+        "PUT",
+        f"/api/notes/{note_id}/quiz/attempt",
+        quiz_payload,
+    )
 
 
 async def _run_virtual_user(
     vu_id: int,
+    client: httpx.AsyncClient,
     base_url: str,
     origin: str,
     note_id: str,
-    deadline: float,
+    quiz_payload: dict,
+    workflow: str,
+    session: SeedSession,
+    measure_start: float,
+    measure_end: float,
     stats: Dict[str, EndpointStats],
-    timeout_s: float,
-    seed_cookies: Dict[str, str],
+    stop_event: asyncio.Event,
 ) -> None:
-    async with httpx.AsyncClient(timeout=timeout_s, cookies=dict(seed_cookies)) as client:
-        step = vu_id
-        while time.perf_counter() < deadline:
-            op = step % 6
-            step += 1
-            if op == 0:
-                name, method, path = "health", "GET", "/api/health"
-            elif op == 1:
-                name, method, path = "notes_list", "GET", "/api/notes"
-            elif op == 2:
-                name, method, path = "note_detail", "GET", f"/api/notes/{note_id}"
-            elif op == 3:
-                name, method, path = "note_comments", "GET", f"/api/notes/{note_id}/comments"
-            elif op == 4:
-                name, method, path = "notifications", "GET", "/api/notifications"
-            else:
-                name, method, path = "auth_refresh", "POST", "/api/auth/refresh"
+    step = vu_id
+    while not stop_event.is_set():
+        now = time.perf_counter()
+        if now >= measure_end:
+            break
+        if workflow == "write" and now < measure_start:
+            name, method, path, json_body = ("note_detail", "GET", f"/api/notes/{note_id}", None)
+        else:
+            name, method, path, json_body = _select_operation(workflow, step, note_id, quiz_payload)
+        step += 1
 
-            t0 = time.perf_counter()
-            status_code: Optional[int] = None
-            is_error = False
-            try:
-                headers = {"Origin": origin} if method == "POST" else {}
-                resp = await client.request(method, f"{base_url}{path}", headers=headers)
-                status_code = resp.status_code
-                is_error = resp.status_code >= 500
-            except Exception:
-                is_error = True
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            stats[name].record(elapsed_ms, status_code, is_error)
+        headers: Dict[str, str] = {"Cookie": session.cookie_header}
+        if method in ("POST", "PUT", "PATCH", "DELETE"):
+            headers["Origin"] = origin
+            headers["x-csrf-token"] = session.csrf_token
 
-
-async def run_stage(
-    base_url: str,
-    origin: str,
-    concurrency: int,
-    duration_seconds: float,
-    note_id: str,
-    timeout_s: float,
-    session_pool: List[Dict[str, str]],
-) -> dict:
-    stats: Dict[str, EndpointStats] = {
-        "health": EndpointStats(),
-        "notes_list": EndpointStats(),
-        "note_detail": EndpointStats(),
-        "note_comments": EndpointStats(),
-        "notifications": EndpointStats(),
-        "auth_refresh": EndpointStats(),
-    }
-    start = time.perf_counter()
-    deadline = start + duration_seconds
-    tasks = [
-        asyncio.create_task(
-            _run_virtual_user(
-                i,
-                base_url,
-                origin,
-                note_id,
-                deadline,
-                stats,
-                timeout_s,
-                session_pool[i % len(session_pool)],
+        t0 = time.perf_counter()
+        status_code: Optional[int] = None
+        net_error = False
+        try:
+            resp = await client.request(
+                method,
+                f"{base_url}{path}",
+                headers=headers,
+                json=json_body,
             )
-        )
-        for i in range(concurrency)
-    ]
-    await asyncio.gather(*tasks)
-    elapsed = max(time.perf_counter() - start, 0.001)
+            status_code = resp.status_code
+        except Exception:
+            net_error = True
+        t1 = time.perf_counter()
 
+        # Discard requests finishing during warm-up or started after measurement window
+        if t0 >= measure_start and t0 < measure_end:
+            stats[name].record((t1 - t0) * 1000.0, status_code, net_error)
+
+
+def _summarize_stage(
+    concurrency: int,
+    workflow: str,
+    measured_seconds: float,
+    stats: Dict[str, EndpointStats],
+) -> dict:
     all_latencies: List[float] = []
     total_requests = 0
-    total_errors = 0
+    total_2xx = 0
+    total_4xx = 0
+    total_5xx_or_net = 0
     per_endpoint: Dict[str, dict] = {}
+
     for name, ep in stats.items():
+        if not ep.latencies_ms and not ep.status_counts:
+            continue
         sorted_lat = sorted(ep.latencies_ms)
         all_latencies.extend(sorted_lat)
         count = len(sorted_lat)
         total_requests += count
-        total_errors += ep.errors
+        total_2xx += ep.success_2xx
+        total_4xx += ep.errors_4xx
+        total_5xx_or_net += ep.errors_5xx_or_net
         per_endpoint[name] = {
             "count": count,
-            "errors_5xx_or_net": ep.errors,
+            "success_2xx": ep.success_2xx,
+            "errors_4xx": ep.errors_4xx,
+            "errors_5xx_or_net": ep.errors_5xx_or_net,
             "status_counts": ep.status_counts,
             "p50_ms": round(_percentile(sorted_lat, 50), 2),
             "p95_ms": round(_percentile(sorted_lat, 95), 2),
@@ -170,14 +228,14 @@ async def run_stage(
 
     all_latencies.sort()
     return {
+        "workflow": workflow,
         "concurrency": concurrency,
-        "duration_s": round(elapsed, 2),
+        "measured_s": round(measured_seconds, 2),
         "total_requests": total_requests,
-        "rps": round(total_requests / elapsed, 2),
-        "error_count_5xx_or_net": total_errors,
-        "error_rate_pct": round((total_errors / total_requests) * 100.0, 3)
-        if total_requests
-        else 0.0,
+        "successful_2xx": total_2xx,
+        "errors_4xx": total_4xx,
+        "errors_5xx_or_net": total_5xx_or_net,
+        "rps": round(total_requests / max(measured_seconds, 0.001), 2),
         "mean_ms": round(statistics.mean(all_latencies), 2) if all_latencies else 0.0,
         "p50_ms": round(_percentile(all_latencies, 50), 2),
         "p95_ms": round(_percentile(all_latencies, 95), 2),
@@ -186,25 +244,75 @@ async def run_stage(
     }
 
 
+async def run_stage(
+    client: httpx.AsyncClient,
+    base_url: str,
+    origin: str,
+    concurrency: int,
+    warmup_seconds: float,
+    duration_seconds: float,
+    note_id: str,
+    quiz_payload: dict,
+    workflow: str,
+    sessions: List[SeedSession],
+) -> dict:
+    names = (
+        ("notes_list", "note_detail", "note_comments", "notifications")
+        if workflow == "read"
+        else ("bookmark_put", "bookmark_delete", "quiz_save")
+    )
+    stats: Dict[str, EndpointStats] = {n: EndpointStats() for n in names}
+
+    now = time.perf_counter()
+    measure_start = now + warmup_seconds
+    measure_end = measure_start + duration_seconds
+    stop_event = asyncio.Event()
+
+    tasks = [
+        asyncio.create_task(
+            _run_virtual_user(
+                i,
+                client,
+                base_url,
+                origin,
+                note_id,
+                quiz_payload,
+                workflow,
+                sessions[i % len(sessions)],
+                measure_start,
+                measure_end,
+                stats,
+                stop_event,
+            )
+        )
+        for i in range(concurrency)
+    ]
+    await asyncio.gather(*tasks)
+    return _summarize_stage(concurrency, workflow, duration_seconds, stats)
+
+
 async def main_async(args: argparse.Namespace) -> int:
     base_url = args.base_url.rstrip("/")
     origin = (args.origin or _default_origin(base_url)).rstrip("/")
+    max_users = max(args.users) if args.users else 50
+    limits = httpx.Limits(
+        max_connections=max(max_users + 50, 300),
+        max_keepalive_connections=max(max_users + 20, 150),
+    )
 
-    # Authenticate up to 3 seed student sessions cleanly without hitting login rate limits
-    session_pool: List[Dict[str, str]] = []
-    for idx in range(3):
-        cookies = await _authenticate_session(
-            base_url,
-            origin,
-            f"loadtest.24bcs1000{idx}@sst.scaler.com",
-            args.timeout,
-        )
-        session_pool.append(cookies)
+    # Single shared AsyncClient initialized BEFORE timers prevents per-VU SSL setup stalling
+    async with httpx.AsyncClient(timeout=args.timeout, limits=limits) as client:
+        readiness = await _verify_isolated_target(client, base_url, args.allow_non_local)
+        sessions = await _mint_seed_sessions(client, base_url, origin, count=12)
 
-    note_id = args.note_id
-    if not note_id:
-        async with httpx.AsyncClient(timeout=args.timeout, cookies=dict(session_pool[0])) as client:
-            notes_resp = await client.get(f"{base_url}/api/notes")
+        note_id = args.note_id
+        quiz_payload: dict = {"selected_answers": {}, "checked_questions": {}, "is_completed": False}
+        candidates: List[str] = [note_id] if note_id else []
+        if not candidates:
+            notes_resp = await client.get(
+                f"{base_url}/api/notes",
+                headers={"Cookie": sessions[0].cookie_header},
+            )
             if notes_resp.status_code == 200:
                 payload = notes_resp.json()
                 items = (
@@ -212,42 +320,109 @@ async def main_async(args: argparse.Namespace) -> int:
                     if isinstance(payload, list)
                     else (payload.get("items") or payload.get("notes") or [])
                 )
-                if items and isinstance(items, list):
-                    note_id = items[0].get("note_id") or "dsa-1-foundations"
-    if not note_id:
-        note_id = "dsa-1-foundations"
+                candidates = [
+                    str(it.get("note_id"))
+                    for it in items
+                    if isinstance(it, dict) and it.get("note_id")
+                ][:10]
+        if not candidates:
+            candidates = ["cn-lecture-01-introduction"]
 
-    results = []
-    for users in args.users:
-        stage_res = await run_stage(
+        note_id = candidates[0]
+        for cand_id in candidates:
+            detail_resp = await client.get(
+                f"{base_url}/api/notes/{cand_id}",
+                headers={"Cookie": sessions[0].cookie_header},
+            )
+            if detail_resp.status_code == 200:
+                detail = detail_resp.json()
+                questions = ((detail.get("quiz") or {}).get("questions") or [])
+                if questions and isinstance(questions[0], dict):
+                    q_id = questions[0].get("id")
+                    options = questions[0].get("options") or []
+                    if q_id and options and isinstance(options[0], dict) and options[0].get("id"):
+                        note_id = cand_id
+                        quiz_payload = {
+                            "selected_answers": {str(q_id): [str(options[0]["id"])]},
+                            "checked_questions": {},
+                            "is_completed": False,
+                        }
+                        break
+
+        read_stages = []
+        for users in args.users:
+            read_stages.append(
+                await run_stage(
+                    client=client,
+                    base_url=base_url,
+                    origin=origin,
+                    concurrency=users,
+                    warmup_seconds=args.warmup,
+                    duration_seconds=args.duration,
+                    note_id=note_id,
+                    quiz_payload=quiz_payload,
+                    workflow="read",
+                    sessions=sessions,
+                )
+            )
+
+        write_stage = await run_stage(
+            client=client,
             base_url=base_url,
             origin=origin,
-            concurrency=users,
+            concurrency=args.write_users,
+            warmup_seconds=args.warmup,
             duration_seconds=args.duration,
             note_id=note_id,
-            timeout_s=args.timeout,
-            session_pool=session_pool,
+            quiz_payload=quiz_payload,
+            workflow="write",
+            sessions=sessions,
         )
-        results.append(stage_res)
 
-    print(json.dumps({"base_url": base_url, "origin": origin, "note_id": note_id, "stages": results}, indent=2))
+    print(
+        json.dumps(
+            {
+                "base_url": base_url,
+                "origin": origin,
+                "target_checks": readiness.get("checks", {}),
+                "note_id": note_id,
+                "warmup_s": args.warmup,
+                "duration_s": args.duration,
+                "read_stages": read_stages,
+                "write_stage": write_stage,
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="SST Study Platform async HTTP load test")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000", help="Target API base URL")
-    parser.add_argument("--origin", default="", help="Origin header for auth requests")
+    parser.add_argument("--origin", default="http://localhost:5173", help="Allowed Origin header")
     parser.add_argument(
         "--users",
         type=int,
         nargs="+",
         default=[10, 50, 100, 250],
-        help="Concurrency levels to test",
+        help="Read workflow concurrency levels to test",
     )
-    parser.add_argument("--duration", type=float, default=3.0, help="Seconds per stage")
-    parser.add_argument("--note-id", default="", help="Note ID to query")
+    parser.add_argument(
+        "--write-users",
+        type=int,
+        default=10,
+        help="Concurrency level for isolated write workflow stage",
+    )
+    parser.add_argument("--warmup", type=float, default=2.0, help="Warm-up seconds per stage (excluded from metrics)")
+    parser.add_argument("--duration", type=float, default=6.0, help="Measured seconds per stage")
+    parser.add_argument("--note-id", default="", help="Note ID to query/mutate")
     parser.add_argument("--timeout", type=float, default=10.0, help="HTTP request timeout (s)")
+    parser.add_argument(
+        "--allow-non-local",
+        action="store_true",
+        help="Allow targeting isolated staging MongoDB/Upstash (never use against production)",
+    )
     args = parser.parse_args()
     return asyncio.run(main_async(args))
 

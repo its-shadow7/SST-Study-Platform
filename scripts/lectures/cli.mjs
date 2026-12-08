@@ -152,7 +152,16 @@ function assertContainedRealPath(rootDir, relPath) {
   let cursor = rootDir;
   for (const seg of relPath.split('/')) {
     cursor = path.join(cursor, seg);
-    if (fs.existsSync(cursor) && fs.lstatSync(cursor).isSymbolicLink()) {
+    let st;
+    try {
+      st = fs.lstatSync(cursor);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        break;
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
       throw new Error(`Symlink rejected in lecture bundle: ${relPath}`);
     }
   }

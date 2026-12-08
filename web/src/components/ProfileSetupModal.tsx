@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { 
   Sparkles, 
@@ -27,6 +27,56 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({ isOpen }) 
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const firstInputRef = useRef<HTMLInputElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || !user) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    setDisplayName(user.display_name || '');
+    setUsername(user.username || '');
+    setActiveTerm(user.active_term || 1);
+    setBio(user.bio || '');
+    setAvatarUrl(user.avatar_url || '');
+    setError(null);
+    const timer = window.setTimeout(() => firstInputRef.current?.focus(), 0);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (!saving) {
+          void handleSkip();
+        }
+        return;
+      }
+      if (e.key === 'Tab' && dialogRef.current) {
+        const focusable = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('keydown', onKeyDown);
+      if (previousFocusRef.current && typeof previousFocusRef.current.focus === 'function') {
+        previousFocusRef.current.focus();
+      }
+    };
+  }, [isOpen, user?.user_id]);
 
   if (!isOpen || !user) return null;
 
@@ -77,6 +127,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({ isOpen }) 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-md animate-in fade-in duration-200">
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="profile-setup-title"
@@ -125,6 +176,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({ isOpen }) 
               Full Name / Display Name
             </label>
             <input
+              ref={firstInputRef}
               id="profile-display-name"
               type="text"
               value={displayName}

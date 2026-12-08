@@ -1,28 +1,23 @@
 """Locust load test definition for SST Study Platform.
 
 Optional alternative runner when Locust is installed (`locust -f loadtests/locustfile.py`).
-For zero-extra-dependency execution, use `python loadtests/load_test.py`.
+For zero-extra-dependency execution against an isolated local/staging server,
+use `python loadtests/load_test.py`.
 """
 from locust import HttpUser, between, task
 
 
 class StudentUser(HttpUser):
     wait_time = between(0.2, 1.0)
-    note_id = "dsa-1-foundations"
+    note_id = "cn-lecture-01-introduction"
+    origin = "http://localhost:5173"
 
     def on_start(self) -> None:
-        nonce_resp = self.client.get("/api/auth/nonce")
-        if nonce_resp.status_code == 200:
-            nonce = nonce_resp.json().get("nonce", "")
-            self.client.post(
-                "/api/auth/google",
-                json={"id_token": "mock:locust.student@sst.scaler.com", "nonce": nonce},
-                headers={"Origin": self.host},
-            )
-
-    @task(3)
-    def health(self) -> None:
-        self.client.get("/api/health")
+        self.client.post(
+            "/api/auth/google",
+            json={"id_token": "mock:locust.24bcs10000@sst.scaler.com"},
+            headers={"Origin": self.origin},
+        )
 
     @task(3)
     def list_notes(self) -> None:

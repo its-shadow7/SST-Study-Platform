@@ -303,27 +303,36 @@ class InMemoryStore:
     # Sessions & Bookmarks
     # ---------------------------------------------------------------------------
     def create_session(self, user_id: str, refresh_token_hash: str, expires_at: datetime):
-        now = datetime.now(timezone.utc)
-        self.sessions[refresh_token_hash] = {
-            "session_id": f"sess_{uuid.uuid4().hex[:12]}",
-            "user_id": user_id,
-            "refresh_token_hash": refresh_token_hash,
-            "created_at": now,
-            "last_used_at": now,
-            "expires_at": expires_at,
-            "revoked_at": None
-        }
+        with self._session_lock:
+            now = datetime.now(timezone.utc)
+            self.sessions[refresh_token_hash] = {
+                "session_id": f"sess_{uuid.uuid4().hex[:12]}",
+                "user_id": user_id,
+                "refresh_token_hash": refresh_token_hash,
+                "rotated_token_hashes": [],
+                "created_at": now,
+                "last_used_at": now,
+                "expires_at": expires_at,
+                "revoked_at": None,
+            }
 
     def get_active_session(self, refresh_token_hash: str) -> Optional[dict]:
-        sess = self.sessions.get(refresh_token_hash)
-        if not sess or sess.get("revoked_at") is not None:
-            return None
-        if sess["expires_at"] < datetime.now(timezone.utc):
-            return None
-        return sess
+        with self._session_lock:
+            sess = self.sessions.get(refresh_token_hash)
+            if not sess or sess.get("revoked_at") is not None:
+                return None
+            exp = sess.get("expires_at")
+            if exp is not None:
+                if exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=timezone.utc)
+                if exp < datetime.now(timezone.utc):
+                    return None
+            return dict(sess)
 
     def rotate_session(self, old_hash: str, new_hash: str, new_expires: datetime) -> bool:
-        outcome, _ = self.consume_refresh_session(old_hash, new_hash, new_expires, grace_seconds=0)
+        outcome, _ = self.consume_refresh_session(
+            old_hash, new_hash, new_expires, grace_seconds=0, revoke_on_replay=False
+        )
         return outcome == "rotated"
 
     def consume_refresh_session(
@@ -332,6 +341,7 @@ class InMemoryStore:
         new_hash: str,
         new_expires: datetime,
         grace_seconds: int = 10,
+        revoke_on_replay: bool = True,
     ) -> Tuple[str, Optional[dict]]:
         with self._session_lock:
             now = datetime.now(timezone.utc)
@@ -346,6 +356,9 @@ class InMemoryStore:
                     if exp <= now:
                         return "invalid", None
                 self.sessions.pop(old_hash)
+                history = list(sess.get("rotated_token_hashes") or [])
+                history.append(old_hash)
+                sess["rotated_token_hashes"] = history[-20:]
                 sess["refresh_token_hash"] = new_hash
                 sess["previous_refresh_token_hash"] = old_hash
                 sess["previous_token_expires_at"] = now + timedelta(seconds=max(0, grace_seconds))
@@ -354,9 +367,12 @@ class InMemoryStore:
                 self.sessions[new_hash] = sess
                 return "rotated", dict(sess)
 
-            # Check whether old_hash was recently rotated (concurrent tab) or replayed
+            # Check whether old_hash was previously rotated (grace window or multi-hop replay)
             for candidate in self.sessions.values():
-                if candidate.get("previous_refresh_token_hash") == old_hash:
+                if (
+                    candidate.get("previous_refresh_token_hash") == old_hash
+                    or old_hash in (candidate.get("rotated_token_hashes") or [])
+                ):
                     if candidate.get("revoked_at") is not None:
                         return "reused", None
                     exp = candidate.get("expires_at")
@@ -365,21 +381,36 @@ class InMemoryStore:
                             exp = exp.replace(tzinfo=timezone.utc)
                         if exp <= now:
                             return "invalid", None
-                    grace_exp = candidate.get("previous_token_expires_at")
-                    if grace_exp is not None:
-                        if grace_exp.tzinfo is None:
-                            grace_exp = grace_exp.replace(tzinfo=timezone.utc)
-                        if now <= grace_exp:
-                            return "grace", dict(candidate)
-                    # Replay after grace window expired: revoke entire session family
-                    candidate["revoked_at"] = now
+                    if (
+                        candidate.get("previous_refresh_token_hash") == old_hash
+                        and grace_seconds > 0
+                    ):
+                        grace_exp = candidate.get("previous_token_expires_at")
+                        if grace_exp is not None:
+                            if grace_exp.tzinfo is None:
+                                grace_exp = grace_exp.replace(tzinfo=timezone.utc)
+                            if now < grace_exp:
+                                return "grace", dict(candidate)
+                    # Replay after grace window expired or ancestor token reuse -> revoke family
+                    if revoke_on_replay:
+                        candidate["revoked_at"] = now
                     return "reused", None
 
             return "invalid", None
 
     def revoke_session(self, refresh_token_hash: str):
-        if refresh_token_hash in self.sessions:
-            self.sessions[refresh_token_hash]["revoked_at"] = datetime.now(timezone.utc)
+        with self._session_lock:
+            now = datetime.now(timezone.utc)
+            if refresh_token_hash in self.sessions:
+                self.sessions[refresh_token_hash]["revoked_at"] = now
+                return
+            for candidate in self.sessions.values():
+                if (
+                    candidate.get("previous_refresh_token_hash") == refresh_token_hash
+                    or refresh_token_hash in (candidate.get("rotated_token_hashes") or [])
+                ):
+                    candidate["revoked_at"] = now
+                    return
 
     def save_session(self, user_id: str, refresh_token_hash: str, expires_at: datetime):
         self.create_session(user_id, refresh_token_hash, expires_at)

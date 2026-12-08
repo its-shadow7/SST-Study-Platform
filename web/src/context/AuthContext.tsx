@@ -37,11 +37,15 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const hasInitializedAuth = useRef(false);
+  const lastScopeRef = useRef<string | null>(null);
 
   const applyAuthenticatedUser = (nextUser: User | null) => {
     const scope = buildAuthCacheScope(nextUser);
     setNotesCacheScope(scope);
-    clearPrivateQueryCache();
+    if (lastScopeRef.current !== null && lastScopeRef.current !== scope) {
+      clearPrivateQueryCache();
+    }
+    lastScopeRef.current = scope;
     setUser(nextUser);
   };
 
@@ -91,7 +95,6 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         payload.nonce = nonce;
       }
       const res = await api.post<{ user: User; csrf_token: string }>('/api/auth/google', payload);
-      applyAuthenticatedUser(res.user);
       publishAuthSync({ type: 'refreshed', user: res.user, csrfToken: res.csrf_token });
     } catch (err: any) {
       setError(err.message || 'Google sign-in failed');
@@ -106,7 +109,6 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setLoading(true);
       setError(null);
       const res = await api.post<{ user: User; csrf_token: string }>('/api/auth/google', { id_token: `mock:${email}` });
-      applyAuthenticatedUser(res.user);
       publishAuthSync({ type: 'refreshed', user: res.user, csrfToken: res.csrf_token });
     } catch (err: any) {
       if (import.meta.env.DEV && (!err.status || err.status >= 500)) {
@@ -155,7 +157,6 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     } catch (err) {
       console.warn('Logout error', err);
     } finally {
-      applyAuthenticatedUser(null);
       publishAuthSync({ type: 'logged-out' });
     }
   };
@@ -176,7 +177,6 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       return;
     }
 
-    applyAuthenticatedUser(null);
     publishAuthSync({ type: 'logged-out' });
   };
 
@@ -203,7 +203,12 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     needs_profile_setup?: boolean;
   }): Promise<User> => {
     const updatedUser = await api.patch<User>('/api/users/me', updates);
-    applyAuthenticatedUser(updatedUser);
+    const csrf = getCsrfToken();
+    if (csrf) {
+      publishAuthSync({ type: 'refreshed', user: updatedUser, csrfToken: csrf });
+    } else {
+      applyAuthenticatedUser(updatedUser);
+    }
     return updatedUser;
   };
 

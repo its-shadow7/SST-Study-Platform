@@ -151,4 +151,67 @@ describe('Cross-tab and concurrent auth refresh coordination', () => {
     expect(getCsrfToken()).toBe('csrf-keep');
     expect(events).not.toContain('logged-out');
   });
+
+  it('falls back gracefully when Web Locks rejects and still resets refreshPromise afterwards', async () => {
+    const lockSpy = vi.fn().mockRejectedValue(new DOMException('Locks disabled', 'SecurityError'));
+    vi.stubGlobal('navigator', { ...navigator, locks: { request: lockSpy } });
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ user: makeUser({ username: 'fallback1' }), csrf_token: 'csrf-1' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ user: makeUser({ username: 'fallback2' }), csrf_token: 'csrf-2' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const r1 = await refreshAuthSession();
+    // Repeated call after recent-refresh reuse + force:true must NOT leak refreshPromise
+    const r2 = await refreshAuthSession();
+    const r3 = await refreshAuthSession({ force: true });
+
+    expect(r1).toMatchObject({ status: 'ok', csrf_token: 'csrf-1' });
+    expect(r2).toMatchObject({ status: 'ok', csrf_token: 'csrf-1' });
+    expect(r3).toMatchObject({ status: 'ok', csrf_token: 'csrf-2' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores stale 401 refresh response if newer login/refresh arrived in flight', async () => {
+    let rejectOrResolve!: (resp: Response) => void;
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          rejectOrResolve = resolve;
+        })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const inflight = refreshAuthSession({ force: true });
+    await Promise.resolve();
+
+    // Newer login completes before old refresh fails with 401
+    publishAuthSync({
+      type: 'refreshed',
+      user: makeUser({ username: 'fresh_user' }),
+      csrfToken: 'csrf-fresh',
+    });
+
+    rejectOrResolve(
+      new Response(JSON.stringify({ message: 'Stale token' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+
+    const res = await inflight;
+    expect(res).toMatchObject({ status: 'ok', csrf_token: 'csrf-fresh' });
+    expect(getCsrfToken()).toBe('csrf-fresh');
+  });
 });

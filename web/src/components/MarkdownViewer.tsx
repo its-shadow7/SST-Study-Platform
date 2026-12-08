@@ -218,7 +218,7 @@ export const MarkdownViewer: React.FC<MarkdownViewerProps> = ({ content, isCompa
           },
           // Distinguish between block pre/code and inline code
           code: ({ node, className, children, ...props }) => {
-            const match = /language-(\w+)/.exec(className || '');
+            const match = /language-([^\s]+)/.exec(className || '');
             const isBlock = Boolean(match) || (typeof children === 'string' && children.includes('\n'));
 
             if (isBlock) {

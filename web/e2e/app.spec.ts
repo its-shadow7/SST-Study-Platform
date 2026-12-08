@@ -44,13 +44,13 @@ test.describe('SST Study Platform Browser E2E', () => {
 
   test('2. Enforces student term lock and draft lecture restriction', async ({ page, request }) => {
     // Admin creates a temporary Term 1 draft note
-    const adminLogin = await request.post('http://127.0.0.1:8000/api/auth/google', {
+    const adminLogin = await request.post('/api/auth/google', {
       data: { id_token: 'mock:special-admin@example.invalid' },
     });
     expect(adminLogin.ok()).toBeTruthy();
     const adminJson = await adminLogin.json();
     const draftId = `e2e-draft-${Date.now()}`;
-    const createRes = await request.post('http://127.0.0.1:8000/api/notes', {
+    const createRes = await request.post('/api/notes', {
       headers: { 'x-csrf-token': adminJson.csrf_token },
       data: {
         schema_version: 1,
@@ -85,7 +85,7 @@ test.describe('SST Study Platform Browser E2E', () => {
       expect(draftResp.status()).toBe(403);
       await expect(page.getByText('Secret draft')).toHaveCount(0);
     } finally {
-      await request.delete(`http://127.0.0.1:8000/api/notes/${draftId}`, {
+      await request.delete(`/api/notes/${draftId}`, {
         headers: { 'x-csrf-token': adminJson.csrf_token },
       });
     }
@@ -195,31 +195,31 @@ test.describe('SST Study Platform Browser E2E', () => {
     request,
   }) => {
     // Student creates 2 comments to moderate and verifies student cannot call moderation API
-    const studentLogin = await request.post('http://127.0.0.1:8000/api/auth/google', {
+    const studentLogin = await request.post('/api/auth/google', {
       data: { id_token: `mock:e2e.modtarget.${Date.now()}.26bcs106@sst.scaler.com` },
     });
     const studentJson = await studentLogin.json();
-    const forbiddenMod = await request.get('http://127.0.0.1:8000/api/moderation/queue');
+    const forbiddenMod = await request.get('/api/moderation/queue');
     expect(forbiddenMod.status()).toBe(403);
 
     const cApprove = await (
-      await request.post('http://127.0.0.1:8000/api/notes/cn-lecture-01-introduction/comments', {
+      await request.post('/api/notes/cn-lecture-01-introduction/comments', {
         headers: { 'x-csrf-token': studentJson.csrf_token },
         data: { content: `Flagged approve target ${Date.now()}` },
       })
     ).json();
-    await request.post(`http://127.0.0.1:8000/api/comments/${cApprove.id}/report`, {
+    await request.post(`/api/comments/${cApprove.id}/report`, {
       headers: { 'x-csrf-token': studentJson.csrf_token },
       data: { reason: 'Spam' },
     });
 
     const cDelete = await (
-      await request.post('http://127.0.0.1:8000/api/notes/cn-lecture-01-introduction/comments', {
+      await request.post('/api/notes/cn-lecture-01-introduction/comments', {
         headers: { 'x-csrf-token': studentJson.csrf_token },
         data: { content: `Flagged delete target ${Date.now()}` },
       })
     ).json();
-    await request.post(`http://127.0.0.1:8000/api/comments/${cDelete.id}/report`, {
+    await request.post(`/api/comments/${cDelete.id}/report`, {
       headers: { 'x-csrf-token': studentJson.csrf_token },
       data: { reason: 'Spam' },
     });

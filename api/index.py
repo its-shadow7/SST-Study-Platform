@@ -61,7 +61,13 @@ def _scrub_sentry_event(event, _hint):
         headers = request_data.get("headers")
         if isinstance(headers, dict):
             for key in list(headers.keys()):
-                if key.lower() in {"authorization", "cookie", "x-csrf-token", "x-smoke-client-secret"}:
+                if key.lower() in {
+                    "authorization",
+                    "cookie",
+                    "x-csrf-token",
+                    "x-smoke-secret",
+                    "x-debug-timing",
+                }:
                     headers[key] = "[REDACTED]"
     return event
 
@@ -126,9 +132,18 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        await close_moderation_clients()
-        await close_upstash_clients()
-        await run_in_threadpool(close_mongo_client)
+        for cleanup_name, cleanup_fn in (
+            ("moderation HTTP client", close_moderation_clients),
+            ("Upstash HTTP clients", close_upstash_clients),
+        ):
+            try:
+                await cleanup_fn()
+            except Exception as exc:
+                logger.warning("Cleanup error closing %s: %s", cleanup_name, exc)
+        try:
+            await run_in_threadpool(close_mongo_client)
+        except Exception as exc:
+            logger.warning("Cleanup error closing MongoDB client: %s", exc)
 
 
 app = FastAPI(
@@ -146,6 +161,7 @@ _DEV_CORS_ORIGINS = (
     "http://127.0.0.1:5174",
     "http://localhost:3000",
     "http://localhost:8000",
+    "http://127.0.0.1:8000",
 )
 
 
@@ -177,15 +193,6 @@ class EnvironmentAwareCORSMiddleware(CORSMiddleware):
         return clean in get_cors_allowed_origins()
 
 
-app.add_middleware(
-    EnvironmentAwareCORSMiddleware,
-    allow_origins=get_cors_allowed_origins(),
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
-)
-
-
 # --- Request-ID & Structured Access Logging Middleware ---
 _SAFE_REQ_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
@@ -214,44 +221,92 @@ def _apply_security_headers(response) -> None:
         )
 
 
+def _body_too_large_response(req_id: str) -> JSONResponse:
+    resp = JSONResponse(
+        status_code=413,
+        content={
+            "error": "PAYLOAD_TOO_LARGE",
+            "message": "Request body exceeds maximum allowed size (2 MiB).",
+            "request_id": req_id,
+        },
+    )
+    resp.headers["X-Request-ID"] = req_id
+    _apply_security_headers(resp)
+    return resp
+
+
+class ApiBodyLimitMiddleware:
+    """ASGI middleware enforcing a streaming 2 MiB cap on /api/* write bodies."""
+
+    def __init__(self, app, max_bytes: int = _MAX_API_BODY_BYTES):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = (scope.get("method") or "").upper()
+        path = scope.get("path") or ""
+        if method not in ("POST", "PUT", "PATCH") or not path.startswith("/api/"):
+            await self.app(scope, receive, send)
+            return
+
+        req_headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+        req_id_raw = (req_headers.get(b"x-request-id") or b"").decode("latin-1").strip()
+        req_id = req_id_raw if _SAFE_REQ_ID_RE.match(req_id_raw) else str(uuid.uuid4())
+
+        raw_cl = req_headers.get(b"content-length")
+        if raw_cl is not None:
+            try:
+                if int(raw_cl.decode("ascii").strip()) > self.max_bytes:
+                    await _body_too_large_response(req_id)(scope, receive, send)
+                    return
+            except ValueError:
+                pass
+
+        chunks: list[bytes] = []
+        total_bytes = 0
+        more_body = True
+        while more_body:
+            message = await receive()
+            msg_type = message.get("type")
+            if msg_type == "http.disconnect":
+                await _body_too_large_response(req_id)(scope, receive, send)
+                return
+            if msg_type != "http.request":
+                break
+            chunk = message.get("body", b"")
+            total_bytes += len(chunk)
+            if total_bytes > self.max_bytes:
+                await _body_too_large_response(req_id)(scope, receive, send)
+                return
+            chunks.append(chunk)
+            more_body = bool(message.get("more_body", False))
+
+        buffered_body = b"".join(chunks)
+        sent_buffered = False
+
+        async def replay_receive():
+            nonlocal sent_buffered
+            if not sent_buffered:
+                sent_buffered = True
+                return {"type": "http.request", "body": buffered_body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+
+app.add_middleware(ApiBodyLimitMiddleware, max_bytes=_MAX_API_BODY_BYTES)
+
+
 @app.middleware("http")
 async def request_context_logging_middleware(request: Request, call_next):
     req_id = _get_or_create_request_id(request)
     timer, timer_token = start_request_timer()
     start = time.perf_counter()
     try:
-        if request.url.path.startswith("/api/") and request.method in ("POST", "PUT", "PATCH"):
-            raw_cl = request.headers.get("content-length")
-            if raw_cl:
-                try:
-                    if int(raw_cl) > _MAX_API_BODY_BYTES:
-                        resp = JSONResponse(
-                            status_code=413,
-                            content={
-                                "error": "PAYLOAD_TOO_LARGE",
-                                "message": "Request body exceeds maximum allowed size (2 MiB).",
-                                "request_id": req_id,
-                            },
-                        )
-                        resp.headers["X-Request-ID"] = req_id
-                        _apply_security_headers(resp)
-                        return resp
-                except ValueError:
-                    pass
-            body = await request.body()
-            if len(body) > _MAX_API_BODY_BYTES:
-                resp = JSONResponse(
-                    status_code=413,
-                    content={
-                        "error": "PAYLOAD_TOO_LARGE",
-                        "message": "Request body exceeds maximum allowed size (2 MiB).",
-                        "request_id": req_id,
-                    },
-                )
-                resp.headers["X-Request-ID"] = req_id
-                _apply_security_headers(resp)
-                return resp
-
         response = await call_next(request)
     finally:
         reset_request_timer(timer_token)
@@ -274,6 +329,16 @@ async def request_context_logging_middleware(request: Request, call_next):
         )
     )
     return response
+
+
+# Registered last so CORS wraps outermost around logging, body-limit, and responses.
+app.add_middleware(
+    EnvironmentAwareCORSMiddleware,
+    allow_origins=get_cors_allowed_origins(),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+)
 
 
 # --- Common JSON Error Response Handlers ---
@@ -347,7 +412,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 async def unhandled_exception_handler(request: Request, exc: Exception):
     request_id = _get_or_create_request_id(request)
     logger.error("Unhandled server exception [req_id=%s]: %s", request_id, exc, exc_info=True)
-    return JSONResponse(
+    resp = JSONResponse(
         status_code=500,
         content={
             "error": "INTERNAL_SERVER_ERROR",
@@ -355,6 +420,14 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
             "request_id": request_id,
         },
     )
+    resp.headers["X-Request-ID"] = request_id
+    _apply_security_headers(resp)
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    if origin and origin in get_cors_allowed_origins():
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Access-Control-Allow-Credentials"] = "true"
+        resp.headers.setdefault("Vary", "Origin")
+    return resp
 
 
 # ==============================================================================

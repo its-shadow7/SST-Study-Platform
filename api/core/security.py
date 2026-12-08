@@ -242,7 +242,16 @@ def is_dev_mock_login_allowed() -> bool:
     return bool(settings.ALLOW_DEV_MOCK_LOGIN)
 
 
-_google_auth_request = google_requests.Request()
+_google_auth_local = threading.local()
+
+
+def _get_google_auth_request() -> google_requests.Request:
+    """Return a thread-local Google auth Request (requests.Session is not thread-safe)."""
+    req = getattr(_google_auth_local, "request", None)
+    if req is None:
+        req = google_requests.Request()
+        _google_auth_local.request = req
+    return req
 
 
 def verify_google_id_token(token_str: str, expected_nonce: Optional[str] = None) -> Dict:
@@ -292,7 +301,7 @@ def verify_google_id_token(token_str: str, expected_nonce: Optional[str] = None)
     try:
         id_info = google_id_token.verify_oauth2_token(
             token_str,
-            _google_auth_request,
+            _get_google_auth_request(),
             settings.GOOGLE_CLIENT_ID
         )
     except Exception as e:
@@ -617,6 +626,7 @@ def validate_csrf(
                 "http://127.0.0.1:5174",
                 "http://localhost:3000",
                 "http://localhost:8000",
+                "http://127.0.0.1:8000",
             }
         if clean_origin not in allowed:
             raise HTTPException(status_code=403, detail="Forbidden: Origin mismatch.")

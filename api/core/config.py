@@ -40,6 +40,20 @@ def _env_str(key: str, default: str = "") -> str:
     return raw.strip() if raw is not None else default
 
 
+def _env_nonempty_str(key: str, default: str) -> str:
+    raw = os.getenv(key)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip()
+
+
+def _env_float(key: str, default: float) -> float:
+    raw = os.getenv(key)
+    if raw is None or not raw.strip():
+        return default
+    return float(raw.strip())
+
+
 class Settings(BaseModel):
     """Pydantic-validated runtime settings for SST Study Platform."""
 
@@ -249,9 +263,11 @@ class Settings(BaseModel):
     @classmethod
     def from_env(cls) -> "Settings":
         return cls(
-            ENVIRONMENT=_env_str("ENVIRONMENT", _env_str("VERCEL_ENV", "development")).lower(),
+            ENVIRONMENT=_env_nonempty_str(
+                "ENVIRONMENT", _env_nonempty_str("VERCEL_ENV", "development")
+            ).lower(),
             GOOGLE_CLIENT_ID=_env_str("GOOGLE_CLIENT_ID", ""),
-            GOOGLE_ALLOWED_HD=_env_str("GOOGLE_ALLOWED_HD", "sst.scaler.com"),
+            GOOGLE_ALLOWED_HD=_env_nonempty_str("GOOGLE_ALLOWED_HD", "sst.scaler.com"),
             ALLOW_DEV_MOCK_LOGIN=_env_bool("ALLOW_DEV_MOCK_LOGIN", False),
             SPECIAL_EMAILS=_env_str("SPECIAL_EMAILS", ""),
             TOTAL_TERMS=_env_int("CURRICULUM_TOTAL_TERMS", 16),
@@ -259,19 +275,21 @@ class Settings(BaseModel):
             ACADEMIC_START_MONTH=_env_int("CURRICULUM_START_MONTH", 7),
             JWT_PRIVATE_KEY_B64=_env_str("JWT_PRIVATE_KEY_B64", ""),
             JWT_PUBLIC_KEY_B64=_env_str("JWT_PUBLIC_KEY_B64", ""),
-            JWT_ISSUER=_env_str("JWT_ISSUER", "sst-study-platform"),
-            JWT_AUDIENCE=_env_str("JWT_AUDIENCE", "sst-students"),
+            JWT_ISSUER=_env_nonempty_str("JWT_ISSUER", "sst-study-platform"),
+            JWT_AUDIENCE=_env_nonempty_str("JWT_AUDIENCE", "sst-students"),
             ACCESS_TOKEN_EXPIRE_MINUTES=_env_int("ACCESS_TOKEN_EXPIRE_MINUTES", 15),
             REFRESH_TOKEN_EXPIRE_DAYS=_env_int("REFRESH_TOKEN_EXPIRE_DAYS", 7),
             REFRESH_ROTATION_GRACE_SECONDS=_env_int("REFRESH_ROTATION_GRACE_SECONDS", 10),
             MONGODB_URI=_env_str("MONGODB_URI", ""),
-            MONGODB_DB_NAME=_env_str("MONGODB_DB_NAME", "sst_study"),
+            MONGODB_DB_NAME=_env_nonempty_str("MONGODB_DB_NAME", "sst_study"),
             SMOKE_CLIENT_SECRET=_env_str("SMOKE_CLIENT_SECRET", ""),
+            SENTRY_DSN=_env_str("SENTRY_DSN", ""),
+            SENTRY_TRACES_SAMPLE_RATE=_env_float("SENTRY_TRACES_SAMPLE_RATE", 0.0),
             UPSTASH_REDIS_REST_URL=_env_str("UPSTASH_REDIS_REST_URL", ""),
             UPSTASH_REDIS_REST_TOKEN=_env_str("UPSTASH_REDIS_REST_TOKEN", ""),
             OPENAI_API_KEY=_env_str("OPENAI_API_KEY", ""),
             OPENAI_MODERATION_ENABLED=_env_opt_bool("OPENAI_MODERATION_ENABLED"),
-            MODERATION_UNAVAILABLE_POLICY=_env_str("MODERATION_UNAVAILABLE_POLICY", "quarantine"),
+            MODERATION_UNAVAILABLE_POLICY=_env_nonempty_str("MODERATION_UNAVAILABLE_POLICY", "quarantine"),  # type: ignore[arg-type]
             RATE_LIMIT_NONCE_MAX=_env_int("RATE_LIMIT_NONCE_MAX", 60),
             RATE_LIMIT_NONCE_WINDOW=_env_int("RATE_LIMIT_NONCE_WINDOW", 60),
             RATE_LIMIT_LOGIN_MAX=_env_int("RATE_LIMIT_LOGIN_MAX", 15),
@@ -299,20 +317,20 @@ class Settings(BaseModel):
             MAX_ANNOTATION_COLLECTIONS_PER_USER=_env_int("MAX_ANNOTATION_COLLECTIONS_PER_USER", 50),
             AUTO_QUARANTINE_REPORT_THRESHOLD=_env_int("AUTO_QUARANTINE_REPORT_THRESHOLD", 5),
             AUTO_QUARANTINE_WINDOW_HOURS=_env_int("AUTO_QUARANTINE_WINDOW_HOURS", 2),
-            APP_ORIGIN=_env_str("APP_ORIGIN", "http://localhost:5173"),
+            APP_ORIGIN=_env_nonempty_str("APP_ORIGIN", "http://localhost:5173"),
             COOKIE_SECURE=_env_bool("COOKIE_SECURE", False),
             COOKIE_SAMESITE="strict",
             ENABLE_SERVER_TIMING=_env_opt_bool("ENABLE_SERVER_TIMING"),
             SERVER_TIMING_DEBUG_TOKEN=_env_str("SERVER_TIMING_DEBUG_TOKEN", ""),
-            LECTURE_STORAGE_BACKEND=_env_str("LECTURE_STORAGE_BACKEND", "local"),  # type: ignore[arg-type]
-            LECTURE_STORAGE_LOCAL_DIR=_env_str("LECTURE_STORAGE_LOCAL_DIR", ".local_storage/lectures"),
-            LECTURE_WORKER_ASSETS_DIR=_env_str("LECTURE_WORKER_ASSETS_DIR", "infra/cloudflare-worker/public"),
+            LECTURE_STORAGE_BACKEND=_env_nonempty_str("LECTURE_STORAGE_BACKEND", "local"),  # type: ignore[arg-type]
+            LECTURE_STORAGE_LOCAL_DIR=_env_nonempty_str("LECTURE_STORAGE_LOCAL_DIR", ".local_storage/lectures"),
+            LECTURE_WORKER_ASSETS_DIR=_env_nonempty_str("LECTURE_WORKER_ASSETS_DIR", "infra/cloudflare-worker/public"),
             LECTURE_S3_ENDPOINT=_env_str("LECTURE_S3_ENDPOINT", ""),
             LECTURE_S3_BUCKET=_env_str("LECTURE_S3_BUCKET", ""),
             LECTURE_S3_ACCESS_KEY_ID=_env_str("LECTURE_S3_ACCESS_KEY_ID", ""),
             LECTURE_S3_SECRET_ACCESS_KEY=_env_str("LECTURE_S3_SECRET_ACCESS_KEY", ""),
-            LECTURE_S3_REGION=_env_str("LECTURE_S3_REGION", "auto"),
-            CONTENT_ORIGIN=_env_str("CONTENT_ORIGIN", "http://127.0.0.1:8001"),
+            LECTURE_S3_REGION=_env_nonempty_str("LECTURE_S3_REGION", "auto"),
+            CONTENT_ORIGIN=_env_nonempty_str("CONTENT_ORIGIN", "http://127.0.0.1:8001"),
             CONTENT_CAPABILITY_SECRET=_env_str("CONTENT_CAPABILITY_SECRET", ""),
             CONTENT_CAPABILITY_TTL_SECONDS=_env_int("CONTENT_CAPABILITY_TTL_SECONDS", 900),
         )

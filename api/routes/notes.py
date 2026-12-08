@@ -99,21 +99,22 @@ def update_note(
     validate_csrf(request, expected_sub=user.get("google_sub_id"))
     check_rate_limit(request, action="notes_write", identifier=user["user_id"], max_requests=30, window_seconds=60)
     note_data = body.model_dump()
-    note_data["note_id"] = note_id
+    clean_note_id = note_id.strip().lower()
+    note_data["note_id"] = clean_note_id
     note_data["last_updated"] = datetime.now(timezone.utc).isoformat()
     # Preserve server-managed publishing metadata and schema_version on routine Studio edits
     note_data.pop("content_format", None)
     note_data.pop("html_package", None)
     note_data.pop("schema_version", None)
 
-    saved = repos.notes.upsert(note_id, note_data)
+    saved = repos.notes.upsert(clean_note_id, note_data)
     repos.comments.add_audit_log(
         action="updated_note",
-        comment_id=f"note_{note_id}",
+        comment_id=f"note_{clean_note_id}",
         moderator_id=user["user_id"],
         moderator_name=user.get("display_name", "Moderator"),
         moderator_role=user.get("role", "moderator"),
-        note_id=note_id,
+        note_id=clean_note_id,
         comment_content=f"Updated note '{body.topic_title}'",
     )
     return NoteDocument(**saved)
