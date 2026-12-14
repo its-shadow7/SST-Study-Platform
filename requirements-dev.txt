@@ -6,4 +6,4 @@ pluggy==1.7.0
 Pygments==2.21.0
 pytest==9.2.0
 redis==7.4.1
-ruff==0.17.6
+ruff==0.17.7
