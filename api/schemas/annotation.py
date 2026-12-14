@@ -90,6 +90,13 @@ class UpdateAnnotationRequest(BaseModel):
                 cleaned.append(tag)
         return cleaned
 
+    @model_validator(mode="after")
+    def validate_non_nullable_updates(self) -> "UpdateAnnotationRequest":
+        for field_name in ("color", "note", "tags", "status"):
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"{field_name} cannot be null.")
+        return self
+
 
 class AnnotationResponse(BaseModel):
     id: str

@@ -1,5 +1,7 @@
 """MongoDB quiz attempts repository implementation."""
-from typing import Optional
+from typing import Any, Dict, Optional
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 from api.repositories.collections import Collections
 
@@ -11,13 +13,60 @@ class _MongoQuizzesRepo:
     def get_attempt(self, user_id: str, note_id: str) -> Optional[dict]:
         return self._col.find_one({"user_id": user_id, "note_id": note_id})
 
-    def save_attempt(self, user_id: str, note_id: str, data: dict) -> dict:
-        self._col.update_one(
+    def save_attempt(
+        self,
+        user_id: str,
+        note_id: str,
+        data: dict,
+        expected_revision: Optional[int] = None,
+    ) -> dict:
+        clean_data = {k: v for k, v in data.items() if k != "revision"}
+        clean_data["user_id"] = user_id
+        clean_data["note_id"] = note_id
+
+        if expected_revision is not None:
+            if expected_revision == 0:
+                existing = self._col.find_one(
+                    {"user_id": user_id, "note_id": note_id}, {"_id": 1}
+                )
+                if existing is not None:
+                    raise RuntimeError(
+                        "Quiz attempt revision conflict: expected revision 0."
+                    )
+                payload = {**clean_data, "revision": 1}
+                try:
+                    self._col.insert_one(dict(payload))
+                except DuplicateKeyError as exc:
+                    raise RuntimeError(
+                        "Quiz attempt revision conflict: expected revision 0."
+                    ) from exc
+                return payload
+
+            cas_filter: Dict[str, Any] = {"user_id": user_id, "note_id": note_id}
+            if expected_revision == 1:
+                cas_filter["$or"] = [{"revision": 1}, {"revision": {"$exists": False}}]
+            else:
+                cas_filter["revision"] = expected_revision
+
+            updated = self._col.find_one_and_update(
+                cas_filter,
+                {"$set": {**clean_data, "revision": expected_revision + 1}},
+                upsert=False,
+                return_document=ReturnDocument.AFTER,
+            )
+            if updated is None:
+                raise RuntimeError(
+                    f"Quiz attempt revision conflict: expected revision {expected_revision}."
+                )
+            return dict(updated)
+
+        updated = self._col.find_one_and_update(
             {"user_id": user_id, "note_id": note_id},
-            {"$set": data},
+            {"$set": clean_data, "$inc": {"revision": 1}},
             upsert=True,
+            return_document=ReturnDocument.AFTER,
         )
-        return data
+        return dict(updated) if updated is not None else {**clean_data, "revision": 1}
 
     def delete_attempt(self, user_id: str, note_id: str) -> bool:
         res = self._col.delete_one({"user_id": user_id, "note_id": note_id})

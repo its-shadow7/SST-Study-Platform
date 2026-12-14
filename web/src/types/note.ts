@@ -62,6 +62,7 @@ export interface Note {
   topic_title: string;
   tags: string[];
   learning_objectives: string[];
+  prerequisites?: string[];
   summary: string;
   key_takeaways: string[];
   sections: NoteSection[];
@@ -82,6 +83,7 @@ export interface NoteIndexItem {
   tags: string[];
   summary: string;
   learning_objectives: string[];
+  prerequisites?: string[];
   key_takeaways?: string[];
   last_updated: string;
   approval_status?: 'draft' | 'approved' | string;

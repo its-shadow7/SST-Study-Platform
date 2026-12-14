@@ -79,6 +79,7 @@ class Settings(BaseModel):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=15, ge=1)
     REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=7, ge=1)
     REFRESH_ROTATION_GRACE_SECONDS: int = Field(default=10, ge=0, le=60)
+    ABSOLUTE_SESSION_EXPIRE_DAYS: int = Field(default=30, ge=1, le=365)
 
     # Database
     MONGODB_URI: str = Field(default="")
@@ -280,6 +281,7 @@ class Settings(BaseModel):
             ACCESS_TOKEN_EXPIRE_MINUTES=_env_int("ACCESS_TOKEN_EXPIRE_MINUTES", 15),
             REFRESH_TOKEN_EXPIRE_DAYS=_env_int("REFRESH_TOKEN_EXPIRE_DAYS", 7),
             REFRESH_ROTATION_GRACE_SECONDS=_env_int("REFRESH_ROTATION_GRACE_SECONDS", 10),
+            ABSOLUTE_SESSION_EXPIRE_DAYS=_env_int("ABSOLUTE_SESSION_EXPIRE_DAYS", 30),
             MONGODB_URI=_env_str("MONGODB_URI", ""),
             MONGODB_DB_NAME=_env_nonempty_str("MONGODB_DB_NAME", "sst_study"),
             SMOKE_CLIENT_SECRET=_env_str("SMOKE_CLIENT_SECRET", ""),

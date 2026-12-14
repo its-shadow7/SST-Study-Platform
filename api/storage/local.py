@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import tempfile
 from typing import List, Optional
 
 from api.storage.base import StorageSecurityError, sanitize_storage_key
@@ -21,6 +23,11 @@ class LocalFilesystemStorage:
 
     def _resolve_key(self, key: str) -> Path:
         clean_key = sanitize_storage_key(key)
+        cursor = self._root
+        for part in clean_key.split("/"):
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise StorageSecurityError(f"Symlink rejected in storage key: {key!r}")
         target = (self._root / clean_key).resolve()
         if self._root != target and self._root not in target.parents:
             raise StorageSecurityError(f"Resolved path escapes storage root: {key!r}")
@@ -30,7 +37,17 @@ class LocalFilesystemStorage:
         del content_type
         target = self._resolve_key(key)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", dir=str(target.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     def get_object(self, key: str) -> Optional[bytes]:
         target = self._resolve_key(key)
@@ -45,12 +62,21 @@ class LocalFilesystemStorage:
     def list_prefix(self, prefix: str) -> List[str]:
         clean_prefix = sanitize_storage_key(prefix.rstrip("/")) if prefix.strip("/") else ""
         base = self._resolve_key(clean_prefix) if clean_prefix else self._root
+        if base.is_symlink():
+            raise StorageSecurityError(f"Symlink rejected in storage prefix: {prefix!r}")
         if not base.exists():
             return []
         if base.is_file():
             return [clean_prefix]
         keys: List[str] = []
         for path in sorted(base.rglob("*")):
+            if path.is_symlink():
+                raise StorageSecurityError(f"Symlink rejected in storage prefix: {prefix!r}")
+            if path.name.startswith(".tmp_"):
+                continue
             if path.is_file():
+                resolved = path.resolve()
+                if not resolved.is_relative_to(self._root):
+                    raise StorageSecurityError(f"Resolved path escapes storage root: {path!r}")
                 keys.append(path.relative_to(self._root).as_posix())
         return keys

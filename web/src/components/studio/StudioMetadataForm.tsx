@@ -21,10 +21,14 @@ export const StudioMetadataForm: React.FC<StudioMetadataFormProps> = ({
 
     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
       <div>
-        <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+        <label
+          htmlFor="studio-note-id"
+          className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+        >
           Note ID *
         </label>
         <input
+          id="studio-note-id"
           type="text"
           value={note.note_id}
           readOnly={isEditing}
@@ -35,10 +39,14 @@ export const StudioMetadataForm: React.FC<StudioMetadataFormProps> = ({
         />
       </div>
       <div>
-        <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+        <label
+          htmlFor="studio-term"
+          className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+        >
           Academic Term
         </label>
         <input
+          id="studio-term"
           type="text"
           value={note.term}
           onChange={(e) => {
@@ -55,10 +63,14 @@ export const StudioMetadataForm: React.FC<StudioMetadataFormProps> = ({
         />
       </div>
       <div>
-        <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+        <label
+          htmlFor="studio-subject-code"
+          className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+        >
           Subject Code
         </label>
         <input
+          id="studio-subject-code"
           type="text"
           value={note.subject_code}
           onChange={(e) =>
@@ -71,10 +83,14 @@ export const StudioMetadataForm: React.FC<StudioMetadataFormProps> = ({
     </div>
 
     <div>
-      <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+      <label
+        htmlFor="studio-topic-title"
+        className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+      >
         Topic Title *
       </label>
       <input
+        id="studio-topic-title"
         type="text"
         value={note.topic_title}
         onChange={(e) => onChange((prev) => ({ ...prev, topic_title: e.target.value }))}
@@ -84,10 +100,14 @@ export const StudioMetadataForm: React.FC<StudioMetadataFormProps> = ({
     </div>
 
     <div>
-      <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+      <label
+        htmlFor="studio-summary"
+        className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+      >
         Summary / Abstract
       </label>
       <textarea
+        id="studio-summary"
         rows={3}
         value={note.summary}
         onChange={(e) => onChange((prev) => ({ ...prev, summary: e.target.value }))}
@@ -97,10 +117,14 @@ export const StudioMetadataForm: React.FC<StudioMetadataFormProps> = ({
     </div>
 
     <div>
-      <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+      <label
+        htmlFor="studio-tags"
+        className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+      >
         Tags (Comma-separated)
       </label>
       <input
+        id="studio-tags"
         type="text"
         value={note.tags.join(', ')}
         onChange={(e) =>
@@ -115,6 +139,57 @@ export const StudioMetadataForm: React.FC<StudioMetadataFormProps> = ({
         placeholder="Data Preprocessing, Scikit-Learn, Feature Scaling"
         className="w-full text-xs px-3 py-2 rounded-lg bg-white dark:bg-[#141418] border border-zinc-200 dark:border-white/10 text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500"
       />
+    </div>
+
+    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+      <div>
+        <label
+          htmlFor="studio-learning-objectives"
+          className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+        >
+          Learning Objectives (One per line)
+        </label>
+        <textarea
+          id="studio-learning-objectives"
+          rows={3}
+          value={(note.learning_objectives || []).join('\n')}
+          onChange={(e) =>
+            onChange((prev) => ({
+              ...prev,
+              learning_objectives: e.target.value
+                .split('\n')
+                .map((line) => line.trim())
+                .filter(Boolean),
+            }))
+          }
+          placeholder="Explain packet switching vs circuit switching"
+          className="w-full text-xs px-3 py-2 rounded-lg bg-white dark:bg-[#141418] border border-zinc-200 dark:border-white/10 text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500 resize-y"
+        />
+      </div>
+      <div>
+        <label
+          htmlFor="studio-key-takeaways"
+          className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+        >
+          Key Takeaways (One per line)
+        </label>
+        <textarea
+          id="studio-key-takeaways"
+          rows={3}
+          value={(note.key_takeaways || []).join('\n')}
+          onChange={(e) =>
+            onChange((prev) => ({
+              ...prev,
+              key_takeaways: e.target.value
+                .split('\n')
+                .map((line) => line.trim())
+                .filter(Boolean),
+            }))
+          }
+          placeholder="Always fit preprocessing transformers on training folds only"
+          className="w-full text-xs px-3 py-2 rounded-lg bg-white dark:bg-[#141418] border border-zinc-200 dark:border-white/10 text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500 resize-y"
+        />
+      </div>
     </div>
   </section>
 );

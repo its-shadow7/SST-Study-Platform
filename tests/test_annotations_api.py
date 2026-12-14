@@ -291,3 +291,55 @@ def test_annotation_offset_invariants_at_api_boundary():
 
     assert client.delete("/api/users/me", headers={"x-csrf-token": csrf}).status_code == 204
 
+
+def test_patch_annotation_rejects_null_for_non_nullable_fields():
+    client = TestClient(app)
+    csrf, _ = _login(client, f"nullpatch.{uuid.uuid4().hex[:6]}.25bcs306@sst.scaler.com")
+
+    col_res = client.post(
+        "/api/annotation-collections",
+        json={"name": "Important"},
+        headers={"x-csrf-token": csrf},
+    )
+    assert col_res.status_code == 201
+    col_id = col_res.json()["id"]
+
+    created = client.post(
+        "/api/annotations",
+        json={
+            "lecture_id": "cn-t5-l06",
+            "section_id": "sec-1",
+            "block_id": "blk-null",
+            "selected_text": "null guard check",
+            "start_offset": 0,
+            "end_offset": 16,
+            "collection_id": col_id,
+        },
+        headers={"x-csrf-token": csrf},
+    )
+    assert created.status_code == 201
+    ann_id = created.json()["id"]
+
+    # Non-nullable fields must return 422 instead of persisting null and crashing GETs
+    for bad_field in ("color", "note", "tags", "status"):
+        bad = client.patch(
+            f"/api/annotations/{ann_id}",
+            json={bad_field: None},
+            headers={"x-csrf-token": csrf},
+        )
+        assert bad.status_code == 422, f"Expected 422 for null {bad_field}, got {bad.status_code}"
+
+    # Nullable collection_id=null continues to unassign cleanly
+    ok = client.patch(
+        f"/api/annotations/{ann_id}",
+        json={"collection_id": None},
+        headers={"x-csrf-token": csrf},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["collection_id"] is None
+
+    # Subsequent reads remain healthy (200 OK)
+    assert client.get("/api/annotations").status_code == 200
+    assert client.get("/api/notes/cn-t5-l06/annotations").status_code == 200
+    assert client.delete("/api/users/me", headers={"x-csrf-token": csrf}).status_code == 204
+

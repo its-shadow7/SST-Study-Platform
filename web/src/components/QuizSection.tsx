@@ -196,6 +196,8 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
             return (
               <button
                 key={opt.id}
+                type="button"
+                aria-pressed={isSelected}
                 onClick={() => handleSelectOption(opt.id)}
                 disabled={isChecked}
                 className={`w-full p-4 rounded-xl border text-left flex items-start gap-3 transition-all ${optionStyle}`}
@@ -241,6 +243,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
 
         {isChecked && currentFeedback && (
           <div
+            aria-live="polite"
             className={`p-4 rounded-xl border text-sm mb-6 animate-in fade-in slide-in-from-top-2 duration-200 ${
               isCurrentQuestionCorrect
                 ? 'bg-emerald-50 dark:bg-emerald-500/[0.06] border-emerald-500/30'

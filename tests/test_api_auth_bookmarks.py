@@ -1267,6 +1267,7 @@ def test_login_rate_limiting_separates_ip_flood_and_verified_sub(dev_client, mon
     from api.core.rate_limiter import _local_rate_limit_store
 
     _local_rate_limit_store.clear()
+    monkeypatch.setenv("VERCEL", "1")
     monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "real-cid.apps.googleusercontent.com")
     monkeypatch.setattr(settings, "ALLOW_DEV_MOCK_LOGIN", False)
     monkeypatch.setattr(settings, "RATE_LIMIT_LOGIN_MAX", 2)
@@ -1324,6 +1325,40 @@ def test_login_rate_limiting_separates_ip_flood_and_verified_sub(dev_client, mon
         headers={"x-vercel-forwarded-for": "203.0.113.3"},
     )
     assert blocked_sub.status_code == 429
+
+
+def test_spoofed_vercel_forwarded_for_ignored_outside_vercel(dev_client, monkeypatch):
+    """Outside Vercel (`VERCEL` unset), spoofed x-vercel-forwarded-for headers do not bypass IP limits."""
+    from google.oauth2 import id_token as google_id_token
+    from api.core.rate_limiter import _local_rate_limit_store
+
+    _local_rate_limit_store.clear()
+    monkeypatch.delenv("VERCEL", raising=False)
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "real-cid.apps.googleusercontent.com")
+    monkeypatch.setattr(settings, "ALLOW_DEV_MOCK_LOGIN", False)
+    monkeypatch.setattr(settings, "RATE_LIMIT_LOGIN_MAX", 2)
+    monkeypatch.setattr(settings, "RATE_LIMIT_LOGIN_WINDOW", 60)
+    monkeypatch.setattr(
+        google_id_token,
+        "verify_oauth2_token",
+        lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("bad token")),
+    )
+
+    for idx, fake_ip in enumerate(("198.51.100.1", "198.51.100.2")):
+        res = dev_client.post(
+            "/api/auth/google",
+            json={"id_token": f"bad-{idx}"},
+            headers={"x-vercel-forwarded-for": fake_ip},
+        )
+        assert res.status_code == 401
+
+    blocked = dev_client.post(
+        "/api/auth/google",
+        json={"id_token": "bad-3"},
+        headers={"x-vercel-forwarded-for": "198.51.100.3"},
+    )
+    assert blocked.status_code == 429
+
 
 
 

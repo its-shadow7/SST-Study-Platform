@@ -14,6 +14,24 @@
       <h1>{{LECTURE_TITLE}}</h1>
     </header>
 
+    <section data-sst-section-id="sec-00-objectives">
+      <h2>Learning Objectives &amp; Prerequisites</h2>
+      <article data-sst-block-id="blk-00-objectives">
+        <h3>Learning Objectives</h3>
+        <ul>
+          <li>Formulate the core model and observe how parameters govern behavior in the interactive lab.</li>
+          <li>Trace a worked numerical example and verify it against the simulator state.</li>
+          <li>Recognize common misconceptions and edge-case pitfalls.</li>
+        </ul>
+      </article>
+      <article data-sst-block-id="blk-00-prerequisites">
+        <h3>Prerequisites</h3>
+        <ul>
+          <li>Foundational {{SUBJECT_CODE}} concepts covered earlier in {{TERM}}.</li>
+        </ul>
+      </article>
+    </section>
+
     <section data-sst-section-id="sec-01-concept">
       <h2>1. Conceptual Foundation</h2>
       <article data-sst-block-id="blk-01-concept">
@@ -25,11 +43,12 @@
     </section>
 
     <section data-sst-section-id="sec-02-simulation">
-      <h2>2. Interactive Demonstration</h2>
+      <h2>2. Worked Example &amp; Interactive Demonstration</h2>
       <article data-sst-block-id="blk-02-simulation-notes">
         <p>
-          Notice how the simulation container uses <code>data-sst-no-annotate</code> so students can drag sliders
-          and click controls without triggering accidental highlight toolbars.
+          <strong>Worked Example:</strong> For a 12 KB packet (96,000 bits) over a 10 Mbps link, transmission delay is
+          <code>96,000 / 10,000,000 = 9.60 ms</code>. Notice how the simulation container uses <code>data-sst-no-annotate</code>
+          so students can drag sliders and click controls without triggering accidental highlight toolbars.
         </p>
       </article>
 
@@ -49,6 +68,31 @@
           </text>
         </svg>
       </div>
+    </section>
+
+    <section data-sst-section-id="sec-03-misconceptions">
+      <h2>3. Common Misconceptions</h2>
+      <article data-sst-block-id="blk-03-misconceptions">
+        <ul>
+          <li><strong>Misconception:</strong> Transmission delay depends on physical distance — distance determines propagation delay, whereas link rate and packet size determine transmission delay.</li>
+        </ul>
+      </article>
+    </section>
+
+    <section data-sst-section-id="sec-04-takeaways">
+      <h2>4. Key Takeaways &amp; References</h2>
+      <article data-sst-block-id="blk-04-takeaways">
+        <h3>Key Takeaways</h3>
+        <ul>
+          <li>Increasing link bandwidth decreases serialization delay proportionally while propagation delay remains fixed by medium length.</li>
+        </ul>
+      </article>
+      <article data-sst-block-id="blk-04-references">
+        <h3>References</h3>
+        <ul>
+          <li>Kurose &amp; Ross, <em>Computer Networking: A Top-Down Approach</em> — Delay &amp; Loss in Packet-Switched Networks.</li>
+        </ul>
+      </article>
     </section>
   </main>
 </body>

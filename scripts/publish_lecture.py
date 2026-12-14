@@ -111,7 +111,7 @@ def _verify_worker_assets_live(
     seen_paths: set[str] = set()
     bundle_hasher = hashlib.sha256()
 
-    for entry in sorted(files, key=lambda item: str(item.get("path", ""))):
+    for entry in files:
         rel = str(entry.get("path") or "")
         _assert_safe_remote_rel(rel)
         if rel in seen_paths:

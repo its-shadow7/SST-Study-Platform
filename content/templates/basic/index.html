@@ -14,6 +14,25 @@
       <h1>{{LECTURE_TITLE}}</h1>
     </header>
 
+    <section data-sst-section-id="sec-00-objectives">
+      <h2>Learning Objectives &amp; Prerequisites</h2>
+      <article data-sst-block-id="blk-00-objectives">
+        <h3>Learning Objectives</h3>
+        <ul>
+          <li>Explain the foundational mechanism and design trade-offs covered in this lecture.</li>
+          <li>Trace a concrete step-by-step worked example from initial state to final output.</li>
+          <li>Identify and avoid the common failure modes and misconceptions in this topic.</li>
+        </ul>
+      </article>
+      <article data-sst-block-id="blk-00-prerequisites">
+        <h3>Prerequisites</h3>
+        <ul>
+          <li>Prior foundational lecture concepts from {{SUBJECT_CODE}} in {{TERM}}.</li>
+          <li>Comfort reading asymptotic complexity and structured pseudocode.</li>
+        </ul>
+      </article>
+    </section>
+
     <section data-sst-section-id="sec-01-overview">
       <h2>1. Core Overview</h2>
       <article data-sst-block-id="blk-01-intro">
@@ -29,15 +48,41 @@
       </figure>
     </section>
 
-    <section data-sst-section-id="sec-02-details">
-      <h2>2. Key Mechanics</h2>
-      <article data-sst-block-id="blk-02-mechanics">
+    <section data-sst-section-id="sec-02-worked-example">
+      <h2>2. Worked Example &amp; Key Mechanics</h2>
+      <article data-sst-block-id="blk-02-worked-example">
         <p>
+          Walk through a complete concrete input and trace each intermediate invariant.
           Keep section and block identifiers stable across minor editorial updates so existing student highlights restore accurately.
         </p>
         <pre data-sst-no-annotate><code>// Interactive controls or code blocks marked data-sst-no-annotate
 // stay cleanly out of highlight selection range.
 console.log('SST Lecture Ready');</code></pre>
+      </article>
+    </section>
+
+    <section data-sst-section-id="sec-03-misconceptions">
+      <h2>3. Common Misconceptions</h2>
+      <article data-sst-block-id="blk-03-misconceptions">
+        <ul>
+          <li><strong>Misconception:</strong> Clarify why the intuitive shortcut fails on boundary inputs and contrast with the exact invariant.</li>
+        </ul>
+      </article>
+    </section>
+
+    <section data-sst-section-id="sec-04-takeaways">
+      <h2>4. Key Takeaways &amp; References</h2>
+      <article data-sst-block-id="blk-04-takeaways">
+        <h3>Key Takeaways</h3>
+        <ul>
+          <li>Summarize the core mental model, complexity bound, and when to prefer this technique.</li>
+        </ul>
+      </article>
+      <article data-sst-block-id="blk-04-references">
+        <h3>References</h3>
+        <ul>
+          <li>Course textbook and canonical specification citations for further reading.</li>
+        </ul>
       </article>
     </section>
   </main>

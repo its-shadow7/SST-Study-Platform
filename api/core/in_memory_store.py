@@ -12,6 +12,24 @@ from api.core.config import settings
 logger = logging.getLogger("api.core.in_memory_store")
 
 
+def _as_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _resolve_effective_abs(doc: dict, now_utc: datetime) -> datetime:
+    abs_exp = _as_utc(doc.get("absolute_expires_at"))
+    if abs_exp is not None:
+        return abs_exp
+    abs_days = max(1, int(getattr(settings, "ABSOLUTE_SESSION_EXPIRE_DAYS", 30)))
+    created_at = _as_utc(doc.get("created_at"))
+    base = created_at if created_at is not None else now_utc
+    return base + timedelta(days=abs_days)
+
+
 def is_special_email(email: Optional[str]) -> bool:
     if not email:
         return False
@@ -26,6 +44,8 @@ class InMemoryStore:
         self.sub_to_id: Dict[str, str] = {}
         self.username_to_id: Dict[str, str] = {}
         self.sessions: Dict[str, dict] = {}
+        self.sessions_by_id: Dict[str, dict] = {}
+        self.refresh_token_history: Dict[str, dict] = {}
         self.bookmarks: Dict[str, dict] = {}       # key: f"{user_id}:{note_id}"
         self.comments: Dict[str, dict] = {}        # key: comment_id
         self.audit_logs: List[dict] = []
@@ -40,6 +60,7 @@ class InMemoryStore:
         self._comment_lock = threading.Lock()
         self._note_lock = threading.Lock()
         self._annotation_lock = threading.Lock()
+        self._quiz_lock = threading.Lock()
 
     # ---------------------------------------------------------------------------
     # Notes Persistence
@@ -106,9 +127,11 @@ class InMemoryStore:
         email: str,
         display_name: str,
         avatar_url: Optional[str] = None,
-        is_special: bool = False
+        is_special: bool = False,
+        batch_info: Optional[dict] = None,
     ) -> dict:
         now_str = datetime.now(timezone.utc).isoformat()
+        effective_special = bool(is_special or is_special_email(email))
         with self._user_lock:
             if google_sub in self.sub_to_id:
                 user_id = self.sub_to_id[google_sub]
@@ -120,7 +143,9 @@ class InMemoryStore:
                 user["status"] = "active"
                 user.setdefault("active_term", 1)
                 user.setdefault("bio", None)
-                user.setdefault("is_special", is_special)
+                user["is_special"] = effective_special
+                if effective_special and not user.get("role"):
+                    user["role"] = "admin"
                 user.setdefault("needs_profile_setup", False)
                 if avatar_url and not user.get("avatar_url"):
                     user["avatar_url"] = avatar_url
@@ -133,8 +158,12 @@ class InMemoryStore:
                         count += 1
                     user["username"] = candidate
                     self.username_to_id[candidate] = user_id
+                if batch_info is not None:
+                    user["batch_year"] = batch_info.get("batch_year")
+                    user["year_of_study"] = batch_info.get("year_of_study")
+                    user["max_allowed_term"] = batch_info.get("max_allowed_term")
                 user["updated_at"] = now_str
-                return user
+                return dict(user)
 
             user_id = f"user_{uuid.uuid4().hex[:12]}"
             base_username = re.sub(r"[^a-zA-Z0-9_]", "_", email.split("@")[0]).lower()[:24]
@@ -150,20 +179,24 @@ class InMemoryStore:
                 "email": email,
                 "display_name": display_name,
                 "username": candidate,
-                "role": "admin" if (is_special or is_special_email(email)) else "student",
+                "role": "admin" if effective_special else "student",
                 "active_term": 1,
                 "avatar_url": avatar_url,
                 "bio": None,
                 "status": "active",
-                "is_special": is_special,
-                "needs_profile_setup": is_special,
+                "is_special": effective_special,
+                "needs_profile_setup": effective_special,
                 "created_at": now_str,
                 "updated_at": now_str
             }
+            if batch_info is not None:
+                user["batch_year"] = batch_info.get("batch_year")
+                user["year_of_study"] = batch_info.get("year_of_study")
+                user["max_allowed_term"] = batch_info.get("max_allowed_term")
             self.users[user_id] = user
             self.sub_to_id[google_sub] = user_id
             self.username_to_id[candidate] = user_id
-            return user
+            return dict(user)
 
     def update_user_profile(self, user_id: str, updates: dict) -> dict:
         with self._user_lock:
@@ -221,6 +254,12 @@ class InMemoryStore:
 
         with self._session_lock:
             self.sessions = {k: v for k, v in self.sessions.items() if v.get("user_id") != user_id}
+            self.sessions_by_id = {
+                k: v for k, v in self.sessions_by_id.items() if v.get("user_id") != user_id
+            }
+            self.refresh_token_history = {
+                k: v for k, v in self.refresh_token_history.items() if v.get("user_id") != user_id
+            }
         self.bookmarks = {k: v for k, v in self.bookmarks.items() if not k.startswith(f"{user_id}:")}
         self.quiz_attempts = {k: v for k, v in self.quiz_attempts.items() if not k.startswith(f"{user_id}:")}
         self.notifications = {k: v for k, v in self.notifications.items() if v.get("user_id") != user_id}
@@ -302,32 +341,71 @@ class InMemoryStore:
     # ---------------------------------------------------------------------------
     # Sessions & Bookmarks
     # ---------------------------------------------------------------------------
-    def create_session(self, user_id: str, refresh_token_hash: str, expires_at: datetime):
+    def create_session(
+        self,
+        user_id: str,
+        refresh_token_hash: str,
+        expires_at: datetime,
+        absolute_expires_at: Optional[datetime] = None,
+    ):
         with self._session_lock:
             now = datetime.now(timezone.utc)
-            self.sessions[refresh_token_hash] = {
-                "session_id": f"sess_{uuid.uuid4().hex[:12]}",
+            exp_utc = _as_utc(expires_at) or now
+            if absolute_expires_at is not None:
+                abs_exp = _as_utc(absolute_expires_at) or exp_utc
+            else:
+                abs_days = max(1, int(getattr(settings, "ABSOLUTE_SESSION_EXPIRE_DAYS", 30)))
+                abs_exp = now + timedelta(days=abs_days)
+            clamped_exp = min(exp_utc, abs_exp)
+            session_id = f"sess_{uuid.uuid4().hex[:12]}"
+            family_id = uuid.uuid4().hex
+            sess = {
+                "session_id": session_id,
+                "_id": session_id,
                 "user_id": user_id,
+                "family_id": family_id,
                 "refresh_token_hash": refresh_token_hash,
-                "rotated_token_hashes": [],
                 "created_at": now,
                 "last_used_at": now,
-                "expires_at": expires_at,
+                "expires_at": clamped_exp,
+                "absolute_expires_at": abs_exp,
+                "rotation_count": 0,
                 "revoked_at": None,
+                "revocation_reason": None,
             }
+            self.sessions_by_id[session_id] = sess
+            self.sessions[refresh_token_hash] = sess
 
     def get_active_session(self, refresh_token_hash: str) -> Optional[dict]:
         with self._session_lock:
             sess = self.sessions.get(refresh_token_hash)
             if not sess or sess.get("revoked_at") is not None:
                 return None
-            exp = sess.get("expires_at")
-            if exp is not None:
-                if exp.tzinfo is None:
-                    exp = exp.replace(tzinfo=timezone.utc)
-                if exp < datetime.now(timezone.utc):
-                    return None
+            now = datetime.now(timezone.utc)
+            exp = _as_utc(sess.get("expires_at"))
+            if exp is not None and exp <= now:
+                return None
+            effective_abs = _resolve_effective_abs(sess, now)
+            if effective_abs <= now:
+                return None
             return dict(sess)
+
+    def get_session_by_any_token_hash(self, refresh_token_hash: str) -> Optional[dict]:
+        with self._session_lock:
+            sess = self.sessions.get(refresh_token_hash)
+            if sess is not None:
+                return dict(sess)
+            hist = self.refresh_token_history.get(refresh_token_hash)
+            if hist is not None:
+                parent = self.sessions_by_id.get(hist["session_id"])
+                return dict(parent) if parent is not None else None
+            for candidate in list(self.sessions_by_id.values()) + list(self.sessions.values()):
+                if (
+                    candidate.get("previous_refresh_token_hash") == refresh_token_hash
+                    or refresh_token_hash in (candidate.get("rotated_token_hashes") or [])
+                ):
+                    return dict(candidate)
+            return None
 
     def rotate_session(self, old_hash: str, new_hash: str, new_expires: datetime) -> bool:
         outcome, _ = self.consume_refresh_session(
@@ -345,55 +423,103 @@ class InMemoryStore:
     ) -> Tuple[str, Optional[dict]]:
         with self._session_lock:
             now = datetime.now(timezone.utc)
+            new_expires_utc = _as_utc(new_expires) or now
+            grace_until = now + timedelta(seconds=max(0, grace_seconds))
+
             sess = self.sessions.get(old_hash)
             if sess is not None:
                 if sess.get("revoked_at") is not None:
                     return "reused", None
-                exp = sess.get("expires_at")
-                if exp is not None:
-                    if exp.tzinfo is None:
-                        exp = exp.replace(tzinfo=timezone.utc)
-                    if exp <= now:
-                        return "invalid", None
+                exp = _as_utc(sess.get("expires_at"))
+                abs_exp = _resolve_effective_abs(sess, now)
+                if (exp is not None and exp <= now) or abs_exp <= now:
+                    return "invalid", None
+
                 self.sessions.pop(old_hash)
-                history = list(sess.get("rotated_token_hashes") or [])
-                history.append(old_hash)
-                sess["rotated_token_hashes"] = history[-20:]
+                family_id = sess.get("family_id") or uuid.uuid4().hex
+                clamped_expires = min(new_expires_utc, abs_exp)
+                sess_id = sess.get("session_id") or sess.get("_id") or f"sess_{uuid.uuid4().hex[:12]}"
+                sess["session_id"] = sess_id
+                sess.setdefault("_id", sess_id)
+                sess["family_id"] = family_id
                 sess["refresh_token_hash"] = new_hash
                 sess["previous_refresh_token_hash"] = old_hash
-                sess["previous_token_expires_at"] = now + timedelta(seconds=max(0, grace_seconds))
+                sess["previous_token_expires_at"] = grace_until
                 sess["last_used_at"] = now
-                sess["expires_at"] = new_expires
+                sess["expires_at"] = clamped_expires
+                sess["absolute_expires_at"] = abs_exp
+                sess["rotation_count"] = int(sess.get("rotation_count") or 0) + 1
+                sess.setdefault("revocation_reason", None)
+                self.sessions_by_id[sess_id] = sess
                 self.sessions[new_hash] = sess
+                self.refresh_token_history[old_hash] = {
+                    "token_hash": old_hash,
+                    "session_id": sess_id,
+                    "family_id": family_id,
+                    "user_id": sess["user_id"],
+                    "rotated_at": now,
+                    "grace_expires_at": grace_until,
+                    "replaced_by_hash": new_hash,
+                    "expires_at": abs_exp,
+                }
                 return "rotated", dict(sess)
 
-            # Check whether old_hash was previously rotated (grace window or multi-hop replay)
-            for candidate in self.sessions.values():
+            hist = self.refresh_token_history.get(old_hash)
+            if hist is not None:
+                candidate = self.sessions_by_id.get(hist["session_id"])
+                if candidate is None:
+                    return "invalid", None
+                if candidate.get("revoked_at") is not None:
+                    return "reused", None
+                exp = _as_utc(candidate.get("expires_at"))
+                abs_exp = _resolve_effective_abs(candidate, now)
+                if (exp is not None and exp <= now) or abs_exp <= now:
+                    return "invalid", None
+
+                hist_grace = _as_utc(hist.get("grace_expires_at"))
+                sess_prev_grace = _as_utc(candidate.get("previous_token_expires_at"))
+                if hist_grace is not None and sess_prev_grace is not None:
+                    effective_grace = min(hist_grace, sess_prev_grace)
+                else:
+                    effective_grace = hist_grace or sess_prev_grace
+
+                if (
+                    grace_seconds > 0
+                    and hist.get("replaced_by_hash") == candidate.get("refresh_token_hash")
+                    and effective_grace is not None
+                    and now < effective_grace
+                ):
+                    return "grace", dict(candidate)
+
+                if revoke_on_replay:
+                    if candidate.get("revoked_at") is None:
+                        candidate["revoked_at"] = now
+                        candidate["revocation_reason"] = "replay_detected"
+                return "reused", None
+
+            # Read-only legacy fallback for pre-migration sessions without history entries
+            for candidate in list(self.sessions_by_id.values()) + list(self.sessions.values()):
                 if (
                     candidate.get("previous_refresh_token_hash") == old_hash
                     or old_hash in (candidate.get("rotated_token_hashes") or [])
                 ):
                     if candidate.get("revoked_at") is not None:
                         return "reused", None
-                    exp = candidate.get("expires_at")
-                    if exp is not None:
-                        if exp.tzinfo is None:
-                            exp = exp.replace(tzinfo=timezone.utc)
-                        if exp <= now:
-                            return "invalid", None
+                    exp = _as_utc(candidate.get("expires_at"))
+                    abs_exp = _resolve_effective_abs(candidate, now)
+                    if (exp is not None and exp <= now) or abs_exp <= now:
+                        return "invalid", None
                     if (
                         candidate.get("previous_refresh_token_hash") == old_hash
                         and grace_seconds > 0
                     ):
-                        grace_exp = candidate.get("previous_token_expires_at")
-                        if grace_exp is not None:
-                            if grace_exp.tzinfo is None:
-                                grace_exp = grace_exp.replace(tzinfo=timezone.utc)
-                            if now < grace_exp:
-                                return "grace", dict(candidate)
-                    # Replay after grace window expired or ancestor token reuse -> revoke family
+                        grace_exp = _as_utc(candidate.get("previous_token_expires_at"))
+                        if grace_exp is not None and now < grace_exp:
+                            return "grace", dict(candidate)
                     if revoke_on_replay:
-                        candidate["revoked_at"] = now
+                        if candidate.get("revoked_at") is None:
+                            candidate["revoked_at"] = now
+                            candidate["revocation_reason"] = "replay_detected"
                     return "reused", None
 
             return "invalid", None
@@ -401,16 +527,62 @@ class InMemoryStore:
     def revoke_session(self, refresh_token_hash: str):
         with self._session_lock:
             now = datetime.now(timezone.utc)
-            if refresh_token_hash in self.sessions:
-                self.sessions[refresh_token_hash]["revoked_at"] = now
+            sess = self.sessions.get(refresh_token_hash)
+            if sess is not None:
+                if sess.get("revoked_at") is None:
+                    sess["revoked_at"] = now
+                    sess["revocation_reason"] = "user_logout"
                 return
-            for candidate in self.sessions.values():
+            hist = self.refresh_token_history.get(refresh_token_hash)
+            if hist is not None:
+                parent = self.sessions_by_id.get(hist["session_id"])
+                if parent is not None and parent.get("revoked_at") is None:
+                    parent["revoked_at"] = now
+                    parent["revocation_reason"] = "user_logout"
+                return
+            for candidate in list(self.sessions_by_id.values()) + list(self.sessions.values()):
                 if (
                     candidate.get("previous_refresh_token_hash") == refresh_token_hash
                     or refresh_token_hash in (candidate.get("rotated_token_hashes") or [])
                 ):
-                    candidate["revoked_at"] = now
+                    if candidate.get("revoked_at") is None:
+                        candidate["revoked_at"] = now
+                        candidate["revocation_reason"] = "user_logout"
                     return
+
+    def purge_expired_refresh_tokens(self, now_utc: Optional[datetime] = None) -> int:
+        with self._session_lock:
+            cutoff = _as_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+            expired_sids = set()
+            for sid, sess in list(self.sessions_by_id.items()):
+                exp = _as_utc(sess.get("expires_at"))
+                abs_exp = _as_utc(sess.get("absolute_expires_at"))
+                if (exp is not None and exp <= cutoff) or (abs_exp is not None and abs_exp <= cutoff):
+                    expired_sids.add(sid)
+
+            deleted_sessions = 0
+            for sid in expired_sids:
+                sess = self.sessions_by_id.pop(sid, None)
+                if sess is not None:
+                    deleted_sessions += 1
+                    cur_hash = sess.get("refresh_token_hash")
+                    if cur_hash and self.sessions.get(cur_hash) is sess:
+                        self.sessions.pop(cur_hash, None)
+
+            for tok_hash, sess in list(self.sessions.items()):
+                exp = _as_utc(sess.get("expires_at"))
+                abs_exp = _as_utc(sess.get("absolute_expires_at"))
+                if (exp is not None and exp <= cutoff) or (abs_exp is not None and abs_exp <= cutoff):
+                    self.sessions.pop(tok_hash, None)
+
+            deleted_hist = 0
+            for tok_hash, hist in list(self.refresh_token_history.items()):
+                h_exp = _as_utc(hist.get("expires_at"))
+                if hist.get("session_id") in expired_sids or (h_exp is not None and h_exp <= cutoff):
+                    self.refresh_token_history.pop(tok_hash, None)
+                    deleted_hist += 1
+
+            return deleted_sessions + deleted_hist
 
     def save_session(self, user_id: str, refresh_token_hash: str, expires_at: datetime):
         self.create_session(user_id, refresh_token_hash, expires_at)
@@ -481,7 +653,8 @@ class InMemoryStore:
             "avatar_url": author.get("avatar_url"),
             "author_role": author_role,
         }
-        self.comments[comment_id] = comment
+        with self._comment_lock:
+            self.comments[comment_id] = comment
         return comment
 
     def get_comments(self, note_id: str, include_quarantined: bool = False) -> List[dict]:
@@ -685,7 +858,7 @@ class InMemoryStore:
     def vote_comment(self, comment_id: str, user_id: str, action: str):
         with self._comment_lock:
             c = self.comments.get(comment_id)
-            if not c:
+            if not c or c.get("status", "published") not in ("published", "reported"):
                 return None
 
             upvoted = set(c.get("upvoted_by", []))
@@ -713,76 +886,99 @@ class InMemoryStore:
             return (user_vote, c["score"])
 
     def delete_comment(self, comment_id: str, user_id: str, is_admin: bool = False) -> Optional[str]:
-        c = self.comments.get(comment_id)
-        if not c:
-            return None
-        if not is_admin and str(c.get("user_id")) != str(user_id):
-            raise PermissionError("You can only delete your own comments.")
+        with self._comment_lock:
+            c = self.comments.get(comment_id)
+            if not c:
+                return None
+            if not is_admin and str(c.get("user_id")) != str(user_id):
+                raise PermissionError("You can only delete your own comments.")
 
-        has_children = any(
-            reply.get("parent_id") == comment_id and reply.get("status") != "deleted"
-            for reply in self.comments.values()
-        )
-        if has_children:
-            now_str = datetime.now(timezone.utc).isoformat()
-            c["content"] = "[Deleted]"
-            c["updated_at"] = now_str
-            return "redacted"
-        else:
-            del self.comments[comment_id]
-            return "deleted"
+            has_children = any(
+                reply.get("parent_id") == comment_id and reply.get("status") != "deleted"
+                for reply in self.comments.values()
+            )
+            if has_children:
+                now_str = datetime.now(timezone.utc).isoformat()
+                c["content"] = "[Deleted]"
+                c["updated_at"] = now_str
+                return "redacted"
+            else:
+                del self.comments[comment_id]
+                return "deleted"
 
     def report_comment(self, comment_id: str, user_id: str, reason: str) -> dict:
-        c = self.comments.get(comment_id)
-        if not c:
-            raise KeyError("Comment not found")
-        if user_id not in c.get("reported_by", []):
-            c.setdefault("reported_by", []).append(user_id)
-            c.setdefault("moderation_reasons", []).append(reason)
-            now_str = datetime.now(timezone.utc).isoformat()
-            c.setdefault("report_history", []).append({
-                "user_id": user_id,
-                "reason": reason,
-                "reported_at": now_str
-            })
+        with self._comment_lock:
+            c = self.comments.get(comment_id)
+            if not c or c.get("status", "published") not in ("published", "reported"):
+                raise KeyError("Comment not found")
+            if user_id not in c.get("reported_by", []):
+                c.setdefault("reported_by", []).append(user_id)
+                c.setdefault("moderation_reasons", []).append(reason)
+                now_str = datetime.now(timezone.utc).isoformat()
+                c.setdefault("report_history", []).append({
+                    "user_id": user_id,
+                    "reason": reason,
+                    "reported_at": now_str
+                })
 
-            cutoff = datetime.now(timezone.utc) - timedelta(hours=settings.AUTO_QUARANTINE_WINDOW_HOURS)
-            recent_count = 0
-            for r in c.get("report_history", []):
-                try:
-                    r_dt = datetime.fromisoformat(r["reported_at"])
-                    if r_dt.tzinfo is None:
-                        r_dt = r_dt.replace(tzinfo=timezone.utc)
-                    if r_dt >= cutoff:
-                        recent_count += 1
-                except Exception:
-                    pass
+                cutoff = datetime.now(timezone.utc) - timedelta(hours=settings.AUTO_QUARANTINE_WINDOW_HOURS)
+                recent_count = 0
+                for r in c.get("report_history", []):
+                    try:
+                        r_dt = datetime.fromisoformat(r["reported_at"])
+                        if r_dt.tzinfo is None:
+                            r_dt = r_dt.replace(tzinfo=timezone.utc)
+                        if r_dt >= cutoff:
+                            recent_count += 1
+                    except Exception:
+                        pass
 
-            if recent_count >= settings.AUTO_QUARANTINE_REPORT_THRESHOLD:
-                c["status"] = "quarantined"
-            elif c["status"] == "published":
-                c["status"] = "reported"
+                if recent_count >= settings.AUTO_QUARANTINE_REPORT_THRESHOLD:
+                    c["status"] = "quarantined"
+                elif c["status"] == "published":
+                    c["status"] = "reported"
 
-            c["updated_at"] = now_str
-        return c
+                c["updated_at"] = now_str
+            return c
 
     def get_moderation_queue(self) -> List[dict]:
         return [c for c in self.comments.values() if c.get("status") in ("quarantined", "reported")]
 
-    def resolve_moderation(self, comment_id: str, action: str) -> dict:
-        c = self.comments.get(comment_id)
-        if not c:
-            raise KeyError("Comment not found")
-        if action == "approve":
-            c["status"] = "published"
-            c["reported_by"] = []
-            c["report_history"] = []
-            c["moderation_reasons"] = []
-        elif action == "delete":
-            c["status"] = "deleted"
-            c["content"] = "[This comment was removed by moderation]"
-        c["updated_at"] = datetime.now(timezone.utc).isoformat()
-        return c
+    def resolve_moderation(self, comment_id: str, action: str) -> Optional[dict]:
+        with self._comment_lock:
+            c = self.comments.get(comment_id)
+            if not c:
+                raise KeyError("Comment not found")
+            current_status = c.get("status", "published")
+            if action == "approve":
+                if current_status not in ("reported", "quarantined"):
+                    return None
+                c["status"] = "published"
+                c["reported_by"] = []
+                c["report_history"] = []
+                c["moderation_reasons"] = []
+            elif action == "delete":
+                if current_status == "deleted" or c.get("moderated_deleted"):
+                    return None
+                if current_status not in ("reported", "quarantined", "published"):
+                    return None
+                has_children = any(
+                    other.get("parent_id") == comment_id and other.get("status", "published") != "deleted"
+                    for other in self.comments.values()
+                )
+                c["content"] = "[Deleted]"
+                c["reported_by"] = []
+                c["report_history"] = []
+                c["moderation_reasons"] = []
+                if has_children:
+                    c["status"] = "published"
+                    c["moderated_deleted"] = True
+                else:
+                    c["status"] = "deleted"
+            else:
+                raise ValueError(action)
+            c["updated_at"] = datetime.now(timezone.utc).isoformat()
+            return dict(c)
 
     def add_audit_log(
         self,
@@ -865,26 +1061,41 @@ class InMemoryStore:
         key = f"{user_id}:{note_id}"
         return self.quiz_attempts.get(key)
 
-    def save_quiz_attempt(self, user_id: str, note_id: str, data: dict) -> dict:
-        key = f"{user_id}:{note_id}"
-        now_str = datetime.now(timezone.utc).isoformat()
-        total_q = data.get("total_questions", 0)
-        checked = data.get("checked_questions", {})
-        doc = {
-            "user_id": user_id,
-            "note_id": note_id,
-            "selected_answers": data.get("selected_answers", {}),
-            "checked_questions": checked,
-            "is_completed": data.get("is_completed", False),
-            "score": data.get("score", 0),
-            "total_questions": total_q,
-            "questions_available": data.get("questions_available", total_q),
-            "questions_attempted": data.get("questions_attempted", len(checked)),
-            "percentage": data.get("percentage", 0),
-            "updated_at": now_str,
-        }
-        self.quiz_attempts[key] = doc
-        return doc
+    def save_quiz_attempt(
+        self,
+        user_id: str,
+        note_id: str,
+        data: dict,
+        expected_revision: Optional[int] = None,
+    ) -> dict:
+        with self._quiz_lock:
+            key = f"{user_id}:{note_id}"
+            existing = self.quiz_attempts.get(key)
+            current_rev = int(existing.get("revision", 1)) if existing is not None else 0
+            if expected_revision is not None and current_rev != expected_revision:
+                raise RuntimeError(
+                    f"Quiz attempt revision conflict: expected revision {expected_revision}, found {current_rev}."
+                )
+            next_rev = current_rev + 1
+            now_str = datetime.now(timezone.utc).isoformat()
+            total_q = data.get("total_questions", 0)
+            checked = data.get("checked_questions", {})
+            doc = {
+                "user_id": user_id,
+                "note_id": note_id,
+                "selected_answers": data.get("selected_answers", {}),
+                "checked_questions": checked,
+                "is_completed": data.get("is_completed", False),
+                "score": data.get("score", 0),
+                "total_questions": total_q,
+                "questions_available": data.get("questions_available", total_q),
+                "questions_attempted": data.get("questions_attempted", len(checked)),
+                "percentage": data.get("percentage", 0),
+                "revision": next_rev,
+                "updated_at": now_str,
+            }
+            self.quiz_attempts[key] = doc
+            return dict(doc)
 
     def delete_quiz_attempt(self, user_id: str, note_id: str) -> bool:
         key = f"{user_id}:{note_id}"

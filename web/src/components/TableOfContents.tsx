@@ -4,6 +4,7 @@ import { AlignLeft, ChevronDown } from 'lucide-react';
 
 interface TableOfContentsProps {
   sections: NoteSection[];
+  onNavigateSection?: (sectionId: string) => void;
 }
 
 export const TableOfContents: React.FC<TableOfContentsProps> = ({ sections }) => {
@@ -83,11 +84,20 @@ export const TableOfContents: React.FC<TableOfContentsProps> = ({ sections }) =>
   );
 };
 
-export const MobileTableOfContents: React.FC<TableOfContentsProps> = ({ sections }) => {
+export const MobileTableOfContents: React.FC<TableOfContentsProps> = ({
+  sections,
+  onNavigateSection,
+}) => {
   const [isOpen, setIsOpen] = useState(false);
   const [activeSectionId, setActiveSectionId] = useState<string>(sections[0]?.section_id || '');
 
   useEffect(() => {
+    if (sections.length > 0 && !sections.some((s) => s.section_id === activeSectionId)) {
+      setActiveSectionId(sections[0].section_id);
+    }
+    if (typeof IntersectionObserver === 'undefined') {
+      return;
+    }
     const observer = new IntersectionObserver(
       (entries) => {
         const visibleEntries = entries.filter((e) => e.isIntersecting);
@@ -105,12 +115,22 @@ export const MobileTableOfContents: React.FC<TableOfContentsProps> = ({ sections
     });
 
     return () => observer.disconnect();
-  }, [sections]);
+  }, [sections, activeSectionId]);
 
   const scrollToSection = (sectionId: string) => {
+    if (onNavigateSection) {
+      onNavigateSection(sectionId);
+      setActiveSectionId(sectionId);
+      setIsOpen(false);
+      return;
+    }
     const el = document.getElementById(sectionId) || document.getElementById(`section-${sectionId}`);
     if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const reducedMotion = Boolean(
+        typeof window.matchMedia === 'function' &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      );
+      el.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' });
       setActiveSectionId(sectionId);
       setIsOpen(false);
     }

@@ -72,7 +72,7 @@ export const HighlightsPanel: React.FC<HighlightsPanelProps> = ({
                   type="button"
                   aria-label={`Edit annotation ${ann.id}`}
                   onClick={() => onEdit(ann)}
-                  className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                  className="p-1.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
                 >
                   <Edit2 className="w-3 h-3" />
                 </button>
@@ -80,7 +80,7 @@ export const HighlightsPanel: React.FC<HighlightsPanelProps> = ({
                   type="button"
                   aria-label={`Delete annotation ${ann.id}`}
                   onClick={() => onDelete(ann.id)}
-                  className="p-1 rounded text-[var(--text-muted)] hover:text-rose-500 hover:bg-rose-500/10"
+                  className="p-1.5 rounded text-[var(--text-muted)] hover:text-rose-500 hover:bg-rose-500/10"
                 >
                   <Trash2 className="w-3 h-3" />
                 </button>

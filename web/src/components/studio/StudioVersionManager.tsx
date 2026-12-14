@@ -143,8 +143,9 @@ export const StudioVersionManager: React.FC<StudioVersionManagerProps> = ({
                 </span>
                 <button
                   type="button"
+                  aria-label="Close version preview"
                   onClick={() => setPreviewVersion(null)}
-                  className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  className="p-1.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>

@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useRef, ReactNod
 import { User } from '../types/note';
 import {
   api,
+  getAuthEpoch,
   getCsrfToken,
   publishAuthSync,
   refreshAuthSession,
@@ -167,14 +168,16 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       // session-scoped CSRF token without weakening the backend CSRF check.
       if (!getCsrfToken()) {
         const restored = await refreshSession();
-        if (!restored) return;
+        if (!restored) {
+          throw new Error('Unable to verify active session before account deletion.');
+        }
       }
       await api.delete('/api/users/me');
     } catch (err) {
       console.warn('Delete account error', err);
       // Do not clear local auth state after a failed deletion. Doing so makes the
       // UI look signed out while the server-side session is still active.
-      return;
+      throw err;
     }
 
     publishAuthSync({ type: 'logged-out' });
@@ -202,7 +205,11 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     bio?: string | null;
     needs_profile_setup?: boolean;
   }): Promise<User> => {
+    const startEpoch = getAuthEpoch();
     const updatedUser = await api.patch<User>('/api/users/me', updates);
+    if (getAuthEpoch() !== startEpoch) {
+      return updatedUser;
+    }
     const csrf = getCsrfToken();
     if (csrf) {
       publishAuthSync({ type: 'refreshed', user: updatedUser, csrfToken: csrf });

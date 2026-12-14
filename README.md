@@ -72,7 +72,7 @@ All screenshots below were captured directly from the live **SST Study Platform*
 | **3-Panel Reader & HTML Sandbox** | [`/term/:termId/:subjectCode/:noteId`](web/src/pages/ReaderPage.tsx), [`IsolatedLectureFrame.tsx`](web/src/features/lecture-bridge/IsolatedLectureFrame.tsx), [`/read/:noteId`](web/src/components/NoteRedirector.tsx) | [`api/routes/notes.py`](api/routes/notes.py), [`api/routes/content_delivery.py`](api/routes/content_delivery.py), [`api/routes/annotations.py`](api/routes/annotations.py) — Subject accordion, Zen Mode, Markdown + GFM + KaTeX + Prism highlighting, isolated `<iframe sandbox="allow-scripts">` HTML lectures delivered via capability-signed Cloudflare Workers Static Assets, and `@sst/lecture-bridge` passage highlighting. |
 | **Topic Quiz Engine** | [`?tab=quiz`](web/src/components/QuizSection.tsx) | [`api/routes/quizzes.py`](api/routes/quizzes.py) — Strips `correctOptionIds`, `is_correct`, and `explanation` from student note reads (`StudentNoteResponse`); validates IDs and grades attempts server-side (`422` on tampering); tracks global quiz mastery stats. |
 | **Discussions, Moderation & Alerts** | [`CommentSection.tsx`](web/src/components/CommentSection.tsx), [`/moderation`](web/src/pages/ModerationPage.tsx), [`NotificationsDropdown.tsx`](web/src/components/NotificationsDropdown.tsx) | [`api/routes/comments.py`](api/routes/comments.py), [`api/routes/moderation.py`](api/routes/moderation.py), [`api/routes/notifications.py`](api/routes/notifications.py) — Cursor-paginated threads & bounded replies, viewer-scoped `PublicCommentResponse` (`user_vote`), `ModerationCommentResponse` for staff, XSS sanitization, spam heuristics + optional OpenAI Moderation (`OPENAI_MODERATION_ENABLED`, `MODERATION_UNAVAILABLE_POLICY` = `quarantine` \| `allow_heuristics_only`), velocity auto-quarantine (`5` reports / `2h`), audit logs, and alerts. |
-| **Note Studio & Profiles** | [`/studio`](web/src/pages/NoteStudioPage.tsx), [`/profile/:username`](web/src/pages/ProfilePage.tsx), [`/settings`](web/src/pages/SettingsPage.tsx) | [`api/routes/notes.py`](api/routes/notes.py), [`api/routes/auth.py`](api/routes/auth.py) — Split Markdown/LaTeX/Quiz editor, draft/publish lifecycle, JSON import/export, theme switcher (`Light` / `Dark` / `System`), reputation badges, and cascade account deletion with thread anonymization. |
+| **Note Studio & Profiles** | [`/studio`](web/src/pages/NoteStudioPage.tsx), [`/profile/:username`](web/src/pages/ProfilePage.tsx), [`/settings`](web/src/pages/SettingsPage.tsx) | [`api/routes/notes.py`](api/routes/notes.py), [`api/routes/auth.py`](api/routes/auth.py) — Split Markdown/LaTeX/Quiz editor (`learning_objectives`, `key_takeaways`, quiz `type`/`difficulty`/`subtopic`), draft/publish lifecycle, JSON import/export, theme switcher (`Light` / `Dark` / `System`), reputation badges, and staged cascade account deletion with `recover-pending-deletions` cron reconciliation. |
 
 ---
 
@@ -96,7 +96,7 @@ The backend enforces four core architectural invariants:
 1. **Repository Protocol Abstraction ([`api/repositories/base.py`](api/repositories/base.py)):** Route handlers never query PyMongo or `InMemoryStore` directly—all data access passes through `RepositoryBundle` (backed by [`api/repositories/mongo/`](api/repositories/mongo/) in production or [`api/repositories/memory.py`](api/repositories/memory.py) for local dev/testing).
 2. **Fail-Closed Production Invariants & Readiness ([`api/core/config.py`](api/core/config.py), [`api/index.py`](api/index.py), [`api/core/seeder.py`](api/core/seeder.py)):** In production (`ENVIRONMENT=production` or `VERCEL_ENV=production`), startup aborts (`RuntimeError`) if RSA-2048 keys, `MONGODB_URI`, `UPSTASH_REDIS_REST_*`, `GOOGLE_CLIENT_ID`, `COOKIE_SECURE=true`, `ALLOW_DEV_MOCK_LOGIN=false`, or a non-localhost `https://` `APP_ORIGIN` are missing or invalid, and [`get_db_or_fail()`](api/core/database.py) returns HTTP `503` instead of falling back to memory. [`scripts/seed_db.py`](scripts/seed_db.py) fails loudly on empty/invalid fixtures, and `/api/health/ready` checks `mongodb`, `redis`, and approved `catalogue` presence (`503` if any is degraded/empty).
 3. **Single-Authority Access & Grading Gates:** [`require_note_access()`](api/core/dependencies.py) enforces note existence (`404`), term eligibility (`403`), and publication status (`403`) uniformly across notes, comments, quizzes, annotations, bookmarks, content capability sessions, and `/data/*` legacy shims, while [`_grade_quiz_attempt()`](api/routes/quizzes.py) computes all scores server-side.
-4. **Stored XSS Prevention:** [`MarkdownViewer.tsx`](web/src/components/MarkdownViewer.tsx) disables raw HTML (`skipHtml={true}`) with `rehype-sanitize`, [`sanitize_comment_content()`](api/routes/comments.py) strips null bytes while preserving Markdown/code, and [`commentSanitize.ts`](web/src/components/comments/commentSanitize.ts) enforces `rehype-sanitize` (without `rehypeRaw`) and safe URL protocols on render.
+4. **Stored XSS Prevention & SPA CSP:** [`MarkdownViewer.tsx`](web/src/components/MarkdownViewer.tsx) disables raw HTML parsing (`skipHtml={true}` via `react-markdown`, without `rehype-raw`), [`QuizMarkdown.tsx`](web/src/components/QuizMarkdown.tsx) renders trusted author Markdown/KaTeX (`trust: false`), [`sanitize_comment_content()`](api/routes/comments.py) strips null bytes while preserving Markdown/code, [`commentSanitize.ts`](web/src/components/comments/commentSanitize.ts) enforces `rehype-sanitize` (without `rehypeRaw`) and safe URL protocols on student comments, and [`vercel.json`](vercel.json) enforces a strict SPA `Content-Security-Policy` with self-hosted KaTeX CSS (`web/src/main.tsx`).
 
 ### End-to-End Request & Persistence Flow
 
@@ -119,7 +119,7 @@ flowchart TD
     NoteGate --> Routers["8 Domain Routers: auth, notes, quizzes, annotations, comments, moderation, notifications, content_delivery"]
     Routers -->|"RepositoryBundle Protocols"| RepoFactory["get_repositories()"]
 
-    RepoFactory -->|"MONGODB_URI Active"| Mongo[("MongoDB Atlas (12 Collections)")]
+    RepoFactory -->|"MONGODB_URI Active"| Mongo[("MongoDB Atlas (14 Collections)")]
     RepoFactory -->|"Local Dev / Tests"| Memory[("Thread-Safe InMemoryStore")]
     Routers -->|"Optional Content Safety"| Safety["CompositeModerationPipeline (checked / disabled / unavailable)"]
     AuthGate -.->|"JWKS Token Verify"| Google["Google OAuth 2.0 (GIS)"]
@@ -179,18 +179,20 @@ sequenceDiagram
 ### MongoDB Atlas Collections ([`api/core/collections.py`](api/core/collections.py))
 | Collection | Key Indexes & Purpose |
 | :--- | :--- |
-| `users` | `google_sub_id` (unique), `username` (unique, sparse); role (`student`/`moderator`/`admin`), `active_term`, `batch_year`, `max_allowed_term` |
-| `sessions` | `refresh_token_hash` (unique), `previous_refresh_token_hash` (sparse), `user_id`, TTL on `expires_at`; supports atomic refresh rotation & concurrency grace |
+| `users` | `google_sub_id` (unique), `username` (unique, sparse), `(status, deletion_started_at)`; role (`student`/`moderator`/`admin`), `active_term`, `batch_year`, `max_allowed_term` |
+| `sessions` | `refresh_token_hash` (unique), `previous_refresh_token_hash` (sparse), `rotated_token_hashes` (sparse), `family_id` (sparse), `user_id`, TTL on `expires_at`; supports atomic refresh rotation & concurrency grace |
+| `refresh_token_history` | `token_hash` (unique), `session_id`, `family_id`, `user_id`, TTL on `expires_at`; durable consumed-token replay ledger beyond 20 rotations |
 | `notes` | `note_id` (unique), compound index `(approval_status, term_number, subject_code)`; Schema v1 Markdown & Schema v2 `html_package` metadata + immutable version list |
 | `bookmarks` | Compound unique `(user_id, note_id)`, sorted by `(user_id, created_at)` |
 | `annotations` | Compound keyset indexes `(user_id, lecture_id, created_at, _id)` & `(user_id, created_at, _id)`; W3C-style passage highlights, notes, tags, and `collection_id` |
 | `annotation_collections` | Compound unique `(user_id, name)`; personal highlight organization folders |
 | `annotation_quotas` | Atomic per-user and per-lecture annotation quota counters |
-| `quiz_attempts` | Compound unique `(user_id, note_id)`; server-graded `selected_answers`, `checked_questions`, `score`, `percentage` |
+| `quiz_attempts` | Compound unique `(user_id, note_id)`; server-graded `selected_answers`, `checked_questions`, `score`, `percentage`, `revision` |
 | `comments` | Compound cursor indexes `(note_id, parent_id, score, created_at, _id)`, `(note_id, parent_id, created_at, _id)`, `(status, updated_at, created_at, _id)`, `(parent_id, status)`, plus `user_id` |
 | `moderation_logs` | Indexed by `(created_at, _id)`; audit trail for note CRUD, lecture publish/rollback, manual `approved`/`deleted` resolutions, and `auto_quarantined` events |
 | `notifications` | Indexed by `(user_id, created_at desc)` & `(user_id, read)`; user inbox for `reply`, `comment_status`, and `report_resolved` events |
-| `nonces` & `csrf_tokens` | Single-use login nonces (`300s` TTL) and session-bound CSRF tokens (`expires_at` TTL) |
+| `nonces` | Indexed by `nonce` (unique) & TTL on `expires_at`; single-use login nonces (`300s` TTL) |
+| `csrf_tokens` | Indexed by `token` (unique) & TTL on `expires_at`; session-bound synchronizer CSRF tokens |
 
 ### REST API Endpoints
 Protected routes accept the `access_token` `HttpOnly` cookie or `Authorization: Bearer <jwt>`. Mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) require the `x-csrf-token` header and matching `Origin`.
@@ -247,10 +249,7 @@ SST-Study-Platform/
 │   ├── readme/                  # Animated SVGs embedded in this README
 │   ├── lectures/                # HTML lecture authoring, deployment & content quality guides
 │   ├── DEPLOYMENT_GATES.md      # GitHub main branch ruleset & environment protection checklist
-│   ├── LEARNING_GUIDE.md        # 5-phase walkthrough for onboarding engineers
-│   ├── BACKEND_LINE_BY_LINE_GUIDE.md # Backend architecture walkthrough
-│   ├── AI_PROJECT_CONTEXT.md    # Extended architecture specification
-│   └── PROJECT_OVERVIEW.md      # Archived v1.0 snapshot
+│   └── PRODUCTION_READINESS_REPORT.md # Final engineering readiness assessment & test evidence
 ├── scripts/
 │   ├── lectures/                # Lecture CLI (validate, build, release, verify-published, worker-assets)
 │   ├── dev.js                   # Launches Uvicorn (:8000) & Vite (:5173) concurrently
@@ -260,9 +259,9 @@ SST-Study-Platform/
 │   ├── smoke_prod.py            # Read-only production HTTP smoke check script
 │   ├── set_role.py              # CLI to list users or set student / moderator / admin role
 │   └── clean_db.py              # Database cleanup helper preserving SPECIAL_EMAILS
-├── tests/                       # Unit/API Pytest specs (InMemory) + 16 MongoDB 7 + 4 Redis 7 integration tests
-├── web/                         # React 19 + TypeScript + Vite + Tailwind + KaTeX + Vitest + Playwright E2E
-├── .github/workflows/           # ci.yml (PR/push CI + ci-gate) & production-smoke.yml (deployment_status + dispatch)
+├── tests/                       # Unit/API Pytest specs (InMemory) + 18 MongoDB 7 + 4 Redis 7 integration tests
+├── web/                         # React 19 + TypeScript + Vite + Tailwind + self-hosted KaTeX + Vitest + Playwright E2E
+├── .github/workflows/           # SHA-pinned ci.yml, lecture-release.yml, production-smoke.yml & daily recover-pending-deletions.yml
 ├── pyproject.toml               # Ruff Python static analysis configuration
 ├── requirements-dev.txt         # Pinned development & CI Python dependencies
 ├── .env.example
@@ -324,7 +323,7 @@ npm run clean:db                                          # Clean test records w
 
 ## Automated Testing, CI & Deployment
 
-GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs Ruff lint + fixture schema checks, backend unit/API Pytest specs, **16** live MongoDB 7 integration tests, **4** live Redis 7 Lua & nonce integration tests, TypeScript checks, Vitest tests, **8** Playwright Chromium E2E tests, the Vite production build, and a synthetic lecture CLI roundtrip (`ci-gate`) on every push and pull request to `main`. A separate workflow ([`.github/workflows/production-smoke.yml`](.github/workflows/production-smoke.yml)) executes [`scripts/smoke_prod.py`](scripts/smoke_prod.py) on `Production` `deployment_status` success or manual `workflow_dispatch` for read-only live verification:
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs Ruff lint + fixture schema checks, backend unit/API Pytest specs, **18** live MongoDB 7 integration tests, **4** live Redis 7 Lua & nonce integration tests, TypeScript checks, Vitest tests, Playwright Chromium E2E tests, the Vite production build, and a synthetic lecture CLI roundtrip (`ci-gate`) on every push and pull request to `main`. Additional SHA-pinned workflows handle protected private lecture releases ([`.github/workflows/lecture-release.yml`](.github/workflows/lecture-release.yml)), read-only live verification ([`.github/workflows/production-smoke.yml`](.github/workflows/production-smoke.yml)), and daily pending-deletion recovery ([`.github/workflows/recover-pending-deletions.yml`](.github/workflows/recover-pending-deletions.yml)):
 
 ```bash
 # Backend unit & API tests (InMemoryStore by default)
@@ -348,13 +347,11 @@ SMOKE_BASE_URL="https://your-deployment.vercel.app" python scripts/smoke_prod.py
 For production on **Vercel** ([`vercel.json`](vercel.json)), configure all required production variables (`ENVIRONMENT=production`, `ALLOW_DEV_MOCK_LOGIN=false`, `COOKIE_SECURE=true`, HTTPS `APP_ORIGIN`, `JWT_*`, `MONGODB_URI`, `UPSTASH_REDIS_REST_*`, `GOOGLE_CLIENT_ID` / `VITE_GOOGLE_CLIENT_ID`, and moderation policy `OPENAI_MODERATION_ENABLED` / `MODERATION_UNAVAILABLE_POLICY`) in the Vercel Dashboard, run `python scripts/seed_db.py` (or `npm run bootstrap`) to apply database indexes and fixtures, and deploy from `main`.
 
 ### Further Reading
+- **Production Readiness Report:** [`docs/PRODUCTION_READINESS_REPORT.md`](docs/PRODUCTION_READINESS_REPORT.md)
 - **Backup & Disaster Recovery:** [`docs/BACKUP_AND_RECOVERY.md`](docs/BACKUP_AND_RECOVERY.md)
 - **Operational Troubleshooting:** [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)
 - **Security Audit Report:** [`docs/SECURITY_AUDIT_REPORT.md`](docs/SECURITY_AUDIT_REPORT.md)
-- **Onboarding Guide:** [`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md)
-- **Topological Backend Walkthrough (All 36 Python Files):** [`docs/BACKEND_LINE_BY_LINE_GUIDE.md`](docs/BACKEND_LINE_BY_LINE_GUIDE.md)
-- **Full Technical Specification:** [`docs/AI_PROJECT_CONTEXT.md`](docs/AI_PROJECT_CONTEXT.md)
-- **Archived v1.0 Snapshot:** [`docs/PROJECT_OVERVIEW.md`](docs/PROJECT_OVERVIEW.md)
+- **Deployment Gates:** [`docs/DEPLOYMENT_GATES.md`](docs/DEPLOYMENT_GATES.md)
 
 ---
 

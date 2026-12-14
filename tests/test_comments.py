@@ -847,10 +847,18 @@ def test_mongo_comment_report_quarantine_promotion_is_concurrency_safe():
 
     def _matches(doc, query):
         for k, v in query.items():
-            if k == "_id" and doc.get("_id") != v:
+            if k == "$or":
+                if not any(_matches(doc, sub) for sub in v):
+                    return False
+            elif k == "$and":
+                if not all(_matches(doc, sub) for sub in v):
+                    return False
+            elif k == "_id" and doc.get("_id") != v:
                 return False
-            elif k == "status" and isinstance(v, dict) and "$ne" in v:
-                if doc.get("status") == v["$ne"]:
+            elif k == "status" and isinstance(v, dict):
+                if "$ne" in v and doc.get("status") == v["$ne"]:
+                    return False
+                if "$in" in v and doc.get("status") not in v["$in"]:
                     return False
             elif k == "status" and not isinstance(v, dict):
                 if doc.get("status") != v:
@@ -1166,6 +1174,121 @@ def test_reply_creation_succeeds_even_if_notification_fails():
         assert any(c["id"] == reply_res.json()["id"] for c in listed)
     finally:
         app.dependency_overrides.pop(get_repositories, None)
+
+
+def test_moderation_resolve_cas_prevents_duplicates_and_preserves_child_replies():
+    """
+    Concurrent/repeat resolve_moderation returns 409 without duplicate audit logs or
+    notifications, skips notifying '[deleted]', and preserves active child replies.
+    """
+    from api.repositories import get_repositories
+
+    suffix = uuid.uuid4().hex[:6]
+    stu_client = TestClient(app)
+    s_csrf, s_user = _login(stu_client, f"cas_stu.{suffix}.25bcs401@sst.scaler.com")
+
+    rep_client = TestClient(app)
+    r_csrf, _ = _login(rep_client, f"cas_rep.{suffix}.25bcs402@sst.scaler.com")
+
+    mod_client = TestClient(app)
+    m_csrf, mod_id = _login(mod_client, f"cas_mod.{suffix}.25bcs403@sst.scaler.com")
+    in_memory_store.users[mod_id]["role"] = "moderator"
+
+    note_id = _new_test_note()
+
+    root_res = stu_client.post(
+        f"/api/notes/{note_id}/comments",
+        json={"content": "Reported parent with child reply"},
+        headers={"x-csrf-token": s_csrf},
+    )
+    assert root_res.status_code == 201
+    parent_id = root_res.json()["id"]
+
+    child_res = rep_client.post(
+        f"/api/notes/{note_id}/comments",
+        json={"content": "Legitimate child reply stays visible", "parent_id": parent_id},
+        headers={"x-csrf-token": r_csrf},
+    )
+    assert child_res.status_code == 201
+    child_id = child_res.json()["id"]
+
+    assert (
+        rep_client.post(
+            f"/api/comments/{parent_id}/report",
+            json={"reason": "Abuse"},
+            headers={"x-csrf-token": r_csrf},
+        ).status_code
+        == 200
+    )
+
+    # First approve succeeds (200); repeat approve conflicts (409) with 1 audit log
+    first_app = mod_client.post(
+        f"/api/moderation/queue/{parent_id}/resolve",
+        json={"action": "approve"},
+        headers={"x-csrf-token": m_csrf},
+    )
+    assert first_app.status_code == 200
+    second_app = mod_client.post(
+        f"/api/moderation/queue/{parent_id}/resolve",
+        json={"action": "approve"},
+        headers={"x-csrf-token": m_csrf},
+    )
+    assert second_app.status_code == 409
+
+    # Moderator deletes parent that has an active child reply -> redacts parent, preserves child
+    first_del = mod_client.post(
+        f"/api/moderation/queue/{parent_id}/resolve",
+        json={"action": "delete"},
+        headers={"x-csrf-token": m_csrf},
+    )
+    assert first_del.status_code == 200
+    second_del = mod_client.post(
+        f"/api/moderation/queue/{parent_id}/resolve",
+        json={"action": "delete"},
+        headers={"x-csrf-token": m_csrf},
+    )
+    assert second_del.status_code == 409
+
+    thread_items = stu_client.get(f"/api/notes/{note_id}/comments").json()["comments"]
+    by_id = {c["id"]: c for c in thread_items}
+    assert by_id[parent_id]["content"] == "[Deleted]"
+    assert child_id in by_id
+
+    # '[deleted]' author is never sent notifications when its reported comment is resolved
+    repos = get_repositories()
+    deleted_author_comment = repos.comments.create(
+        note_id=note_id,
+        user_id="[deleted]",
+        content="Orphan anonymized reported comment",
+        parent_id=None,
+        status="published",
+        moderation_reasons=[],
+    )
+    assert (
+        rep_client.post(
+            f"/api/comments/{deleted_author_comment['id']}/report",
+            json={"reason": "Spam"},
+            headers={"x-csrf-token": r_csrf},
+        ).status_code
+        == 200
+    )
+    assert (
+        mod_client.post(
+            f"/api/moderation/queue/{deleted_author_comment['id']}/resolve",
+            json={"action": "approve"},
+            headers={"x-csrf-token": m_csrf},
+        ).status_code
+        == 200
+    )
+    notif_items, _ = repos.notifications.list_for_user("[deleted]")
+    assert notif_items == []
+
+    logs = mod_client.get("/api/moderation/audit-log?limit=100").json()["logs"]
+    approved_logs = [entry for entry in logs if entry["comment_id"] == parent_id and entry["action"] == "approved"]
+    assert len(approved_logs) == 1
+    author_notifs, _ = repos.notifications.list_for_user(s_user)
+    author_status_notifs = [n for n in author_notifs if n.get("type") == "comment_status"]
+    assert len(author_status_notifs) == 2
 
 
 

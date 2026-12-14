@@ -13,6 +13,7 @@ Concurrency model:
 from concurrent.futures import ThreadPoolExecutor, wait
 import inspect
 import logging
+import threading
 import time
 from typing import Optional, Tuple
 from fastapi import HTTPException, Request, status
@@ -31,7 +32,28 @@ from api.schemas.note import extract_term_number
 
 logger = logging.getLogger("api.core.dependencies")
 
-_DB_READ_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="db-read")
+_DB_READ_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_DB_READ_EXECUTOR_LOCK = threading.Lock()
+
+
+def _get_db_read_executor() -> ThreadPoolExecutor:
+    """Lazily initializes the shared DB read executor (recreated cleanly after shutdown)."""
+    global _DB_READ_EXECUTOR
+    if _DB_READ_EXECUTOR is not None:
+        return _DB_READ_EXECUTOR
+    with _DB_READ_EXECUTOR_LOCK:
+        if _DB_READ_EXECUTOR is None:
+            _DB_READ_EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="db-read")
+        return _DB_READ_EXECUTOR
+
+
+def shutdown_db_read_executor() -> None:
+    """Shuts down the shared DB read executor cleanly during application shutdown."""
+    global _DB_READ_EXECUTOR
+    with _DB_READ_EXECUTOR_LOCK:
+        if _DB_READ_EXECUTOR is not None:
+            _DB_READ_EXECUTOR.shutdown(wait=True, cancel_futures=False)
+            _DB_READ_EXECUTOR = None
 
 
 def _timed_call(timer: Optional[RequestTimer], metric: str, fn, *args):
@@ -256,10 +278,11 @@ def authenticate_and_require_note_access(
         sub = claims.get("sub")
 
     db_start = time.perf_counter()
-    user_fut = _DB_READ_EXECUTOR.submit(
+    executor = _get_db_read_executor()
+    user_fut = executor.submit(
         _timed_call, timer, "db_user", repos.users.get_by_sub, sub
     )
-    note_fut = _DB_READ_EXECUTOR.submit(
+    note_fut = executor.submit(
         _timed_call, timer, "db_note", loader, clean_id
     )
     try:
@@ -290,4 +313,5 @@ __all__ = [
     "get_user_max_allowed_term",
     "require_note_access",
     "authenticate_and_require_note_access",
+    "shutdown_db_read_executor",
 ]

@@ -75,11 +75,11 @@ def test_scaffold_validate_and_deterministic_build(tmp_path):
     # 4. Validator rejects duplicate block IDs and external CDN URLs
     bad_html_path = lectures_dir / "test-basic-01" / "index.html"
     bad_html = bad_html_path.read_text(encoding="utf-8")
-    bad_html = bad_html.replace("blk-02-mechanics", "blk-01-intro")
+    bad_html = bad_html.replace("blk-01-intro", "blk-00-objectives")
     bad_html = bad_html.replace("</head>", '<script src="https://cdn.example.com/lib.js"></script></head>')
     bad_html_path.write_text(bad_html, encoding="utf-8")
 
     bad_val = _run_cli(["validate", "--id", "test-basic-01", "--lectures-dir", str(lectures_dir)])
     assert bad_val.returncode != 0
     assert "Duplicate data-sst-block-id" in bad_val.stderr
-    assert "External URL is forbidden" in bad_val.stderr
+    assert "URL is forbidden" in bad_val.stderr

@@ -73,6 +73,8 @@ export const StudioSectionsEditor: React.FC<StudioSectionsEditorProps> = ({
         <div className="space-y-4 pt-1">
           <div className="flex items-center justify-between gap-2">
             <input
+              id="studio-section-heading"
+              aria-label="Section Heading"
               type="text"
               value={activeSection.heading}
               onChange={(e) => updateActiveSection({ heading: e.target.value })}
@@ -108,7 +110,10 @@ export const StudioSectionsEditor: React.FC<StudioSectionsEditorProps> = ({
 
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+              <label
+                htmlFor="studio-section-body"
+                className="text-xs font-medium text-zinc-700 dark:text-zinc-300"
+              >
                 Body (Markdown, Tables, Code & LaTeX Math)
               </label>
               <span className="text-[11px] text-zinc-500 font-mono">
@@ -116,6 +121,7 @@ export const StudioSectionsEditor: React.FC<StudioSectionsEditorProps> = ({
               </span>
             </div>
             <textarea
+              id="studio-section-body"
               rows={12}
               value={activeSection.body}
               onChange={(e) => updateActiveSection({ body: e.target.value })}
@@ -125,10 +131,14 @@ export const StudioSectionsEditor: React.FC<StudioSectionsEditorProps> = ({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+            <label
+              htmlFor="studio-section-citations"
+              className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+            >
               Citations / References (One per line)
             </label>
             <textarea
+              id="studio-section-citations"
               rows={2}
               value={activeSection.citations.join('\n')}
               onChange={(e) =>

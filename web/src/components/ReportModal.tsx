@@ -1,7 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Flag, X, Loader2, AlertCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, ApiError } from '../services/apiClient';
+import { useDialogFocusTrap } from '@/shared/hooks/useDialogFocusTrap';
 
 interface ReportModalProps {
   isOpen: boolean;
@@ -28,6 +29,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({
   const [selectedReason, setSelectedReason] = useState<ReportReason>('Spam');
   const [details, setDetails] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -37,15 +39,12 @@ export const ReportModal: React.FC<ReportModalProps> = ({
     }
   }, [isOpen]);
 
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isOpen && !submitting) {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, submitting, onClose]);
+  useDialogFocusTrap({
+    isOpen,
+    onClose,
+    disabled: submitting,
+    containerRef: dialogRef,
+  });
 
   if (!isOpen) return null;
 
@@ -87,7 +86,10 @@ export const ReportModal: React.FC<ReportModalProps> = ({
         }
       }}
     >
-      <div className="relative w-full max-w-md overflow-hidden rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#09090b] shadow-2xl text-zinc-800 dark:text-zinc-200 p-6 animate-in zoom-in-95 duration-150">
+      <div
+        ref={dialogRef}
+        className="relative w-full max-w-md overflow-hidden rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#09090b] shadow-2xl text-zinc-800 dark:text-zinc-200 p-6 animate-in zoom-in-95 duration-150"
+      >
         {/* Header */}
         <div className="flex items-start justify-between gap-3 mb-5">
           <div className="flex items-center gap-2.5">

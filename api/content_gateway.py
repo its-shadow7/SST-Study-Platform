@@ -9,18 +9,60 @@ from __future__ import annotations
 
 import mimetypes
 import re
+import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 
 from api.core.config import settings
-from api.core.content_capability import verify_content_capability
+from api.core.content_capability import verify_content_capability_with_details
 from api.storage import StorageSecurityError, get_content_storage, sanitize_storage_key
 
 content_app = FastAPI(title="SST Study Platform — Isolated Content Gateway")
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _FORBIDDEN_SEGMENT_NAMES = {"_headers", "_redirects", "_worker.js", ".assetsignore"}
+
+
+def _canonical_origin(raw_origin: str, label: str) -> str:
+    parsed = urlparse((raw_origin or "").strip())
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.netloc
+        or any(ch.isspace() or ch in ";," for ch in raw_origin)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Invalid {label} configuration.",
+        )
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _gateway_base_headers() -> dict[str, str]:
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+    }
+    if settings.is_production:
+        headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return headers
+
+
+@content_app.exception_handler(HTTPException)
+async def gateway_http_exception_handler(_request: Request, exc: HTTPException):
+    headers = {
+        **_gateway_base_headers(),
+        "Cache-Control": "no-store",
+    }
+    if exc.headers:
+        headers.update(exc.headers)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail},
+        headers=headers,
+    )
 
 
 def _guess_media_type(asset_path: str) -> str:
@@ -54,6 +96,7 @@ def preflight_lecture_asset(
     return Response(
         status_code=status.HTTP_204_NO_CONTENT,
         headers={
+            **_gateway_base_headers(),
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
             "Access-Control-Allow-Headers": "Content-Type",
@@ -62,7 +105,10 @@ def preflight_lecture_asset(
     )
 
 
-@content_app.get("/c/{token}/lectures/{note_id}/versions/{version}/{asset_path:path}")
+@content_app.api_route(
+    "/c/{token}/lectures/{note_id}/versions/{version}/{asset_path:path}",
+    methods=["GET", "HEAD"],
+)
 def serve_lecture_asset(
     token: str,
     note_id: str,
@@ -71,7 +117,10 @@ def serve_lecture_asset(
     request: Request,
 ):
     clean_id = note_id.lower().strip()
-    if not verify_content_capability(token, expected_note_id=clean_id, expected_version=version):
+    valid, cap_exp = verify_content_capability_with_details(
+        token, expected_note_id=clean_id, expected_version=version
+    )
+    if not valid:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid, expired, or scope-mismatched content capability.",
@@ -94,9 +143,9 @@ def serve_lecture_asset(
     if content is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found.")
 
-    origin = str(request.base_url).rstrip("/")
-    prefix_url = f"{origin}/c/{token}/lectures/{clean_id}/versions/{version}/"
-    app_origin = (settings.APP_ORIGIN or "http://localhost:5173").rstrip("/")
+    content_origin = _canonical_origin(settings.CONTENT_ORIGIN or "http://127.0.0.1:8001", "CONTENT_ORIGIN")
+    app_origin = _canonical_origin(settings.APP_ORIGIN or "http://localhost:5173", "APP_ORIGIN")
+    prefix_url = f"{content_origin}/c/{token}/lectures/{clean_id}/versions/{version}/"
     csp = (
         f"default-src {prefix_url}; "
         f"script-src {prefix_url}; "
@@ -109,16 +158,19 @@ def serve_lecture_asset(
         f"form-action 'none'; "
         f"frame-ancestors {app_origin};"
     )
+    remaining_ttl = max(0, (cap_exp or 0) - int(time.time()))
+    cache_max_age = min(300, remaining_ttl)
+    headers = {
+        **_gateway_base_headers(),
+        "Access-Control-Allow-Origin": "*",
+        "Cross-Origin-Resource-Policy": "cross-origin",
+        "Cache-Control": f"private, max-age={cache_max_age}",
+        "Content-Security-Policy": csp,
+        "Content-Length": str(len(content)),
+    }
 
     return Response(
-        content=content,
+        content=b"" if request.method == "HEAD" else content,
         media_type=_guess_media_type(rel_asset),
-        headers={
-            "Access-Control-Allow-Origin": "*",
-            "Cross-Origin-Resource-Policy": "cross-origin",
-            "Cache-Control": "private, max-age=300",
-            "X-Content-Type-Options": "nosniff",
-            "Referrer-Policy": "no-referrer",
-            "Content-Security-Policy": csp,
-        },
+        headers=headers,
     )

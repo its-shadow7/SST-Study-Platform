@@ -64,6 +64,7 @@ def _author_lookup_stages() -> List[dict]:
                 "status": {"$ifNull": ["$status", "published"]},
                 "moderation_reasons": {"$ifNull": ["$moderation_reasons", []]},
                 "reported_by": {"$ifNull": ["$reported_by", []]},
+                "report_history": {"$ifNull": ["$report_history", []]},
                 "created_at": 1,
                 "updated_at": 1,
                 "username": "$author.username",

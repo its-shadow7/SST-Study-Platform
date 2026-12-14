@@ -1791,6 +1791,94 @@ def test_mongo_refresh_grace_multihop_replay_and_notification_batch(mongo_db):
     assert {i["title"] for i in items} == {"Batch A", "Batch B"}
 
 
+def test_mongo_refresh_token_family_quiz_revision_and_encrypted_backup_restore(mongo_db, tmp_path):
+    """
+    Live MongoDB 7 integration verification for Track A:
+    - P1.1 durable refresh-token family (>20 hops, concurrent grace, 1-hop grace, replay detection, purge, delete_cascade).
+    - Quiz attempt monotonic revision & 409 optimistic concurrency conflict.
+    - Encrypted bson_extended_json_enc_v2 backup, staged atomic renameCollection restore, and reconciliation.
+    """
+    import base64
+    from scripts.backup_restore import backup_database, restore_database
+
+    repos = build_mongo_repositories(mongo_db)
+    now = datetime.now(timezone.utc)
+    prefix = f"p1_int_{uuid.uuid4().hex[:6]}"
+    batch = {"batch_year": 2025, "year_of_study": 2, "max_allowed_term": 8}
+
+    u = repos.users.upsert_on_login(
+        sub=f"{prefix}_sub",
+        email=f"{prefix}.25bcs10@sst.scaler.com",
+        display_name="Mongo P11 User",
+        avatar_url=None,
+        batch_info=batch,
+        is_special=False,
+    )
+    uid = u["user_id"]
+
+    # 1. >20 rotations + concurrent grace + ancestor replay detection against real MongoDB 7 transactions
+    repos.users.create_session(uid, f"{prefix}_t0", now + timedelta(days=7))
+    cur = f"{prefix}_t0"
+    for i in range(1, 23):
+        nxt = f"{prefix}_t{i}"
+        out, doc = repos.users.consume_refresh_session(cur, nxt, now + timedelta(days=7), grace_seconds=10)
+        assert out == "rotated" and doc["rotation_count"] == i
+        cur = nxt
+
+    barrier = threading.Barrier(2)
+
+    def _conc(idx: int):
+        barrier.wait()
+        return repos.users.consume_refresh_session(cur, f"{prefix}_conc_{idx}", now + timedelta(days=7), grace_seconds=10)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        c_res = list(pool.map(_conc, [1, 2]))
+    assert sorted(r[0] for r in c_res) == ["grace", "rotated"]
+    winner = next(r[1]["refresh_token_hash"] for r in c_res if r[0] == "rotated")
+
+    # Oldest ancestor t0 (>20 hops ago) triggers replay detection and revokes winner
+    assert repos.users.consume_refresh_session(f"{prefix}_t0", "evil", now + timedelta(days=7)) == ("reused", None)
+    assert repos.users.get_active_session(winner) is None
+
+    # 2. Quiz revision CAS
+    saved1 = repos.quizzes.save_attempt(uid, "int-quiz-note", {"score": 1}, expected_revision=0)
+    assert saved1["revision"] == 1
+    saved2 = repos.quizzes.save_attempt(uid, "int-quiz-note", {"score": 2}, expected_revision=1)
+    assert saved2["revision"] == 2
+    with pytest.raises(RuntimeError, match="revision conflict"):
+        repos.quizzes.save_attempt(uid, "int-quiz-note", {"score": 3}, expected_revision=1)
+
+    # 3. Encrypted v2 backup + staged atomic renameCollection restore into isolated db
+    enc_key = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode("ascii")
+    bkp_dir = tmp_path / "mongo_enc_bkp"
+    backup_database(
+        mongo_db,
+        bkp_dir,
+        collections=[Collections.USERS, Collections.QUIZ_ATTEMPTS],
+        encryption_key=enc_key,
+    )
+    restore_db_name = f"sst_ci_restore_{uuid.uuid4().hex[:8]}"
+    restore_db = mongo_db.client[restore_db_name]
+    try:
+        res = restore_database(
+            restore_db,
+            bkp_dir,
+            confirm=True,
+            expected_db_name=restore_db_name,
+            encryption_key=enc_key,
+        )
+        assert res["staged_atomic"] is True
+        assert res["restored"][Collections.USERS] >= 1
+        assert res["restored"][Collections.QUIZ_ATTEMPTS] >= 1
+    finally:
+        mongo_db.client.drop_database(restore_db_name)
+
+    # 4. delete_cascade cleans sessions & refresh_token_history
+    repos.users.delete_cascade(uid, u.get("_id"))
+    assert mongo_db[Collections.SESSIONS].count_documents({"user_id": uid}) == 0
+    assert mongo_db[Collections.REFRESH_TOKEN_HISTORY].count_documents({"user_id": uid}) == 0
+
+
 
 
 

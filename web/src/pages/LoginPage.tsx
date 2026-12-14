@@ -1,18 +1,39 @@
 import React from 'react';
-import { Navigate, useNavigate } from 'react-router-dom';
+import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
 import { GoogleSignInButton } from '@/components/GoogleSignInButton';
 import { useCurriculumConfig } from '@/services/curriculumService';
-import { ShieldCheck, Sparkles, GraduationCap } from 'lucide-react';
+import { ShieldCheck, Sparkles } from 'lucide-react';
+
+export function getSafeRedirectTarget(state: unknown): string {
+  if (!state || typeof state !== 'object') return '/terms';
+  const from = (state as { from?: unknown }).from;
+  if (!from || typeof from !== 'object') return '/terms';
+  const loc = from as { pathname?: unknown; search?: unknown; hash?: unknown };
+  const pathname = typeof loc.pathname === 'string' ? loc.pathname : '';
+  const search = typeof loc.search === 'string' ? loc.search : '';
+  const hash = typeof loc.hash === 'string' ? loc.hash : '';
+  if (!pathname.startsWith('/') || pathname.startsWith('//') || pathname === '/login') {
+    return '/terms';
+  }
+  const candidate = `${pathname}${search}${hash}`;
+  if (candidate.startsWith('//')) {
+    return '/terms';
+  }
+  return candidate;
+}
 
 export const LoginPage: React.FC = () => {
   const { user, loading, loginDevMock, error } = useAuth();
-  const { allowed_domain } = useCurriculumConfig();
+  const { allowed_domain, allow_dev_mock_login } = useCurriculumConfig();
+  const location = useLocation();
   const navigate = useNavigate();
+  const redirectTo = getSafeRedirectTarget(location.state);
+  const showDevMockLogin = Boolean(import.meta.env.DEV && allow_dev_mock_login);
 
-  // If already authenticated, redirect to curriculum hub
+  // If already authenticated, redirect to deep-link origin or curriculum hub
   if (!loading && user) {
-    return <Navigate to="/terms" replace />;
+    return <Navigate to={redirectTo} replace />;
   }
 
   return (
@@ -52,39 +73,46 @@ export const LoginPage: React.FC = () => {
             <GoogleSignInButton theme="outline" size="large" />
           </div>
 
-          {/* Dev mock login button for testing */}
-          <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.08] flex flex-col items-center gap-2">
-            <span className="text-[11px] text-zinc-500 dark:text-zinc-400 uppercase tracking-wider font-semibold">
-              Development Access
-            </span>
-            <div className="flex items-center gap-2">
-              <button
-                onClick={() => {
-                  loginDevMock(`student@${allowed_domain}`)
-                    .then(() => navigate('/terms'))
-                    .catch((e) => console.error('Dev bypass error:', e));
-                }}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-white/10 bg-zinc-100 hover:bg-zinc-200 dark:bg-white/5 dark:hover:bg-white/10 text-xs text-zinc-700 dark:text-zinc-300 transition-colors"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                <span>Student Bypass</span>
-              </button>
-              <button
-                onClick={() => {
-                  loginDevMock(`admin@${allowed_domain}`)
-                    .then(() => navigate('/terms'))
-                    .catch((e) => console.error('Dev bypass error:', e));
-                }}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-500/30 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-500/10 dark:hover:bg-indigo-500/20 text-xs text-indigo-700 dark:text-indigo-300 transition-colors"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-                <span>Admin Bypass</span>
-              </button>
+          {/* Dev mock login buttons gated strictly by DEV + server flag */}
+          {showDevMockLogin && (
+            <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.08] flex flex-col items-center gap-2">
+              <span className="text-[11px] text-zinc-500 dark:text-zinc-400 uppercase tracking-wider font-semibold">
+                Development Access
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    loginDevMock(`student@${allowed_domain}`)
+                      .then(() => navigate(redirectTo, { replace: true }))
+                      .catch((e) => console.error('Dev bypass error:', e));
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-white/10 bg-zinc-100 hover:bg-zinc-200 dark:bg-white/5 dark:hover:bg-white/10 text-xs text-zinc-700 dark:text-zinc-300 transition-colors"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Student Bypass</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    loginDevMock(`admin@${allowed_domain}`)
+                      .then(() => navigate(redirectTo, { replace: true }))
+                      .catch((e) => console.error('Dev bypass error:', e));
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-500/30 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-500/10 dark:hover:bg-indigo-500/20 text-xs text-indigo-700 dark:text-indigo-300 transition-colors"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                  <span>Admin Bypass</span>
+                </button>
+              </div>
             </div>
-          </div>
+          )}
 
           {error && (
-            <div className="p-3 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs">
+            <div
+              role="alert"
+              className="p-3 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-400 text-xs"
+            >
               {error}
             </div>
           )}

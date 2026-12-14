@@ -4,6 +4,7 @@
 class Collections:
     USERS = "users"
     SESSIONS = "sessions"
+    REFRESH_TOKEN_HISTORY = "refresh_token_history"
     BOOKMARKS = "bookmarks"
     COMMENTS = "comments"
     ANNOTATIONS = "annotations"

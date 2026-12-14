@@ -77,6 +77,8 @@ flowchart LR
    - `CONTENT_CAPABILITY_TTL_SECONDS=900`
 
    > **No `LECTURE_S3_*` variables are required.** Production startup (`validate_production_invariants()`) fails closed if `LECTURE_STORAGE_BACKEND=local`, if `CONTENT_CAPABILITY_SECRET` is under 32 characters, or if `CONTENT_ORIGIN` is not a separate `https://` origin from `APP_ORIGIN`.
+   >
+   > **Custom Worker Domain CSP Reminder:** `vercel.json` allows `https://*.workers.dev` in `Content-Security-Policy` `frame-src`. If `CONTENT_ORIGIN` uses a custom domain/subdomain, add that exact `https://` origin to `frame-src` in `vercel.json` before deploying.
 
 ---
 
@@ -129,13 +131,13 @@ flowchart LR
 
 1. **Authorization on every request (`run_worker_first = true`):**
    `wrangler.toml` sets `run_worker_first = true`, `html_handling = "none"`, and `not_found_handling = "none"`. Every request — including direct `/lectures/...` asset URLs — executes [`content-gateway.js`](../../infra/cloudflare-worker/content-gateway.js) first.
-2. **Validation before `env.ASSETS.fetch`:**
-   The Worker parses `/c/{token}/lectures/{note_id}/versions/{version}/{asset_path}`, rejects unsafe/traversal segments (`%`, `\`, `..`, `_headers`, `_redirects`, `_worker.js`, `.assetsignore`), fails closed (`500`) if `CONTENT_CAPABILITY_SECRET` is missing or `< 32` chars, and verifies the HMAC-SHA256 signature, expiry (`exp >= now`), `note_id`, and `version` before calling `env.ASSETS.fetch`.
-3. **No asset-cache bypass:**
-   The Worker never uses the Cloudflare Cache API and emits `Cache-Control: private, max-age=300` on every response, so a cached asset hit can never bypass capability validation.
+2. **Strict validation before `env.ASSETS.fetch`:**
+   The Worker parses `/c/{token}/lectures/{note_id}/versions/{version}/{asset_path}`, rejects unsafe/traversal segments (`%`, `\`, `..`, `_headers`, `_redirects`, `_worker.js`, `.assetsignore`), validates `APP_ORIGIN` with `new URL(...)`, fails closed (`500`) if `CONTENT_CAPABILITY_SECRET` is `< 32` chars or `APP_ORIGIN` is invalid, and enforces strict payload types in `verifyCapabilityWithDetails` (`typeof payload.n === 'string'`, `Number.isInteger(payload.v)`, `typeof payload.exp === 'number' && Number.isFinite(payload.exp)`, `exp >= nowSec`) before calling `env.ASSETS.fetch`. On `HEAD` requests, `assetResponse.body?.cancel()` is called cleanly.
+3. **No asset-cache bypass & error hardening:**
+   The Worker never uses the Cloudflare Cache API and caps `Cache-Control` on `200` responses to `private, max-age=${Math.max(0, Math.min(300, exp - nowSec))}`. All error responses (`403`, `404`, `405`, `500`) emit `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer` (plus `Allow: GET, HEAD, OPTIONS` on `405`).
 4. **Browser isolation & Lecture Bridge:**
    - Responses include `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: cross-origin`, `Access-Control-Allow-Origin: *` (required for `<iframe sandbox="allow-scripts">` opaque `null` origin without cookies/credentials), and prefix-scoped `Content-Security-Policy` with `connect-src 'none'` and `frame-ancestors {APP_ORIGIN}`.
-   - The Reader's `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer">` and `@sst/lecture-bridge` `MessageChannel` protocol remain unchanged.
+   - The Reader's `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer">` (`IsolatedLectureFrame`) chunks highlight restores into `<= 24 KB` batches, surfaces a 15-second ready-timeout / expired-session recovery banner (**Reload Session**), and uses the validated `@sst/lecture-bridge` `MessageChannel` protocol.
 5. **Verification:**
    - Contract suite: `tests/test_worker_static_assets_gateway.py` (HTML, JS, CSS, SVG, PNG, WOFF2, JSON, `manifest.json`; direct URLs, tampered, expired, wrong-note, wrong-version, wrong-secret, traversal).
    - Live `workerd` probe: `infra/cloudflare-worker/test/live_probe.py` against `wrangler dev`.
@@ -154,7 +156,7 @@ flowchart LR
 
 ## 9. Optional Future Provider: S3 / R2
 
-The S3-compatible adapter (`api/storage/s3.py`) remains available if you ever outgrow Workers Static Assets limits. To switch later, set `LECTURE_STORAGE_BACKEND=s3` along with `LECTURE_S3_ENDPOINT`, `LECTURE_S3_BUCKET`, `LECTURE_S3_ACCESS_KEY_ID`, and `LECTURE_S3_SECRET_ACCESS_KEY`.
+The hardened S3-compatible adapter (`api/storage/s3.py`) remains available if you ever outgrow Workers Static Assets limits. `S3CompatibleStorage` signs path-style AWS SigV4 requests via a pooled `requests.Session` (`pool_connections=10`, `pool_maxsize=20`, `Retry(total=3, backoff_factor=0.2)` on `GET`/`HEAD`/`PUT`), split connect/read timeouts, `allow_redirects=False`, and `ListObjectsV2` continuation-token cycle protection. To switch later, set `LECTURE_STORAGE_BACKEND=s3` along with `LECTURE_S3_ENDPOINT`, `LECTURE_S3_BUCKET`, `LECTURE_S3_ACCESS_KEY_ID`, and `LECTURE_S3_SECRET_ACCESS_KEY`.
 
 ---
 
@@ -171,15 +173,15 @@ For automated, auditable production releases from a private lecture content repo
 
 ### Required `production` Environment Secrets
 - `PRIVATE_LECTURES_REPO` (`owner/repo` holding `lectures/` and `published/`)
-- `PRIVATE_LECTURES_TOKEN` (fine-grained read token for `PRIVATE_LECTURES_REPO`)
+- `PRIVATE_LECTURES_WRITE_TOKEN` (preferred fine-grained read/write token scoped to `PRIVATE_LECTURES_REPO`; falls back to `PRIVATE_LECTURES_TOKEN`)
 - `CLOUDFLARE_API_TOKEN` & `CLOUDFLARE_ACCOUNT_ID`
 - `MONGODB_URI` (and optional `MONGODB_DB_NAME`, default `sst_study`)
 - `CONTENT_ORIGIN` & `CONTENT_CAPABILITY_SECRET`
-- `SMOKE_BASE_URL` & `SMOKE_BEARER_TOKEN` (required for post-release `--require-auth` smoke check)
+- `SMOKE_BASE_URL` & `SMOKE_CLIENT_SECRET` (preferred short-lived token exchange, or `SMOKE_BEARER_TOKEN` for post-release `--require-auth` smoke check)
 
 ### Pipeline & Rollback
 1. Fails closed if `lecture_id` is malformed or any required secret is missing.
-2. Checks out the private content repo into `.private-content` (symlinked into gitignored `content/lectures` and `content/published`).
-3. Runs `validate` → `build` → `release` → `verify-published` → `worker-assets --min-lectures 1` and uploads `release-provenance.json` (source revision, bundle checksums, timestamp, publisher) as a workflow artifact.
-4. Deploys the Cloudflare Worker (`wrangler deploy`), activates the version in MongoDB via `scripts/publish_lecture.py` (with live Worker manifest checksum verification), and runs `python scripts/smoke_prod.py --require-auth`.
+2. Checks out the private content repo into `.private-content` (symlinked into gitignored `content/lectures` and `content/published`, with credentials purged from git config).
+3. Runs `validate` → `build` → `release` → `verify-published` → `worker-assets --min-lectures 1` and writes release provenance (`release-record.json`, including dry-run index fallback via `$RUNNER_TEMP/dry-run-published-index.json` when `dry_run=true`).
+4. Deploys the Cloudflare Worker (`wrangler deploy`), activates the version in MongoDB via `scripts/publish_lecture.py` (with live Worker manifest checksum verification), and runs `python scripts/smoke_prod.py --require-auth` (with automatic CAS compensating rollback on failure).
 5. To roll back a release without redeploying, use **Note Studio → Version Manager**, `POST /api/notes/{note_id}/versions/{version}/rollback`, or re-run `lecture-release.yml` with the desired `version` input.

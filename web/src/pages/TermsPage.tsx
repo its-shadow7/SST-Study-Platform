@@ -190,20 +190,9 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               {yearTerms.map((term) => {
                 const isLocked = term.isLocked;
-                return (
-                  <Card
-                    key={term.id}
-                    interactive={!isLocked}
-                    onClick={() => handleSelectTerm(term)}
-                    className={`flex flex-col justify-between min-h-[175px] ${
-                      isLocked
-                        ? 'opacity-55 cursor-not-allowed'
-                        : term.isActiveTerm
-                          ? 'border-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/30 cursor-pointer'
-                          : 'cursor-pointer'
-                    }`}
-                  >
-                    <div className="space-y-2.5">
+                const cardBody = (
+                  <>
+                    <div className="space-y-2.5 w-full">
                       <div className="flex items-center justify-between gap-2">
                         <Badge tone={term.isActiveTerm ? 'accent' : 'neutral'}>
                           Y{term.yearNumber} · T{term.termInYear}
@@ -222,9 +211,9 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
                         )}
                       </div>
 
-                      <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                      <span className="block text-base font-semibold text-[var(--text-primary)]">
                         {term.name}
-                      </h3>
+                      </span>
 
                       <div className="flex flex-wrap gap-1">
                         {isLocked ? (
@@ -246,7 +235,7 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
                       </div>
                     </div>
 
-                    <div className="pt-3 mt-4 border-t border-[var(--border-subtle)] flex items-center justify-between text-xs text-[var(--text-secondary)]">
+                    <div className="pt-3 mt-4 border-t border-[var(--border-subtle)] flex items-center justify-between text-xs text-[var(--text-secondary)] w-full">
                       <span>
                         {isLocked
                           ? 'Restricted'
@@ -256,7 +245,34 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
                       </span>
                       {!isLocked && <ArrowRight className="w-3.5 h-3.5" />}
                     </div>
-                  </Card>
+                  </>
+                );
+
+                if (isLocked) {
+                  return (
+                    <Card
+                      key={term.id}
+                      onClick={() => handleSelectTerm(term)}
+                      className="flex flex-col justify-between min-h-[175px] opacity-55 cursor-not-allowed"
+                    >
+                      {cardBody}
+                    </Card>
+                  );
+                }
+
+                return (
+                  <button
+                    key={term.id}
+                    type="button"
+                    onClick={() => handleSelectTerm(term)}
+                    className={`rounded-lg border bg-[var(--bg-surface)] p-4 sm:p-5 flex flex-col justify-between min-h-[175px] text-left w-full transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg-canvas)] ${
+                      term.isActiveTerm
+                        ? 'border-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/30'
+                        : 'border-[var(--border-subtle)]'
+                    }`}
+                  >
+                    {cardBody}
+                  </button>
                 );
               })}
             </div>

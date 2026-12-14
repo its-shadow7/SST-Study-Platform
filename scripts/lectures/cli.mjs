@@ -366,7 +366,8 @@ async function cmdNew(opts) {
 function cmdValidate(opts) {
   const id = requireLectureId(opts);
   const lectureDir = path.join(getLecturesDir(opts), id);
-  const res = validateLectureDir(lectureDir, id);
+  const strictQuality = Boolean(opts['strict-quality']);
+  const res = validateLectureDir(lectureDir, id, { strictQuality });
 
   for (const warn of res.warnings) {
     console.warn(`[WARN] ${warn}`);
@@ -385,7 +386,11 @@ function cmdValidate(opts) {
 async function cmdBuild(opts) {
   const id = requireLectureId(opts);
   const lectureDir = path.join(getLecturesDir(opts), id);
-  const validation = validateLectureDir(lectureDir, id);
+  const strictQuality = Boolean(opts['strict-quality']);
+  const validation = validateLectureDir(lectureDir, id, { strictQuality });
+  for (const warn of validation.warnings) {
+    console.warn(`[WARN] ${warn}`);
+  }
   if (!validation.ok) {
     for (const err of validation.errors) {
       console.error(`[ERROR] ${err}`);

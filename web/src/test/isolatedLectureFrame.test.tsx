@@ -1,7 +1,11 @@
-import React from 'react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
-import { IsolatedLectureFrame } from '@/features/lecture-bridge/IsolatedLectureFrame';
+import React, { useRef } from 'react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, waitFor, fireEvent, act } from '@testing-library/react';
+import {
+  IsolatedLectureFrame,
+  IsolatedLectureFrameHandle,
+} from '@/features/lecture-bridge/IsolatedLectureFrame';
+import { BRIDGE_PROTOCOL_VERSION } from '@sst/lecture-bridge';
 import { api } from '@/services/apiClient';
 
 vi.mock('@/context/ThemeContext', () => ({
@@ -16,6 +20,10 @@ vi.mock('@/context/ThemeContext', () => ({
 describe('IsolatedLectureFrame Sandbox & Bridge Security', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('renders iframe with strict sandbox="allow-scripts" and no-referrer policy', async () => {
@@ -91,5 +99,115 @@ describe('IsolatedLectureFrame Sandbox & Bridge Security', () => {
 
     await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(2));
     expect(await screen.findByTitle('Shortest Path Routing')).toBeTruthy();
+  });
+
+  it('queues jumpToAnnotation until highlights_restored completes, scrolls parent on scroll_request, and detects foreground expiry', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.spyOn(api, 'post').mockResolvedValue({
+      note_id: 'cn-t5-l06',
+      version: 1,
+      entry_url: 'http://127.0.0.1:8001/c/tok/lectures/cn-t5-l06/versions/1/index.html',
+      expires_at: new Date(Date.now() + 8_000).toISOString(),
+      bridge_protocol_version: 1,
+      content_checksum: 'abc123',
+    });
+    const scrollSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+
+    let handle: IsolatedLectureFrameHandle | null = null;
+    const Host: React.FC = () => {
+      const ref = useRef<IsolatedLectureFrameHandle | null>(null);
+      return (
+        <IsolatedLectureFrame
+          ref={(el) => {
+            ref.current = el;
+            handle = el;
+          }}
+          noteId="cn-t5-l06"
+          title="Jump Queue Frame"
+        />
+      );
+    };
+
+    render(<Host />);
+    const iframe = await screen.findByTitle('Jump Queue Frame');
+
+    // Queued BEFORE sst:bridge:ready
+    act(() => {
+      handle!.restoreHighlights([
+        {
+          annotationId: 'ann-deep-link',
+          sectionId: 'sec-1',
+          blockId: 'blk-1',
+          selectedText: 'deep link text',
+          prefix: '',
+          suffix: '',
+          startOffset: 0,
+          endOffset: 14,
+          color: 'yellow',
+        },
+      ]);
+      handle!.jumpToAnnotation('ann-deep-link');
+    });
+
+    const sentMsgs: any[] = [];
+    let port: MessagePort | null = null;
+    const fakeWin = {
+      postMessage: (_msg: any, _origin: string, transfer?: Transferable[]) => {
+        if (transfer && transfer[0]) {
+          port = transfer[0] as MessagePort;
+          port.onmessage = (ev) => sentMsgs.push(ev.data);
+          port.start();
+        }
+      },
+    } as unknown as Window;
+    Object.defineProperty(iframe, 'contentWindow', { value: fakeWin, configurable: true });
+
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeWin,
+          data: { type: 'sst:bridge:ready', protocolVersion: BRIDGE_PROTOCOL_VERSION },
+        })
+      );
+    });
+
+    await waitFor(() =>
+      expect(sentMsgs.some((m) => m.type === 'sst:bridge:restore_highlights')).toBe(true)
+    );
+    // jump_annotation must wait until highlights_restored arrives
+    expect(sentMsgs.some((m) => m.type === 'sst:bridge:jump_annotation')).toBe(false);
+
+    await act(async () => {
+      port!.postMessage({
+        type: 'sst:bridge:highlights_restored',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        anchoredIds: ['ann-deep-link'],
+        detachedIds: [],
+      });
+    });
+
+    await waitFor(() =>
+      expect(sentMsgs.some((m) => m.type === 'sst:bridge:jump_annotation')).toBe(true)
+    );
+    expect(
+      sentMsgs.find((m) => m.type === 'sst:bridge:jump_annotation')?.annotationId
+    ).toBe('ann-deep-link');
+
+    // scroll_request drives parent window.scrollTo
+    await act(async () => {
+      port!.postMessage({
+        type: 'sst:bridge:scroll_request',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        top: 640,
+        behavior: 'smooth',
+      });
+    });
+    expect(scrollSpy).toHaveBeenCalledWith(expect.objectContaining({ top: expect.any(Number), behavior: 'smooth' }));
+
+    // Foreground capability expiration triggers banner without visibilitychange
+    await act(async () => {
+      vi.advanceTimersByTime(9_000);
+    });
+    expect(screen.getByRole('button', { name: /Reload Session/i })).toBeTruthy();
   });
 });

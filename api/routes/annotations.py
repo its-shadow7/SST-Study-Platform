@@ -29,7 +29,7 @@ router = APIRouter(tags=["Annotations"])
 
 
 @router.get("/api/annotations", response_model=AnnotationListResponse)
-def list_user_annotations(
+async def list_user_annotations(
     q: Optional[str] = Query(None, max_length=120),
     lecture_id: Optional[str] = Query(None, max_length=80),
     color: Optional[HighlightColor] = Query(None),
@@ -45,21 +45,37 @@ def list_user_annotations(
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
+    if q and q.strip():
+        await enforce_rate_limit(
+            limiter_key=f"rate_limit:annotation_search:{user['user_id']}",
+            max_requests=20,
+            window_seconds=60,
+            detail="Too many annotation search requests. Please slow down.",
+        )
+    else:
+        await enforce_rate_limit(
+            limiter_key=f"rate_limit:annotation_list:{user['user_id']}",
+            max_requests=60,
+            window_seconds=60,
+            detail="Too many annotation requests. Please slow down.",
+        )
     try:
-        items, total, next_cursor, has_more = repos.annotations.list_for_user_cursor(
-            user_id=user["user_id"],
-            lecture_id=lecture_id.lower().strip() if lecture_id else None,
-            q=q,
-            color=color,
-            tag=tag,
-            collection_id=collection_id,
-            status=ann_status,
-            has_note=has_note,
-            sort=sort,
-            limit=limit,
-            offset=offset,
-            cursor=cursor,
-            include_total=include_total,
+        items, total, next_cursor, has_more = await run_in_threadpool(
+            lambda: repos.annotations.list_for_user_cursor(
+                user_id=user["user_id"],
+                lecture_id=lecture_id.lower().strip() if lecture_id else None,
+                q=q,
+                color=color,
+                tag=tag,
+                collection_id=collection_id,
+                status=ann_status,
+                has_note=has_note,
+                sort=sort,
+                limit=limit,
+                offset=offset,
+                cursor=cursor,
+                include_total=include_total,
+            )
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -116,7 +132,7 @@ async def create_annotation(
 ):
     await run_in_threadpool(validate_csrf, request, expected_sub=user["google_sub_id"])
     await enforce_rate_limit(
-        limiter_key=f"annotation_write:{user['user_id']}",
+        limiter_key=f"rate_limit:annotation_write:{user['user_id']}",
         max_requests=settings.RATE_LIMIT_ANNOTATION_WRITE_MAX,
         window_seconds=settings.RATE_LIMIT_ANNOTATION_WRITE_WINDOW,
         detail="Too many annotation changes. Please slow down.",
@@ -152,7 +168,7 @@ async def update_annotation(
 ):
     await run_in_threadpool(validate_csrf, request, expected_sub=user["google_sub_id"])
     await enforce_rate_limit(
-        limiter_key=f"annotation_write:{user['user_id']}",
+        limiter_key=f"rate_limit:annotation_write:{user['user_id']}",
         max_requests=settings.RATE_LIMIT_ANNOTATION_WRITE_MAX,
         window_seconds=settings.RATE_LIMIT_ANNOTATION_WRITE_WINDOW,
         detail="Too many annotation changes. Please slow down.",
@@ -184,7 +200,7 @@ async def delete_annotation(
 ):
     await run_in_threadpool(validate_csrf, request, expected_sub=user["google_sub_id"])
     await enforce_rate_limit(
-        limiter_key=f"annotation_write:{user['user_id']}",
+        limiter_key=f"rate_limit:annotation_write:{user['user_id']}",
         max_requests=settings.RATE_LIMIT_ANNOTATION_WRITE_MAX,
         window_seconds=settings.RATE_LIMIT_ANNOTATION_WRITE_WINDOW,
         detail="Too many annotation changes. Please slow down.",
@@ -219,7 +235,7 @@ async def create_annotation_collection(
 ):
     await run_in_threadpool(validate_csrf, request, expected_sub=user["google_sub_id"])
     await enforce_rate_limit(
-        limiter_key=f"annotation_collection_write:{user['user_id']}",
+        limiter_key=f"rate_limit:annotation_collection_write:{user['user_id']}",
         max_requests=settings.RATE_LIMIT_COLLECTION_WRITE_MAX,
         window_seconds=settings.RATE_LIMIT_COLLECTION_WRITE_WINDOW,
         detail="Too many collection changes. Please slow down.",
@@ -249,7 +265,7 @@ async def delete_annotation_collection(
 ):
     await run_in_threadpool(validate_csrf, request, expected_sub=user["google_sub_id"])
     await enforce_rate_limit(
-        limiter_key=f"annotation_collection_write:{user['user_id']}",
+        limiter_key=f"rate_limit:annotation_collection_write:{user['user_id']}",
         max_requests=settings.RATE_LIMIT_COLLECTION_WRITE_MAX,
         window_seconds=settings.RATE_LIMIT_COLLECTION_WRITE_WINDOW,
         detail="Too many collection changes. Please slow down.",

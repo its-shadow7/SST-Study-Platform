@@ -108,7 +108,7 @@ export const QuizMarkdown: React.FC<QuizMarkdownProps> = ({
               {...props}
               target="_blank"
               rel="noopener noreferrer"
-              className="text-blue-400 hover:underline underline-offset-2"
+              className="text-blue-700 dark:text-blue-400 hover:underline underline-offset-2"
             />
           ),
         }}

@@ -20,8 +20,11 @@
    - Enable **Require branches to be up to date before merging**.
    - Add required check: **`CI Required Gate`** (job `ci-gate` in `.github/workflows/ci.yml`, which gates `Backend Tests (FastAPI + Pytest)`, `MongoDB 7 Integration Tests`, `Redis 7 Lua & Nonce Integration Tests`, `Browser E2E Tests (Playwright + Chromium)`, and `Frontend Tests & Build (React 19 + Vitest + Vite)`).
 
-## 2. Protect the `production` Environment (`Settings -> Environments -> production`)
-1. **Deployment protection rules:** Enable **Required reviewers** (add repository owner / release maintainers) so `lecture-release.yml`, `recover-pending-deletions.yml`, and `production-smoke.yml` require explicit approval when applicable.
+## 2. Protect Production Environments (`Settings -> Environments`)
+1. **Separate manual approval from unattended automation (Recommended):**
+   - Put `.github/workflows/lecture-release.yml` on a dedicated **`production-release`** (or **`production-publish`**) environment with **Required reviewers** enabled so publishing a private lecture requires explicit maintainer sign-off.
+   - Keep `.github/workflows/production-smoke.yml` (runs on `deployment_status` / `workflow_dispatch`) and `.github/workflows/recover-pending-deletions.yml` (runs daily at `0 3 * * *` UTC cron) on the **`production`** environment scoped strictly to `main` (without blocking Required Reviewers, which would otherwise pause unattended cron/smoke runs awaiting manual approval). Replicate only the read/recovery secrets required by those jobs.
+   - *(Note: `.github/workflows/lecture-release.yml` currently targets `environment: production`; if Required Reviewers are enabled directly on `production`, scheduled deletion recovery and automatic smoke triggers will queue for manual approval until separated to `production-release`.)*
 2. **Authenticated Read-Only Smoke Secret (Required):**
    - Generate a random secret (`>= 32` chars, e.g. `python -c "import secrets; print(secrets.token_hex(32))"`).
    - Set **`SMOKE_CLIENT_SECRET`** in **Vercel Production Environment Variables** AND in **GitHub `production` Environment Secrets**.
@@ -33,6 +36,7 @@
    - `CLOUDFLARE_API_TOKEN` & `CLOUDFLARE_ACCOUNT_ID`
    - `MONGODB_URI` & `MONGODB_DB_NAME` (default: `sst_study`)
    - `CONTENT_ORIGIN` & `CONTENT_CAPABILITY_SECRET`
-4. **Operational CLI Scripts:**
-   - Pending deletion recovery (`.github/workflows/recover-pending-deletions.yml`): defaults to dry-run (`confirm: false`); pass `confirm: true` to execute. CLI: `python scripts/recover_pending_deletions.py --limit 50 [--confirm]`.
+4. **Operational CLI Scripts & Scheduled Recovery:**
+   - Pending deletion recovery (`.github/workflows/recover-pending-deletions.yml`): runs on a daily cron (`0 3 * * *`) with `--confirm` and supports manual `workflow_dispatch` defaulting to dry-run (`confirm: false`). CLI: `python scripts/recover_pending_deletions.py --limit 50 [--confirm]`.
    - Annotation quota reconciliation: `python scripts/sync_annotation_quotas.py [--confirm]` (reconciles both active records and stale/orphan quota documents per user).
+   - GitHub Actions supply-chain pinning: all actions across `.github/workflows/*.yml` are pinned to full 40-hex commit SHAs (`checkout`, `setup-python`, `setup-node`, `upload-artifact`) with Dependabot monitoring `/`, `/api`, `/web`, `/infra/cloudflare-worker`, and `github-actions`.

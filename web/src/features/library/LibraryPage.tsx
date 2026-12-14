@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { NoteIndexItem } from '@/types/note';
 import { useAuth } from '@/context/AuthContext';
 import { useBookmarks } from '@/context/BookmarkContext';
+import { useDialogFocusTrap } from '@/shared/hooks/useDialogFocusTrap';
 import {
   AnnotationItem,
   HighlightColor,
@@ -16,12 +17,14 @@ import {
 } from '@/features/annotations/annotationsService';
 import { Badge, Button, Card, EmptyState, Skeleton } from '@/shared/ui';
 import {
+  AlertTriangle,
   ArrowRight,
   Bookmark,
   Edit2,
   FolderOpen,
   Highlighter,
   Plus,
+  RotateCcw,
   Search,
   StickyNote,
   Trash2,
@@ -60,9 +63,11 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
 
   const [activeTab, setActiveTab] = useState<LibraryTab>('highlights');
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
   const [lectureFilter, setLectureFilter] = useState('');
   const [colorFilter, setColorFilter] = useState<'' | HighlightColor>('');
   const [tagFilter, setTagFilter] = useState('');
+  const [debouncedTagFilter, setDebouncedTagFilter] = useState('');
   const [collectionFilter, setCollectionFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<'' | 'anchored' | 'detached'>('');
   const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest');
@@ -82,11 +87,39 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
     }
   };
 
+  useEffect(() => {
+    if (searchQuery === debouncedSearchQuery) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+      setCursorStack([null]);
+      setFallbackOffset(0);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery, debouncedSearchQuery]);
+
+  useEffect(() => {
+    if (tagFilter === debouncedTagFilter) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedTagFilter(tagFilter);
+      setCursorStack([null]);
+      setFallbackOffset(0);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [tagFilter, debouncedTagFilter]);
+
   // Inline annotation edit state
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editColor, setEditColor] = useState<HighlightColor>('yellow');
   const [editNote, setEditNote] = useState('');
   const [editTags, setEditTags] = useState('');
+
+  // Permanent deletion confirmation state
+  const [pendingDelete, setPendingDelete] = useState<{
+    kind: 'annotation' | 'collection';
+    id: string;
+    label: string;
+  } | null>(null);
+  const confirmDialogRef = useRef<HTMLDivElement | null>(null);
 
   // New collection form state
   const [newColName, setNewColName] = useState('');
@@ -100,10 +133,10 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
 
   const queryFilters = useMemo(
     () => ({
-      q: searchQuery.trim() || undefined,
+      q: debouncedSearchQuery.trim() || undefined,
       lecture_id: lectureFilter || undefined,
       color: colorFilter || undefined,
-      tag: tagFilter.trim() || undefined,
+      tag: debouncedTagFilter.trim() || undefined,
       collection_id: collectionFilter || undefined,
       status: statusFilter || undefined,
       has_note: activeTab === 'notes' ? true : undefined,
@@ -116,12 +149,12 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
       collectionFilter,
       colorFilter,
       currentCursor,
+      debouncedSearchQuery,
+      debouncedTagFilter,
       fallbackOffset,
       lectureFilter,
-      searchQuery,
       sortOrder,
       statusFilter,
-      tagFilter,
     ]
   );
 
@@ -164,6 +197,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
     mutationFn: deleteAnnotation,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: [scopeKey, 'annotations'] });
+      setPendingDelete(null);
       toast.success('Annotation deleted');
     },
     onError: () => toast.error('Could not delete annotation'),
@@ -185,9 +219,19 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: [scopeKey, 'annotation-collections'] });
       queryClient.invalidateQueries({ queryKey: [scopeKey, 'annotations'] });
+      setPendingDelete(null);
       toast.success('Collection deleted');
     },
     onError: () => toast.error('Could not delete collection'),
+  });
+
+  const isDeletePending = deleteMutation.isPending || deleteCollectionMutation.isPending;
+
+  useDialogFocusTrap({
+    isOpen: Boolean(pendingDelete),
+    onClose: () => setPendingDelete(null),
+    disabled: isDeletePending,
+    containerRef: confirmDialogRef,
   });
 
   const bookmarkedNotes = useMemo(() => {
@@ -223,15 +267,24 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
 
   const items = annotationsQuery.data?.items || [];
   const rawTotal = annotationsQuery.data?.total;
-  React.useEffect(() => {
+  useEffect(() => {
     if (typeof rawTotal === 'number') {
       setKnownTotal(rawTotal);
     }
   }, [rawTotal]);
-  React.useEffect(() => {
+  useEffect(() => {
     setKnownTotal(null);
-  }, [activeTab, collectionFilter, colorFilter, lectureFilter, searchQuery, sortOrder, statusFilter, tagFilter]);
-  const total = typeof rawTotal === 'number' ? rawTotal : (knownTotal ?? items.length);
+  }, [
+    activeTab,
+    collectionFilter,
+    colorFilter,
+    debouncedSearchQuery,
+    debouncedTagFilter,
+    lectureFilter,
+    sortOrder,
+    statusFilter,
+  ]);
+  const totalCount = typeof rawTotal === 'number' ? rawTotal : knownTotal;
   const hasMore = annotationsQuery.data?.has_more || false;
 
   return (
@@ -247,11 +300,17 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
 
       {/* Tabs + Search */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]">
+        <div
+          role="tablist"
+          aria-label="Library sections"
+          className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
+        >
           {tabs.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               type="button"
+              role="tab"
+              aria-selected={activeTab === id}
               onClick={() => {
                 setActiveTab(id);
                 setOffset(0);
@@ -269,13 +328,16 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
         </div>
 
         <div className="relative w-full sm:w-72">
+          <label htmlFor="library-search-input" className="sr-only">
+            Search highlights, notes, or bookmarks
+          </label>
           <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
           <input
+            id="library-search-input"
             type="text"
             value={searchQuery}
             onChange={(e) => {
               setSearchQuery(e.target.value);
-              setOffset(0);
             }}
             placeholder="Search highlights, notes, or bookmarks..."
             className="w-full h-9 pl-8 pr-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)]"
@@ -356,7 +418,6 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
             value={tagFilter}
             onChange={(e) => {
               setTagFilter(e.target.value);
-              setOffset(0);
             }}
             placeholder="Tag filter..."
             className="h-8 px-2.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
@@ -385,6 +446,26 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
               <Skeleton className="h-28 w-full" rounded="lg" />
               <Skeleton className="h-28 w-full" rounded="lg" />
             </div>
+          ) : annotationsQuery.isError ? (
+            <Card className="p-8 text-center space-y-3" role="alert">
+              <div className="w-10 h-10 rounded-lg bg-rose-500/10 border border-rose-500/20 flex items-center justify-center mx-auto text-rose-600 dark:text-rose-400">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                Unable to load annotations
+              </h2>
+              <p className="text-xs text-[var(--text-secondary)] max-w-md mx-auto">
+                Could not fetch your saved highlights and notes. Check your connection and try again.
+              </p>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void annotationsQuery.refetch()}
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Retry</span>
+              </Button>
+            </Card>
           ) : items.length === 0 ? (
             <EmptyState
               icon={activeTab === 'notes' ? <StickyNote className="w-5 h-5" /> : <Highlighter className="w-5 h-5" />}
@@ -455,7 +536,13 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
                         <button
                           type="button"
                           aria-label={`Delete ${ann.id}`}
-                          onClick={() => deleteMutation.mutate(ann.id)}
+                          onClick={() =>
+                            setPendingDelete({
+                              kind: 'annotation',
+                              id: ann.id,
+                              label: ann.selected_text.slice(0, 80),
+                            })
+                          }
                           className="p-1.5 rounded text-[var(--text-muted)] hover:text-rose-500 hover:bg-rose-500/10"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -486,14 +573,22 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
                             </button>
                           ))}
                         </div>
+                        <label htmlFor={`library-edit-note-${ann.id}`} className="sr-only">
+                          Personal note
+                        </label>
                         <textarea
+                          id={`library-edit-note-${ann.id}`}
                           value={editNote}
                           onChange={(e) => setEditNote(e.target.value)}
                           rows={2}
                           placeholder="Personal note..."
                           className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                         />
+                        <label htmlFor={`library-edit-tags-${ann.id}`} className="sr-only">
+                          Tags (comma-separated)
+                        </label>
                         <input
+                          id={`library-edit-tags-${ann.id}`}
                           type="text"
                           value={editTags}
                           onChange={(e) => setEditTags(e.target.value)}
@@ -555,7 +650,8 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
               {/* Pagination */}
               <div className="flex items-center justify-between pt-2 text-xs text-[var(--text-secondary)]">
                 <span>
-                  Showing {offset + 1}–{Math.min(offset + items.length, total)} of {total}
+                  Showing {offset + 1}–{offset + items.length}
+                  {totalCount !== null ? ` of ${totalCount}` : ''}
                 </span>
                 <div className="flex items-center gap-2">
                   <Button
@@ -651,20 +747,32 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
               Create Collection
             </h2>
             <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                type="text"
-                value={newColName}
-                onChange={(e) => setNewColName(e.target.value)}
-                placeholder="Collection name (e.g. Midterm Prep)"
-                className="flex-1 h-9 px-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-xs text-[var(--text-primary)]"
-              />
-              <input
-                type="text"
-                value={newColDesc}
-                onChange={(e) => setNewColDesc(e.target.value)}
-                placeholder="Optional description..."
-                className="flex-1 h-9 px-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-xs text-[var(--text-primary)]"
-              />
+              <div className="flex-1">
+                <label htmlFor="library-new-collection-name" className="sr-only">
+                  Collection name
+                </label>
+                <input
+                  id="library-new-collection-name"
+                  type="text"
+                  value={newColName}
+                  onChange={(e) => setNewColName(e.target.value)}
+                  placeholder="Collection name (e.g. Midterm Prep)"
+                  className="w-full h-9 px-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-xs text-[var(--text-primary)]"
+                />
+              </div>
+              <div className="flex-1">
+                <label htmlFor="library-new-collection-desc" className="sr-only">
+                  Collection description
+                </label>
+                <input
+                  id="library-new-collection-desc"
+                  type="text"
+                  value={newColDesc}
+                  onChange={(e) => setNewColDesc(e.target.value)}
+                  placeholder="Optional description..."
+                  className="w-full h-9 px-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-xs text-[var(--text-primary)]"
+                />
+              </div>
               <Button
                 variant="primary"
                 disabled={!newColName.trim() || createCollectionMutation.isPending}
@@ -707,7 +815,13 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
                   <button
                     type="button"
                     aria-label={`Delete collection ${col.name}`}
-                    onClick={() => deleteCollectionMutation.mutate(col.id)}
+                    onClick={() =>
+                      setPendingDelete({
+                        kind: 'collection',
+                        id: col.id,
+                        label: col.name,
+                      })
+                    }
                     className="p-1.5 rounded text-[var(--text-muted)] hover:text-rose-500 hover:bg-rose-500/10 shrink-0"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -716,6 +830,63 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({ notes }) => {
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Permanent deletion confirmation dialog */}
+      {pendingDelete && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="library-delete-confirm-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        >
+          <div
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
+            onClick={() => !isDeletePending && setPendingDelete(null)}
+          />
+          <div
+            ref={confirmDialogRef}
+            className="relative z-10 w-full max-w-md rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5 shadow-2xl space-y-4"
+          >
+            <h2
+              id="library-delete-confirm-title"
+              className="text-sm font-semibold text-[var(--text-primary)]"
+            >
+              {pendingDelete.kind === 'collection'
+                ? 'Delete Collection?'
+                : 'Delete Annotation?'}
+            </h2>
+            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+              {pendingDelete.kind === 'collection'
+                ? `Permanently delete collection "${pendingDelete.label}"? Saved highlights inside it will remain in your library.`
+                : `Permanently delete this highlight ("${pendingDelete.label}") and any attached note? This cannot be undone.`}
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={isDeletePending}
+                onClick={() => setPendingDelete(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={isDeletePending}
+                onClick={() => {
+                  if (pendingDelete.kind === 'collection') {
+                    deleteCollectionMutation.mutate(pendingDelete.id);
+                  } else {
+                    deleteMutation.mutate(pendingDelete.id);
+                  }
+                }}
+              >
+                {isDeletePending ? 'Deleting...' : 'Confirm Delete'}
+              </Button>
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -62,6 +62,14 @@ def _run_harness(assets_dir: Path, secret: str, requests: list[dict], app_origin
     return {row["id"]: row for row in rows}
 
 
+def _assert_error_security_headers(resp: dict, expected_status: int) -> None:
+    assert resp["status"] == expected_status
+    headers = resp["headers"]
+    assert headers.get("cache-control") == "no-store"
+    assert headers.get("x-content-type-options") == "nosniff"
+    assert headers.get("referrer-policy") == "no-referrer"
+
+
 def test_worker_static_assets_gateway_authorization_and_security(tmp_path, monkeypatch):
     pub_dir = tmp_path / "pub"
     if (REPO_ROOT / "content" / "published" / "index.json").is_file():
@@ -146,7 +154,7 @@ def test_worker_static_assets_gateway_authorization_and_security(tmp_path, monke
 
         # Direct URL -> 404, zero ASSETS calls
         d = res[f"direct_{idx}"]
-        assert d["status"] == 404
+        _assert_error_security_headers(d, 404)
         assert d["assets_calls"] == []
 
         # Empty token segment -> != 200, zero ASSETS calls
@@ -157,7 +165,7 @@ def test_worker_static_assets_gateway_authorization_and_security(tmp_path, monke
         # Tampered, wrong secret, expired, wrong note, wrong version -> 403, zero ASSETS calls
         for neg_prefix in ("tamper", "wrong_sec", "expired", "wrong_note", "wrong_ver"):
             n = res[f"{neg_prefix}_{idx}"]
-            assert n["status"] == 403, f"Expected 403 for {neg_prefix}_{idx}, got {n['status']}"
+            _assert_error_security_headers(n, 403)
             assert n["assets_calls"] == []
 
     assert res["head_valid"]["status"] == 200
@@ -167,8 +175,9 @@ def test_worker_static_assets_gateway_authorization_and_security(tmp_path, monke
         assert res[bad_id]["status"] != 200
         assert res[bad_id]["assets_calls"] == []
 
-    assert res["missing_file"]["status"] == 404
-    assert res["post_method"]["status"] == 405
+    _assert_error_security_headers(res["missing_file"], 404)
+    _assert_error_security_headers(res["post_method"], 405)
+    assert res["post_method"]["headers"].get("allow") == "GET, HEAD, OPTIONS"
     assert res["post_method"]["assets_calls"] == []
     assert res["options_method"]["status"] == 204
     assert res["options_method"]["assets_calls"] == []
@@ -179,5 +188,111 @@ def test_worker_static_assets_gateway_authorization_and_security(tmp_path, monke
         "",
         [{"id": "no_sec", "method": "GET", "url": f"https://content.test/c/{tok_fix_v1}/lectures/fixture-assets/versions/1/index.html"}],
     )
-    assert no_sec["no_sec"]["status"] == 500
+    _assert_error_security_headers(no_sec["no_sec"], 500)
     assert no_sec["no_sec"]["assets_calls"] == []
+
+    # Invalid APP_ORIGIN -> 500 fail closed, valid APP_ORIGIN with trailing path -> canonical origin in CSP
+    bad_origin = _run_harness(
+        public_dir,
+        SECRET_40,
+        [{"id": "bad_origin", "method": "GET", "url": f"https://content.test/c/{tok_fix_v1}/lectures/fixture-assets/versions/1/index.html"}],
+        app_origin="https://bad.test; script-src 'unsafe-inline'",
+    )
+    _assert_error_security_headers(bad_origin["bad_origin"], 500)
+    assert bad_origin["bad_origin"]["assets_calls"] == []
+
+    path_origin = _run_harness(
+        public_dir,
+        SECRET_40,
+        [{"id": "path_origin", "method": "GET", "url": f"https://content.test/c/{tok_fix_v1}/lectures/fixture-assets/versions/1/index.html"}],
+        app_origin="https://app.test/some/path",
+    )
+    assert path_origin["path_origin"]["status"] == 200
+    assert "frame-ancestors https://app.test" in path_origin["path_origin"]["headers"]["content-security-policy"]
+    assert "/some/path" not in path_origin["path_origin"]["headers"]["content-security-policy"]
+
+    # Cache-Control max-age capped to min(300, exp - nowSec)
+    short_tok, _ = mint_content_capability("fixture-assets", 1, ttl_seconds=45)
+    long_tok, _ = mint_content_capability("fixture-assets", 1, ttl_seconds=900)
+    ttl_res = _run_harness(
+        public_dir,
+        SECRET_40,
+        [
+            {"id": "short_ttl", "method": "GET", "url": f"https://content.test/c/{short_tok}/lectures/fixture-assets/versions/1/index.html"},
+            {"id": "long_ttl", "method": "GET", "url": f"https://content.test/c/{long_tok}/lectures/fixture-assets/versions/1/index.html"},
+        ],
+    )
+    short_cc = ttl_res["short_ttl"]["headers"]["cache-control"]
+    assert short_cc.startswith("private, max-age=")
+    short_max_age = int(short_cc.split("max-age=", 1)[1])
+    assert 0 <= short_max_age <= 45
+    assert ttl_res["long_ttl"]["headers"]["cache-control"] == "private, max-age=300"
+
+    # Direct unit test of verifyCapabilityWithDetails strict type validation & verifyCapability delegation
+    now_sec = 1_800_000_000
+    valid_tok = _forge_token("fixture-assets", 1, now_sec + 120, SECRET_40)
+
+    def _forge_raw_payload(payload_obj: dict) -> str:
+        payload_b64 = base64.urlsafe_b64encode(
+            json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
+        ).rstrip(b"=").decode("ascii")
+        sig = hmac.new(SECRET_40.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+        sig_b64 = base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
+        return f"{payload_b64}.{sig_b64}"
+
+    bad_type_tokens = [
+        _forge_raw_payload({"n": 123, "v": 1, "exp": now_sec + 60}),
+        _forge_raw_payload({"n": "fixture-assets", "v": "1", "exp": now_sec + 60}),
+        _forge_raw_payload({"n": "fixture-assets", "v": 1.5, "exp": now_sec + 60}),
+        _forge_raw_payload({"n": "fixture-assets", "v": 1, "exp": str(now_sec + 60)}),
+        _forge_raw_payload({"n": "fixture-assets", "v": 1, "exp": now_sec + 60.5}),
+        _forge_raw_payload({"n": "fixture-assets", "v": 1, "exp": now_sec - 1}),
+    ]
+    node_script = (
+        "import worker, { verifyCapability, verifyCapabilityWithDetails } from './infra/cloudflare-worker/content-gateway.js';"
+        f"const secret = {json.dumps(SECRET_40)};"
+        f"const nowSec = {now_sec};"
+        f"const validTok = {json.dumps(valid_tok)};"
+        f"const liveTok = {json.dumps(tok_fix_v1)};"
+        f"const badTokens = {json.dumps(bad_type_tokens)};"
+        "const okDetails = await verifyCapabilityWithDetails(validTok, 'fixture-assets', 1, secret, nowSec);"
+        "const okBool = await verifyCapability(validTok, 'fixture-assets', 1, secret, nowSec);"
+        "const badResults = [];"
+        "for (const t of badTokens) {"
+        "  badResults.push({"
+        "    details: await verifyCapabilityWithDetails(t, 'fixture-assets', 1, secret, nowSec),"
+        "    bool: await verifyCapability(t, 'fixture-assets', 1, secret, nowSec),"
+        "  });"
+        "}"
+        "const blankOriginRes = await worker.fetch("
+        "  new Request(`https://content.test/c/${liveTok}/lectures/fixture-assets/versions/1/index.html`),"
+        "  { CONTENT_CAPABILITY_SECRET: secret, APP_ORIGIN: '   ', ASSETS: { fetch: async () => new Response('ok', { status: 200 }) } }"
+        ");"
+        "const headLenRes = await worker.fetch("
+        "  new Request(`https://content.test/c/${liveTok}/lectures/fixture-assets/versions/1/index.html`, { method: 'HEAD' }),"
+        "  { CONTENT_CAPABILITY_SECRET: secret, APP_ORIGIN: 'https://app.test', ASSETS: { fetch: async () => new Response('hello', { status: 200, headers: { 'content-length': '5' } }) } }"
+        ");"
+        "console.log(JSON.stringify({"
+        "  okDetails, okBool, badResults,"
+        "  blankOriginStatus: blankOriginRes.status,"
+        "  headStatus: headLenRes.status,"
+        "  headContentLength: headLenRes.headers.get('content-length')"
+        "}));"
+    )
+    unit_proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert unit_proc.returncode == 0, unit_proc.stderr or unit_proc.stdout
+    unit_out = json.loads(unit_proc.stdout)
+    assert unit_out["okDetails"] == {"valid": True, "exp": now_sec + 120}
+    assert unit_out["okBool"] is True
+    for item in unit_out["badResults"]:
+        assert item["details"]["valid"] is False
+        assert item["bool"] is False
+    assert unit_out["blankOriginStatus"] == 500
+    assert unit_out["headStatus"] == 200
+    assert unit_out["headContentLength"] == "5"

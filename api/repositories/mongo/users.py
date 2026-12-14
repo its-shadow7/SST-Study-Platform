@@ -1,12 +1,32 @@
 """MongoDB users & refresh sessions repository implementation."""
 import re
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
 from pymongo import ReturnDocument
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import ConfigurationError, DuplicateKeyError, OperationFailure
 
+from api.core.config import settings
 from api.repositories.collections import Collections
 from api.repositories.mongo.common import _id_query
+
+
+def _as_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _resolve_effective_abs(doc: dict, now_utc: datetime) -> datetime:
+    abs_exp = _as_utc(doc.get("absolute_expires_at"))
+    if abs_exp is not None:
+        return abs_exp
+    abs_days = max(1, int(getattr(settings, "ABSOLUTE_SESSION_EXPIRE_DAYS", 30)))
+    created_at = _as_utc(doc.get("created_at"))
+    base = created_at if created_at is not None else now_utc
+    return base + timedelta(days=abs_days)
 
 
 class _MongoUsersRepo:
@@ -14,6 +34,7 @@ class _MongoUsersRepo:
         self._db = db
         self._col = db[Collections.USERS]
         self._sessions = db[Collections.SESSIONS]
+        self._token_history = db[Collections.REFRESH_TOKEN_HISTORY]
 
     def _normalize(self, doc: Optional[dict]) -> Optional[dict]:
         if not doc:
@@ -175,8 +196,14 @@ class _MongoUsersRepo:
             }
         self._col.update_one(user_query, tombstone_update)
         self._sessions.delete_many({"user_id": user_id})
+        self._token_history.delete_many({"user_id": user_id})
 
-        tombstone_doc = self._col.find_one(user_query, {"deletion_authored_comment_ids": 1})
+        tombstone_doc = self._col.find_one(
+            user_query, {"deletion_authored_comment_ids": 1, "google_sub_id": 1}
+        )
+        google_sub_id = (tombstone_doc or {}).get("google_sub_id")
+        if google_sub_id:
+            self._db[Collections.CSRF_TOKENS].delete_many({"sub": google_sub_id})
         all_authored_ids = sorted(
             set(authored_ids) | set((tombstone_doc or {}).get("deletion_authored_comment_ids") or [])
         )
@@ -298,28 +325,62 @@ class _MongoUsersRepo:
         )
         return [self._normalize(doc) for doc in cursor if doc]  # type: ignore[misc]
 
-    def create_session(self, user_id: str, refresh_hash: str, expires_at: datetime) -> None:
+    def create_session(
+        self,
+        user_id: str,
+        refresh_hash: str,
+        expires_at: datetime,
+        absolute_expires_at: Optional[datetime] = None,
+    ) -> None:
         now_utc = datetime.now(timezone.utc)
+        exp_utc = _as_utc(expires_at) or now_utc
+        if absolute_expires_at is not None:
+            abs_exp = _as_utc(absolute_expires_at) or exp_utc
+        else:
+            abs_days = max(1, int(getattr(settings, "ABSOLUTE_SESSION_EXPIRE_DAYS", 30)))
+            abs_exp = now_utc + timedelta(days=abs_days)
+        clamped_exp = min(exp_utc, abs_exp)
         self._sessions.insert_one({
             "user_id": user_id,
+            "family_id": uuid.uuid4().hex,
             "refresh_token_hash": refresh_hash,
             "created_at": now_utc,
             "last_used_at": now_utc,
-            "expires_at": expires_at,
+            "expires_at": clamped_exp,
+            "absolute_expires_at": abs_exp,
+            "rotation_count": 0,
             "revoked_at": None,
+            "revocation_reason": None,
         })
 
     def get_active_session(self, refresh_hash: str) -> Optional[dict]:
         session = self._sessions.find_one({"refresh_token_hash": refresh_hash, "revoked_at": None})
         if not session:
             return None
-        sess_exp = session.get("expires_at")
-        if sess_exp:
-            if sess_exp.tzinfo is None:
-                sess_exp = sess_exp.replace(tzinfo=timezone.utc)
-            if sess_exp < datetime.now(timezone.utc):
-                return None
+        now_utc = datetime.now(timezone.utc)
+        sess_exp = _as_utc(session.get("expires_at"))
+        if sess_exp is not None and sess_exp <= now_utc:
+            return None
+        effective_abs = _resolve_effective_abs(session, now_utc)
+        if effective_abs <= now_utc:
+            return None
         return session
+
+    def get_session_by_any_token_hash(self, refresh_hash: str) -> Optional[dict]:
+        session = self._sessions.find_one(
+            {
+                "$or": [
+                    {"refresh_token_hash": refresh_hash},
+                    {"previous_refresh_token_hash": refresh_hash},
+                ]
+            }
+        )
+        if session is not None:
+            return session
+        hist = self._token_history.find_one({"token_hash": refresh_hash})
+        if hist is not None:
+            return self._sessions.find_one({"_id": hist["session_id"]})
+        return self._sessions.find_one({"rotated_token_hashes": refresh_hash})
 
     def rotate_session(self, old_hash: str, new_hash: str, new_expires: datetime) -> bool:
         outcome, _ = self.consume_refresh_session(
@@ -335,83 +396,237 @@ class _MongoUsersRepo:
         grace_seconds: int = 10,
         revoke_on_replay: bool = True,
     ) -> Tuple[str, Optional[dict]]:
-        now_utc = datetime.now(timezone.utc)
-        grace_until = now_utc + timedelta(seconds=max(0, grace_seconds))
-        rotated_doc = self._sessions.find_one_and_update(
-            {
-                "refresh_token_hash": old_hash,
-                "revoked_at": None,
-                "expires_at": {"$gt": now_utc},
-            },
-            {
-                "$set": {
-                    "refresh_token_hash": new_hash,
-                    "previous_refresh_token_hash": old_hash,
-                    "previous_token_expires_at": grace_until,
-                    "last_used_at": now_utc,
-                    "expires_at": new_expires,
-                },
-                "$push": {
-                    "rotated_token_hashes": {
-                        "$each": [old_hash],
-                        "$slice": -20,
-                    }
-                },
-            },
-            return_document=ReturnDocument.AFTER,
-        )
-        if rotated_doc is not None:
-            return "rotated", rotated_doc
+        new_expires_utc = _as_utc(new_expires) or datetime.now(timezone.utc)
 
-        candidate_doc = self._sessions.find_one(
-            {
-                "$or": [
-                    {"previous_refresh_token_hash": old_hash},
-                    {"rotated_token_hashes": old_hash},
-                    {"refresh_token_hash": old_hash, "revoked_at": {"$ne": None}},
-                ]
-            }
-        )
-        if candidate_doc is None:
-            return "invalid", None
+        def _run(mongo_session) -> Tuple[str, Optional[dict]]:
+            now_utc = datetime.now(timezone.utc)
+            grace_until = now_utc + timedelta(seconds=max(0, grace_seconds))
 
-        if candidate_doc.get("revoked_at") is not None:
-            return "reused", None
+            active_doc = self._sessions.find_one(
+                {"refresh_token_hash": old_hash}, session=mongo_session
+            )
+            if active_doc is not None:
+                if active_doc.get("revoked_at") is not None:
+                    return "reused", None
+                sess_exp = _as_utc(active_doc.get("expires_at"))
+                effective_abs = _resolve_effective_abs(active_doc, now_utc)
+                if (sess_exp is not None and sess_exp <= now_utc) or effective_abs <= now_utc:
+                    return "invalid", None
 
-        sess_exp = candidate_doc.get("expires_at")
-        if sess_exp is not None:
-            if sess_exp.tzinfo is None:
-                sess_exp = sess_exp.replace(tzinfo=timezone.utc)
-            if sess_exp <= now_utc:
+                clamped_expires = min(new_expires_utc, effective_abs)
+                family_id = active_doc.get("family_id") or uuid.uuid4().hex
+                rotated_doc = self._sessions.find_one_and_update(
+                    {
+                        "_id": active_doc["_id"],
+                        "refresh_token_hash": old_hash,
+                        "revoked_at": None,
+                        "$or": [
+                            {"expires_at": {"$gt": now_utc}},
+                            {"expires_at": None},
+                            {"expires_at": {"$exists": False}},
+                        ],
+                    },
+                    {
+                        "$set": {
+                            "family_id": family_id,
+                            "refresh_token_hash": new_hash,
+                            "previous_refresh_token_hash": old_hash,
+                            "previous_token_expires_at": grace_until,
+                            "last_used_at": now_utc,
+                            "expires_at": clamped_expires,
+                            "absolute_expires_at": effective_abs,
+                            "revocation_reason": active_doc.get("revocation_reason"),
+                        },
+                        "$inc": {"rotation_count": 1},
+                    },
+                    session=mongo_session,
+                    return_document=ReturnDocument.AFTER,
+                )
+                if rotated_doc is not None:
+                    self._token_history.insert_one(
+                        {
+                            "token_hash": old_hash,
+                            "session_id": rotated_doc["_id"],
+                            "family_id": family_id,
+                            "user_id": rotated_doc["user_id"],
+                            "rotated_at": now_utc,
+                            "grace_expires_at": grace_until,
+                            "replaced_by_hash": new_hash,
+                            "expires_at": effective_abs,
+                        },
+                        session=mongo_session,
+                    )
+                    return "rotated", rotated_doc
+
+                # Lost CAS race outside transactions: re-inspect current session state
+                curr_doc = self._sessions.find_one(
+                    {"_id": active_doc["_id"]}, session=mongo_session
+                )
+                if curr_doc is not None and curr_doc.get("revoked_at") is not None:
+                    return "reused", None
+
+            # Fallback 1: check current hash in sessions (e.g. if revoked/expired)
+            curr_by_hash = self._sessions.find_one(
+                {"refresh_token_hash": old_hash}, session=mongo_session
+            )
+            if curr_by_hash is not None:
+                if curr_by_hash.get("revoked_at") is not None:
+                    return "reused", None
                 return "invalid", None
 
-        if (
-            candidate_doc.get("previous_refresh_token_hash") == old_hash
-            and grace_seconds > 0
-        ):
-            grace_exp = candidate_doc.get("previous_token_expires_at")
-            if grace_exp is not None:
-                if grace_exp.tzinfo is None:
-                    grace_exp = grace_exp.replace(tzinfo=timezone.utc)
-                if now_utc < grace_exp:
+            # Fallback 2: check durable refresh_token_history
+            hist = self._token_history.find_one({"token_hash": old_hash}, session=mongo_session)
+            if hist is not None:
+                sess = self._sessions.find_one({"_id": hist["session_id"]}, session=mongo_session)
+                if sess is None:
+                    return "invalid", None
+                if sess.get("revoked_at") is not None:
+                    return "reused", None
+                sess_exp = _as_utc(sess.get("expires_at"))
+                effective_abs = _resolve_effective_abs(sess, now_utc)
+                if (sess_exp is not None and sess_exp <= now_utc) or effective_abs <= now_utc:
+                    return "invalid", None
+
+                hist_grace = _as_utc(hist.get("grace_expires_at"))
+                sess_prev_grace = _as_utc(sess.get("previous_token_expires_at"))
+                if hist_grace is not None and sess_prev_grace is not None:
+                    effective_grace = min(hist_grace, sess_prev_grace)
+                else:
+                    effective_grace = hist_grace or sess_prev_grace
+
+                if (
+                    grace_seconds > 0
+                    and hist.get("replaced_by_hash") == sess.get("refresh_token_hash")
+                    and effective_grace is not None
+                    and now_utc < effective_grace
+                ):
+                    return "grace", sess
+
+                if revoke_on_replay:
+                    self._sessions.update_one(
+                        {"_id": sess["_id"], "revoked_at": None},
+                        {
+                            "$set": {
+                                "revoked_at": now_utc,
+                                "revocation_reason": "replay_detected",
+                            }
+                        },
+                        session=mongo_session,
+                    )
+                return "reused", None
+
+            # Fallback 3: read-only legacy fallback for pre-migration sessions without history docs
+            candidate_doc = self._sessions.find_one(
+                {"previous_refresh_token_hash": old_hash},
+                session=mongo_session,
+            )
+            if candidate_doc is None:
+                candidate_doc = self._sessions.find_one(
+                    {"rotated_token_hashes": old_hash},
+                    session=mongo_session,
+                )
+            if candidate_doc is None:
+                return "invalid", None
+            if candidate_doc.get("revoked_at") is not None:
+                return "reused", None
+
+            sess_exp = _as_utc(candidate_doc.get("expires_at"))
+            effective_abs = _resolve_effective_abs(candidate_doc, now_utc)
+            if (sess_exp is not None and sess_exp <= now_utc) or effective_abs <= now_utc:
+                return "invalid", None
+
+            if (
+                candidate_doc.get("previous_refresh_token_hash") == old_hash
+                and grace_seconds > 0
+            ):
+                grace_exp = _as_utc(candidate_doc.get("previous_token_expires_at"))
+                if grace_exp is not None and now_utc < grace_exp:
                     return "grace", candidate_doc
 
-        # Replay of rotated/ancestor token outside grace window -> revoke entire session family
-        if revoke_on_replay:
-            self._sessions.update_one(
-                {"_id": candidate_doc["_id"], "revoked_at": None},
-                {"$set": {"revoked_at": now_utc}},
-            )
-        return "reused", None
+            if revoke_on_replay:
+                self._sessions.update_one(
+                    {"_id": candidate_doc["_id"], "revoked_at": None},
+                    {
+                        "$set": {
+                            "revoked_at": now_utc,
+                            "revocation_reason": "replay_detected",
+                        }
+                    },
+                    session=mongo_session,
+                )
+            return "reused", None
+
+        client = getattr(self._db, "client", None)
+        start_session = getattr(client, "start_session", None)
+        if callable(start_session):
+            try:
+                with start_session() as mongo_session:
+                    return mongo_session.with_transaction(_run)
+            except (OperationFailure, ConfigurationError) as exc:
+                msg = str(exc).lower()
+                code = getattr(exc, "code", None)
+                if (
+                    isinstance(exc, ConfigurationError)
+                    or code in (20, 263)
+                    or "transaction" in msg
+                    or "replica set" in msg
+                ):
+                    return _run(None)
+                raise
+        return _run(None)
 
     def revoke_session(self, refresh_hash: str) -> None:
-        self._sessions.update_one(
+        now_utc = datetime.now(timezone.utc)
+        res = self._sessions.update_one(
             {
                 "$or": [
                     {"refresh_token_hash": refresh_hash},
                     {"previous_refresh_token_hash": refresh_hash},
-                    {"rotated_token_hashes": refresh_hash},
-                ]
+                ],
+                "revoked_at": None,
             },
-            {"$set": {"revoked_at": datetime.now(timezone.utc)}},
+            {"$set": {"revoked_at": now_utc, "revocation_reason": "user_logout"}},
         )
+        if getattr(res, "matched_count", 0) > 0:
+            return
+        hist = self._token_history.find_one({"token_hash": refresh_hash})
+        if hist is not None:
+            self._sessions.update_one(
+                {"_id": hist["session_id"], "revoked_at": None},
+                {"$set": {"revoked_at": now_utc, "revocation_reason": "user_logout"}},
+            )
+            return
+        self._sessions.update_one(
+            {"rotated_token_hashes": refresh_hash, "revoked_at": None},
+            {"$set": {"revoked_at": now_utc, "revocation_reason": "user_logout"}},
+        )
+
+    def purge_expired_refresh_tokens(self, now_utc: Optional[datetime] = None) -> int:
+        cutoff = _as_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+        expired_ids = [
+            d["_id"]
+            for d in self._sessions.find(
+                {
+                    "$or": [
+                        {"expires_at": {"$lte": cutoff}},
+                        {"absolute_expires_at": {"$lte": cutoff}},
+                    ]
+                },
+                {"_id": 1},
+            )
+        ]
+        if expired_ids:
+            hist_query: Dict[str, Any] = {
+                "$or": [
+                    {"expires_at": {"$lte": cutoff}},
+                    {"session_id": {"$in": expired_ids}},
+                ]
+            }
+        else:
+            hist_query = {"expires_at": {"$lte": cutoff}}
+        hist_res = self._token_history.delete_many(hist_query)
+        sess_deleted = 0
+        if expired_ids:
+            sess_res = self._sessions.delete_many({"_id": {"$in": expired_ids}})
+            sess_deleted = int(getattr(sess_res, "deleted_count", 0))
+        return int(getattr(hist_res, "deleted_count", 0)) + sess_deleted

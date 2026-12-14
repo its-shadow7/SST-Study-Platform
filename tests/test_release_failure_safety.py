@@ -421,6 +421,38 @@ def test_first_html_package_activation_rollback_and_release_record_states(tmp_pa
         )
         assert rec_pre_fail["final_known_active_version"] is None
         assert rec_pre_fail["mongodb_activation"]["status"] == "not_run"
+
+        # Pre-registration failure for brand-new lecture absent from index.json must succeed cleanly
+        rec_new_fail = build_release_record(
+            published_index_path=tmp_path / "nonexistent-index.json",
+            lecture_id="brand-new-missing-l01",
+            private_content_repo="org/private",
+            public_tool_commit="abc123",
+            release_actor="alice",
+            release_note="",
+            build_and_persist_status="failed",
+            failure_reason="Validation failed before build",
+        )
+        assert rec_new_fail["version"] is None
+        assert rec_new_fail["bundle_checksum"] is None
+        assert rec_new_fail["final_known_active_version"] is None
+        assert rec_new_fail["build_and_persist_status"] == "failed"
+
+        # Existing lecture v2 build failure must NOT misattribute failure to published v1
+        rec_v2_fail = build_release_record(
+            published_index_path=idx_path,
+            lecture_id=brand_new_id,
+            private_content_repo="org/private",
+            public_tool_commit="abc123",
+            release_actor="alice",
+            release_note="",
+            build_and_persist_status="failed",
+            candidate_version=2,
+            failure_reason="Build failed for v2",
+        )
+        assert rec_v2_fail["version"] == 2
+        assert rec_v2_fail["intended_version"] == 2
+        assert rec_v2_fail["bundle_checksum"] is None
     finally:
         in_memory_store.delete_note(legacy_id)
         in_memory_store.delete_note(brand_new_id)

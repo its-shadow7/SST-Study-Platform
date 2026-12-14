@@ -2,6 +2,7 @@
 import hashlib
 import logging
 import os
+import secrets
 import threading
 import time
 from collections import defaultdict
@@ -41,17 +42,18 @@ def _is_production() -> bool:
 
 
 def get_client_ip(request: Request) -> str:
-    """Extracts real client IP from Vercel proxy metadata or socket peer."""
-    vercel_ip = request.headers.get("x-vercel-forwarded-for")
-    if vercel_ip:
-        return vercel_ip.split(",")[0].strip()
+    """Extracts real client IP from Vercel proxy metadata (on Vercel) or socket peer."""
+    if os.getenv("VERCEL"):
+        vercel_ip = request.headers.get("x-vercel-forwarded-for")
+        if vercel_ip:
+            return vercel_ip.split(",")[0].strip()
     return request.client.host if request.client else "127.0.0.1"
 
 
 def _build_sliding_window_eval_command(key: str, max_requests: int, window_seconds: int) -> List[Any]:
     now_ts = int(time.time() * 1000)
     window_start = now_ts - (window_seconds * 1000)
-    member = f"{now_ts}:{time.time_ns()}"
+    member = f"{now_ts}:{secrets.token_hex(6)}"
     return [
         "EVAL",
         _SLIDING_WINDOW_LUA_SCRIPT,
@@ -83,9 +85,19 @@ def check_in_memory_rate_limit(key: str, max_requests: int, window_seconds: int)
     cutoff = now - window_seconds
 
     with _local_rate_limit_lock:
-        timestamps = [ts for ts in _local_rate_limit_store[key] if ts > cutoff]
+        if len(_local_rate_limit_store) > 2000:
+            stale_keys = [
+                k for k, v in _local_rate_limit_store.items() if not v or max(v) <= cutoff
+            ]
+            for stale_key in stale_keys:
+                _local_rate_limit_store.pop(stale_key, None)
+
+        timestamps = [ts for ts in _local_rate_limit_store.get(key, []) if ts > cutoff]
         if len(timestamps) >= max_requests:
-            _local_rate_limit_store[key] = timestamps
+            if timestamps:
+                _local_rate_limit_store[key] = timestamps
+            else:
+                _local_rate_limit_store.pop(key, None)
             return False
 
         timestamps.append(now)

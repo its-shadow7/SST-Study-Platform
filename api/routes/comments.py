@@ -177,7 +177,7 @@ def _persist_comment_and_notify(
     parent = None
     if clean_parent_id:
         parent = repos.comments.get_by_id(clean_parent_id)
-        if not parent:
+        if not parent or parent.get("status", "published") not in ("published", "reported"):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Parent comment not found.",
@@ -198,10 +198,17 @@ def _persist_comment_and_notify(
     )
     comment_id = created["id"]
 
-    if clean_parent_id and parent and parent.get("user_id") != user_id and comment_status != "quarantined":
+    parent_uid = parent.get("user_id") if parent else None
+    if (
+        clean_parent_id
+        and parent
+        and parent_uid not in (None, "", "[deleted]")
+        and parent_uid != user_id
+        and comment_status != "quarantined"
+    ):
         try:
             repos.notifications.create(
-                user_id=parent["user_id"],
+                user_id=parent_uid,
                 notif_type="reply",
                 title="New Reply",
                 message=f"@{user.get('username', 'Student')} replied to your comment on '{clean_note_id}'.",
@@ -290,7 +297,7 @@ def _vote_comment_sync(
 ) -> VoteCommentResponse:
     """Synchronous DB read/access check/vote mutation executed in threadpool."""
     target = repos.comments.get_by_id(clean_id)
-    if not target:
+    if not target or target.get("status", "published") not in ("published", "reported"):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Comment '{clean_id}' not found.",
@@ -335,16 +342,12 @@ async def vote_comment(
     )
 
 
-@router.delete("/api/comments/{comment_id}", response_model=DeleteCommentResponse)
-def delete_comment(
-    comment_id: str,
-    request: Request,
-    user: dict = Depends(get_current_student),
-    repos: RepositoryBundle = Depends(get_repositories),
-):
-    """Synchronous handler (threadpool): deletes or redacts a comment."""
-    validate_csrf(request, expected_sub=user.get("google_sub_id"))
-    clean_id = comment_id.strip()
+def _delete_comment_sync(
+    clean_id: str,
+    user: dict,
+    repos: RepositoryBundle,
+) -> DeleteCommentResponse:
+    """Synchronous DB read/access check/delete mutation executed in threadpool."""
     is_privileged = user.get("role") in ("admin", "moderator")
 
     target = repos.comments.get_by_id(clean_id)
@@ -373,6 +376,24 @@ def delete_comment(
     return DeleteCommentResponse(status=del_status, id=clean_id)
 
 
+@router.delete("/api/comments/{comment_id}", response_model=DeleteCommentResponse)
+async def delete_comment(
+    comment_id: str,
+    request: Request,
+    user: dict = Depends(get_current_student),
+    repos: RepositoryBundle = Depends(get_repositories),
+):
+    """Async handler: validates CSRF, enforces delete rate limit, and deletes/redacts via threadpool."""
+    await run_in_threadpool(validate_csrf, request, expected_sub=user.get("google_sub_id"))
+    await enforce_rate_limit(
+        limiter_key=f"rate_limit:comment_delete:{user['user_id']}",
+        max_requests=30,
+        window_seconds=60,
+        detail="Too Many Requests: Maximum 30 comment deletions per minute allowed.",
+    )
+    return await run_in_threadpool(_delete_comment_sync, comment_id.strip(), user, repos)
+
+
 def _report_comment_sync(
     clean_id: str,
     raw_reason: str,
@@ -381,7 +402,7 @@ def _report_comment_sync(
 ) -> ReportCommentResponse:
     """Synchronous DB read/access check/report persistence executed in threadpool."""
     target = repos.comments.get_by_id(clean_id)
-    if not target:
+    if not target or target.get("status", "published") not in ("published", "reported"):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Comment '{clean_id}' not found.",
@@ -427,7 +448,7 @@ def _report_comment_sync(
             reason=quarantine_reason,
         )
         author_id = updated.get("user_id")
-        if author_id:
+        if author_id not in (None, "", "[deleted]"):
             repos.notifications.create(
                 user_id=author_id,
                 notif_type="comment_status",

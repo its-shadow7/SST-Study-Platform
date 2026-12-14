@@ -18,10 +18,12 @@ _EPHEMERAL_DEV_SECRET = secrets.token_urlsafe(32)
 
 def _get_capability_secret() -> bytes:
     configured = (settings.CONTENT_CAPABILITY_SECRET or "").strip()
+    if settings.is_production:
+        if len(configured) < 32:
+            raise RuntimeError("CONTENT_CAPABILITY_SECRET must be at least 32 characters in production.")
+        return configured.encode("utf-8")
     if configured:
         return configured.encode("utf-8")
-    if settings.ENVIRONMENT == "production":
-        raise RuntimeError("CONTENT_CAPABILITY_SECRET is required in production.")
     return _EPHEMERAL_DEV_SECRET.encode("utf-8")
 
 
@@ -54,13 +56,17 @@ def mint_content_capability(
     return token, expires_at
 
 
-def verify_content_capability(token: str, expected_note_id: str, expected_version: int) -> bool:
-    """Verifies HMAC signature, expiry, and exact (note_id, version) binding."""
+def verify_content_capability_with_details(
+    token: str,
+    expected_note_id: str,
+    expected_version: int,
+) -> Tuple[bool, Optional[int]]:
+    """Verifies HMAC signature, expiry, and exact (note_id, version) binding, returning `(valid, exp)`."""
     if not token or "." not in token:
-        return False
+        return False, None
     parts = token.split(".")
     if len(parts) != 2:
-        return False
+        return False, None
     payload_b64, sig_b64 = parts
     try:
         expected_sig = hmac.new(
@@ -68,15 +74,26 @@ def verify_content_capability(token: str, expected_note_id: str, expected_versio
         ).digest()
         provided_sig = _b64url_decode(sig_b64)
         if not hmac.compare_digest(expected_sig, provided_sig):
-            return False
+            return False, None
 
         payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
-        if payload.get("n") != expected_note_id:
-            return False
-        if int(payload.get("v", -1)) != int(expected_version):
-            return False
-        if int(payload.get("exp", 0)) < int(time.time()):
-            return False
-        return True
+        if not isinstance(payload, dict):
+            return False, None
+        note_claim = payload.get("n")
+        ver_claim = payload.get("v")
+        exp_claim = payload.get("exp")
+        if not isinstance(note_claim, str) or note_claim != expected_note_id:
+            return False, None
+        if type(ver_claim) is not int or ver_claim != int(expected_version):
+            return False, None
+        if type(exp_claim) is not int or exp_claim < int(time.time()):
+            return False, None
+        return True, exp_claim
     except Exception:
-        return False
+        return False, None
+
+
+def verify_content_capability(token: str, expected_note_id: str, expected_version: int) -> bool:
+    """Verifies HMAC signature, expiry, and exact (note_id, version) binding."""
+    valid, _ = verify_content_capability_with_details(token, expected_note_id, expected_version)
+    return valid

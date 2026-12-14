@@ -41,8 +41,12 @@ export const App: React.FC = () => {
   const [indexError, setIndexError] = useState<string | null>(null);
   const indexRequestIdRef = useRef(0);
 
-  // Global Ctrl+K / Cmd+K search listener
+  // Global Ctrl+K / Cmd+K search listener (authenticated users only)
   useEffect(() => {
+    if (!user) {
+      setSearchOpen(false);
+      return;
+    }
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -51,7 +55,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [user]);
 
   const loadNotesIndex = () => {
     const reqId = ++indexRequestIdRef.current;
@@ -125,14 +129,18 @@ export const App: React.FC = () => {
 
       {/* Course Catalogue Loading Error Alert Banner */}
       {indexError && (
-        <div className="bg-rose-500/10 border-b border-rose-500/20 px-4 py-2 flex items-center justify-between text-xs text-rose-300">
+        <div
+          role="alert"
+          className="bg-rose-500/10 border-b border-rose-500/20 px-4 py-2 flex items-center justify-between text-xs text-rose-800 dark:text-rose-200"
+        >
           <div className="flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
             <span>{indexError}</span>
           </div>
           <button
+            type="button"
             onClick={loadNotesIndex}
-            className="flex items-center gap-1.5 px-3 py-1 rounded-md bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 font-medium transition-colors"
+            className="flex items-center gap-1.5 px-3 py-1 rounded-md bg-rose-500/20 hover:bg-rose-500/30 text-rose-900 dark:text-rose-100 font-medium transition-colors"
           >
             <RotateCcw className="w-3 h-3" />
             <span>Retry Catalogue</span>
@@ -152,7 +160,11 @@ export const App: React.FC = () => {
           <Route
             path="/"
             element={
-              user ? <HomePage notes={notesIndex} /> : <Navigate to="/login" replace />
+              user ? (
+                <HomePage notes={notesIndex} />
+              ) : (
+                <Navigate to="/login" replace state={{ from: location }} />
+              )
             }
           />
 
@@ -160,13 +172,21 @@ export const App: React.FC = () => {
           <Route
             path="/courses"
             element={
-              user ? <TermsPage notes={notesIndex} /> : <Navigate to="/login" replace />
+              user ? (
+                <TermsPage notes={notesIndex} />
+              ) : (
+                <Navigate to="/login" replace state={{ from: location }} />
+              )
             }
           />
           <Route
             path="/terms"
             element={
-              user ? <TermsPage notes={notesIndex} /> : <Navigate to="/login" replace />
+              user ? (
+                <TermsPage notes={notesIndex} />
+              ) : (
+                <Navigate to="/login" replace state={{ from: location }} />
+              )
             }
           />
 
@@ -174,7 +194,11 @@ export const App: React.FC = () => {
           <Route
             path="/practice"
             element={
-              user ? <PracticePage notes={notesIndex} /> : <Navigate to="/login" replace />
+              user ? (
+                <PracticePage notes={notesIndex} />
+              ) : (
+                <Navigate to="/login" replace state={{ from: location }} />
+              )
             }
           />
 
@@ -182,7 +206,11 @@ export const App: React.FC = () => {
           <Route
             path="/library"
             element={
-              user ? <LibraryPage notes={notesIndex} /> : <Navigate to="/login" replace />
+              user ? (
+                <LibraryPage notes={notesIndex} />
+              ) : (
+                <Navigate to="/login" replace state={{ from: location }} />
+              )
             }
           />
 
@@ -190,7 +218,11 @@ export const App: React.FC = () => {
           <Route
             path="/discussions"
             element={
-              user ? <DiscussionsPage notes={notesIndex} /> : <Navigate to="/login" replace />
+              user ? (
+                <DiscussionsPage notes={notesIndex} />
+              ) : (
+                <Navigate to="/login" replace state={{ from: location }} />
+              )
             }
           />
 
@@ -205,7 +237,7 @@ export const App: React.FC = () => {
                   onCloseMobile={() => setIsMobileOpen(false)}
                 />
               ) : (
-                <Navigate to="/login" replace />
+                <Navigate to="/login" replace state={{ from: location }} />
               )
             }
           />
@@ -221,7 +253,7 @@ export const App: React.FC = () => {
                   onCloseMobile={() => setIsMobileOpen(false)}
                 />
               ) : (
-                <Navigate to="/login" replace />
+                <Navigate to="/login" replace state={{ from: location }} />
               )
             }
           />
@@ -236,7 +268,7 @@ export const App: React.FC = () => {
                   onCloseMobile={() => setIsMobileOpen(false)}
                 />
               ) : (
-                <Navigate to="/login" replace />
+                <Navigate to="/login" replace state={{ from: location }} />
               )
             }
           />
@@ -251,7 +283,7 @@ export const App: React.FC = () => {
                   indexLoading={indexLoading}
                 />
               ) : (
-                <Navigate to="/login" replace />
+                <Navigate to="/login" replace state={{ from: location }} />
               )
             }
           />
@@ -263,7 +295,7 @@ export const App: React.FC = () => {
               user ? (
                 <BookmarksPage notesIndex={notesIndex} />
               ) : (
-                <Navigate to="/login" replace />
+                <Navigate to="/login" replace state={{ from: location }} />
               )
             }
           />
@@ -282,7 +314,7 @@ export const App: React.FC = () => {
                   replace
                 />
               ) : (
-                <Navigate to="/login" replace />
+                <Navigate to="/login" replace state={{ from: location }} />
               )
             }
           />
@@ -290,13 +322,17 @@ export const App: React.FC = () => {
           {/* Account Settings Page */}
           <Route
             path="/settings"
-            element={user ? <SettingsPage /> : <Navigate to="/login" replace />}
+            element={
+              user ? <SettingsPage /> : <Navigate to="/login" replace state={{ from: location }} />
+            }
           />
 
           {/* Public Student Profile Page */}
           <Route
             path="/profile/:username"
-            element={user ? <ProfilePage /> : <Navigate to="/login" replace />}
+            element={
+              user ? <ProfilePage /> : <Navigate to="/login" replace state={{ from: location }} />
+            }
           />
 
           {/* Moderation Queue Page (Admins & Moderators) */}
@@ -310,7 +346,7 @@ export const App: React.FC = () => {
                   <Navigate to="/terms" replace />
                 )
               ) : (
-                <Navigate to="/login" replace />
+                <Navigate to="/login" replace state={{ from: location }} />
               )
             }
           />
@@ -326,7 +362,7 @@ export const App: React.FC = () => {
                   <Navigate to="/terms" replace />
                 )
               ) : (
-                <Navigate to="/login" replace />
+                <Navigate to="/login" replace state={{ from: location }} />
               )
             }
           />
@@ -340,7 +376,7 @@ export const App: React.FC = () => {
                   <Navigate to="/terms" replace />
                 )
               ) : (
-                <Navigate to="/login" replace />
+                <Navigate to="/login" replace state={{ from: location }} />
               )
             }
           />

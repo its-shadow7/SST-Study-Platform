@@ -76,6 +76,12 @@ def resolve_moderation_item(
             detail=f"Invalid moderation action '{action}'.",
         )
 
+    if resolved is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Comment has already been resolved by another moderation action.",
+        )
+
     new_status = resolved.get("status", "published" if action == "approve" else "deleted")
     mod_id = user["user_id"]
     mod_name = user.get("display_name") or user.get("username", "Moderator")
@@ -94,7 +100,7 @@ def resolve_moderation_item(
     )
 
     author_id = target.get("user_id")
-    if author_id and author_id != mod_id:
+    if author_id and author_id != "[deleted]" and author_id != mod_id:
         if action == "approve":
             repos.notifications.create(
                 user_id=author_id,
@@ -121,7 +127,7 @@ def resolve_moderation_item(
             "link": f"/read/{note_id}?commentId={clean_id}#comment-{clean_id}",
         }
         for rep_id in target.get("reported_by", [])
-        if rep_id != mod_id and rep_id != author_id
+        if rep_id and rep_id != "[deleted]" and rep_id != mod_id and rep_id != author_id
     ]
     if reporter_notifications:
         repos.notifications.create_many(reporter_notifications)

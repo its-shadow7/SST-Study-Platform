@@ -335,15 +335,22 @@ class _MongoAnnotationsRepo:
 
     def update(self, annotation_id: str, user_id: str, updates: dict) -> Optional[dict]:
         clean_updates = {k: v for k, v in updates.items() if k != "user_id"}
-        if "collection_id" in clean_updates:
-            self._enforce_collection_ownership(clean_updates["collection_id"], user_id)
         clean_updates["updated_at"] = datetime.now(timezone.utc).isoformat()
-        doc = self._col.find_one_and_update(
-            {"_id": annotation_id, "user_id": user_id},
-            {"$set": clean_updates},
-            return_document=ReturnDocument.AFTER,
-        )
-        return self._normalize(doc) if doc else None
+
+        def _tx(session=None) -> Optional[dict]:
+            if "collection_id" in clean_updates and clean_updates["collection_id"] is not None:
+                self._enforce_collection_ownership(clean_updates["collection_id"], user_id, session=session)
+            doc = self._col.find_one_and_update(
+                {"_id": annotation_id, "user_id": user_id},
+                {"$set": clean_updates},
+                session=session,
+                return_document=ReturnDocument.AFTER,
+            )
+            return self._normalize(doc) if doc else None
+
+        if "collection_id" in clean_updates and clean_updates["collection_id"] is not None:
+            return self._run_in_transaction(_tx)
+        return _tx(None)
 
     def delete(self, annotation_id: str, user_id: str) -> bool:
         def _tx(session) -> bool:
@@ -407,11 +414,22 @@ class _MongoAnnotationsRepo:
             if reserved is None:
                 raise QuotaExceededError(f"Collection quota exceeded (max {max_collections} per account).")
 
+            clean_name = name.strip()
+            existing_ci = self._collections.find_one(
+                {
+                    "user_id": user_id,
+                    "name": {"$regex": f"^{re.escape(clean_name)}$", "$options": "i"},
+                },
+                session=session,
+            )
+            if existing_ci is not None:
+                raise ValueError("A collection with that name already exists.")
+
             col_id = f"col_{uuid.uuid4().hex[:12]}"
             doc = {
                 "_id": col_id,
                 "user_id": user_id,
-                "name": name.strip(),
+                "name": clean_name,
                 "description": description.strip(),
                 "created_at": now_iso,
             }

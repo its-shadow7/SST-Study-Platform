@@ -7,6 +7,7 @@ import { BookmarkProvider } from '@/context/BookmarkContext';
 import { ThemeProvider, useTheme } from '@/context/ThemeContext';
 import { QueryProvider } from '@/app/providers/QueryProvider';
 import { Toaster } from 'sonner';
+import 'katex/dist/katex.min.css';
 import './index.css';
 
 const AppShell: React.FC = () => {

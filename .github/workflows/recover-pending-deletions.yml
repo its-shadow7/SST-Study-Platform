@@ -1,6 +1,8 @@
 name: Recover Pending Account Deletions
 
 on:
+  schedule:
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       confirm:
@@ -30,7 +32,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Validate required secrets
         env:
@@ -42,7 +44,7 @@ jobs:
           fi
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
           cache: 'pip'
@@ -58,6 +60,7 @@ jobs:
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
           MONGODB_DB_NAME: ${{ secrets.MONGODB_DB_NAME || 'sst_study' }}
           ENVIRONMENT: production
+          INPUT_EVENT: ${{ github.event_name }}
           INPUT_CONFIRM: ${{ inputs.confirm }}
           INPUT_LIMIT: ${{ inputs.limit }}
         run: |
@@ -67,7 +70,7 @@ jobs:
             exit 1
           fi
           ARGS=(--limit "$LIMIT")
-          if [ "$INPUT_CONFIRM" = "true" ]; then
+          if [ "$INPUT_EVENT" = "schedule" ] || [ "$INPUT_CONFIRM" = "true" ]; then
             ARGS+=(--confirm)
           fi
           python scripts/recover_pending_deletions.py "${ARGS[@]}"

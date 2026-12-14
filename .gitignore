@@ -1,6 +1,7 @@
 # Environment files
 .env
 .env.*
+.env*
 !.env.example
 
 # Node
@@ -29,12 +30,15 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+debug.log
 
 # Local raw content, archives, docs & PDFs
 docs/*
 !docs/lectures/
 !docs/architecture/
 !docs/BACKUP_AND_RECOVERY.md
+!docs/DEPLOYMENT_GATES.md
+!docs/PRODUCTION_READINESS_REPORT.md
 !docs/TROUBLESHOOTING.md
 !docs/SECURITY_AUDIT_REPORT.md
 content/lectures/
@@ -46,5 +50,3 @@ infra/cloudflare-worker/public/
 content/raw/
 archive/
 *.pdf
-
-.env*

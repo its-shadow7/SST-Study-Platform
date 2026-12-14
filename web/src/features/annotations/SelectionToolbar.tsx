@@ -195,7 +195,7 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
             type="button"
             aria-label="Close annotation toolbar"
             onClick={onClose}
-            className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+            className="p-1.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
           >
             <X className="w-3.5 h-3.5" />
           </button>

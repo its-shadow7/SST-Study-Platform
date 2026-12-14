@@ -387,4 +387,146 @@ describe('SST Lecture Bridge Protocol & Anchoring', () => {
     ]);
     expect(restoreRes.anchoredIds).toEqual(['ann-br']);
   });
+
+  it('keeps multi-batch and overlapping highlights flat without nested <mark> elements and cleans up individually', () => {
+    const root = document.createElement('div');
+    root.setAttribute('data-sst-lecture-root', '');
+    root.innerHTML = `
+      <section data-sst-section-id="sec-ov">
+        <article data-sst-block-id="blk-ov">
+          <p>The TCP three-way handshake ensures reliable connection setup before data flows.</p>
+        </article>
+      </section>
+    `;
+
+    const firstRes = restoreHighlightsInRoot(root, [
+      {
+        annotationId: 'ann-outer',
+        sectionId: 'sec-ov',
+        blockId: 'blk-ov',
+        selectedText: 'TCP three-way handshake ensures',
+        prefix: 'The ',
+        suffix: ' reliable connection setup',
+        startOffset: 4,
+        endOffset: 35,
+        color: 'yellow',
+      },
+    ]);
+    expect(firstRes.anchoredIds).toEqual(['ann-outer']);
+
+    // Second batch appends an overlapping highlight inside ann-outer
+    const secondRes = restoreHighlightsInRoot(
+      root,
+      [
+        {
+          annotationId: 'ann-inner',
+          sectionId: 'sec-ov',
+          blockId: 'blk-ov',
+          selectedText: 'three-way handshake',
+          prefix: 'The TCP ',
+          suffix: ' ensures reliable',
+          startOffset: 8,
+          endOffset: 27,
+          color: 'blue',
+          hasNote: true,
+        },
+      ],
+      { append: true }
+    );
+    expect(secondRes.anchoredIds).toEqual(['ann-inner']);
+    // Must NEVER produce nested <mark> elements inside <mark>
+    expect(root.querySelectorAll('mark mark').length).toBe(0);
+
+    const flatMarks = Array.from(root.querySelectorAll<HTMLElement>('mark.sst-highlight'));
+    expect(flatMarks.map((m) => m.textContent).join('')).toBe('TCP three-way handshake ensures');
+    const sharedMark = flatMarks.find((m) => m.textContent === 'three-way handshake');
+    expect(sharedMark).toBeTruthy();
+    expect(sharedMark!.getAttribute('data-sst-overlapping-ids')).toBe('ann-outer,ann-inner');
+
+    // Moving ann-inner in append mode must remove ann-inner from shared mark without unwrapping ann-outer
+    restoreHighlightsInRoot(
+      root,
+      [
+        {
+          annotationId: 'ann-inner',
+          sectionId: 'sec-ov',
+          blockId: 'blk-ov',
+          selectedText: 'connection setup',
+          prefix: 'reliable ',
+          suffix: ' before data',
+          startOffset: 45,
+          endOffset: 61,
+          color: 'green',
+        },
+      ],
+      { append: true }
+    );
+    expect(root.querySelectorAll('mark mark').length).toBe(0);
+    const outerMarks = Array.from(
+      root.querySelectorAll('mark.sst-highlight[data-sst-annotation-id="ann-outer"]')
+    );
+    expect(outerMarks.map((m) => m.textContent).join('')).toBe('TCP three-way handshake ensures');
+  });
+
+  it('initLectureBridge emits scroll_request, outline offsetTop, and deduplicates initial TOC messages', async () => {
+    const { initLectureBridge } = await import('@sst/lecture-bridge');
+    const originalParent = window.parent;
+    const sentToParent: any[] = [];
+    Object.defineProperty(window, 'parent', {
+      configurable: true,
+      value: {
+        postMessage: (msg: any) => sentToParent.push(msg),
+      },
+    });
+
+    const root = document.createElement('div');
+    root.setAttribute('data-sst-lecture-root', '');
+    root.innerHTML = `
+      <section data-sst-section-id="sec-1"><h2>Intro</h2><article data-sst-block-id="b1"><p>Alpha beta gamma</p></article></section>
+      <section data-sst-section-id="sec-2"><h2>Deep Dive</h2><article data-sst-block-id="b2"><p>Delta epsilon</p></article></section>
+    `;
+    Object.defineProperty(root.querySelectorAll('section')[1], 'offsetTop', {
+      configurable: true,
+      value: 420,
+    });
+    document.body.appendChild(root);
+
+    const handle = initLectureBridge();
+    try {
+      const tocMsgs = sentToParent.filter((m) => m.type === 'sst:bridge:toc');
+      expect(tocMsgs.length).toBe(1);
+      expect(tocMsgs[0].sections[1].offsetTop).toBe(420);
+
+      // Connect MessageChannel via sst:bridge:init -> identical outline must NOT spam a duplicate TOC
+      const channel = new MessageChannel();
+      const portMsgs: any[] = [];
+      channel.port1.onmessage = (ev) => portMsgs.push(ev.data);
+      channel.port1.start();
+
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: window.parent,
+          data: { type: 'sst:bridge:init', protocolVersion: BRIDGE_PROTOCOL_VERSION, theme: 'dark' },
+          ports: [channel.port2],
+        })
+      );
+
+      channel.port1.postMessage({
+        type: 'sst:bridge:navigate_section',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        sectionId: 'sec-2',
+      });
+
+      await new Promise((r) => setTimeout(r, 25));
+      expect(portMsgs.filter((m) => m.type === 'sst:bridge:toc').length).toBe(0);
+      const scrollReq = portMsgs.find((m) => m.type === 'sst:bridge:scroll_request');
+      expect(scrollReq).toBeTruthy();
+      expect(scrollReq.top).toBe(420);
+      channel.port1.close();
+    } finally {
+      handle.destroy();
+      root.remove();
+      Object.defineProperty(window, 'parent', { configurable: true, value: originalParent });
+    }
+  });
 });

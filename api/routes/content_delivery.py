@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 
 from api.core.config import settings
 from api.core.content_capability import mint_content_capability
@@ -21,6 +21,7 @@ router = APIRouter(prefix="/api/notes", tags=["Content Delivery"])
 def issue_content_session(
     note_id: str,
     request: Request,
+    response: Response,
     version: Optional[int] = Query(None, ge=1),
     user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
@@ -42,6 +43,10 @@ def issue_content_session(
 
     pkg = doc["html_package"]
     target_version = int(pkg["current_version"])
+    entry_file = str(pkg.get("entry_file") or "index.html").lstrip("/")
+    bridge_protocol_version = int(pkg.get("bridge_protocol_version", 1))
+    content_checksum = pkg.get("content_checksum", "")
+
     if version is not None and version != target_version:
         if user.get("role") not in ("moderator", "admin"):
             raise HTTPException(
@@ -55,19 +60,23 @@ def issue_content_session(
                 detail=f"Version {version} does not exist for lecture '{clean_id}'.",
             )
         target_version = version
+        selected = versions[target_version]
+        entry_file = str(selected.get("entry_file") or entry_file or "index.html").lstrip("/")
+        bridge_protocol_version = int(selected.get("bridge_protocol_version", bridge_protocol_version))
+        content_checksum = selected.get("checksum", "")
 
-    entry_file = str(pkg.get("entry_file") or "index.html").lstrip("/")
     token, expires_at = mint_content_capability(clean_id, target_version)
     content_origin = (settings.CONTENT_ORIGIN or "http://127.0.0.1:8001").rstrip("/")
     entry_url = f"{content_origin}/c/{token}/lectures/{clean_id}/versions/{target_version}/{entry_file}"
+    response.headers["Cache-Control"] = "no-store"
 
     return {
         "note_id": clean_id,
         "version": target_version,
         "entry_url": entry_url,
         "expires_at": expires_at,
-        "bridge_protocol_version": int(pkg.get("bridge_protocol_version", 1)),
-        "content_checksum": pkg.get("content_checksum", ""),
+        "bridge_protocol_version": bridge_protocol_version,
+        "content_checksum": content_checksum,
     }
 
 

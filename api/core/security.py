@@ -7,6 +7,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
+from urllib.parse import urlparse
 import jwt
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
@@ -108,8 +109,7 @@ def _resolve_nonce_backend() -> str:
     """
     if is_upstash_configured():
         return "upstash"
-    if (settings.MONGODB_URI or "").strip():
-        return "mongo"
+    has_mongo_uri = bool((settings.MONGODB_URI or "").strip())
     try:
         if _get_nonce_mongo_db() is not None:
             return "mongo"
@@ -120,6 +120,8 @@ def _resolve_nonce_backend() -> str:
             status_code=503,
             detail="Distributed login nonce store is unavailable in production.",
         )
+    if has_mongo_uri and not is_dev_mock_login_allowed():
+        return "mongo"
     return "memory"
 
 
@@ -305,6 +307,12 @@ def verify_google_id_token(token_str: str, expected_nonce: Optional[str] = None)
             settings.GOOGLE_CLIENT_ID
         )
     except Exception as e:
+        if settings.is_production:
+            logger.warning("Google ID token verification failed: %s", e)
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid Google ID token.",
+            )
         raise HTTPException(
             status_code=401,
             detail=f"Invalid Google ID token: {str(e)}"
@@ -330,11 +338,11 @@ def verify_google_id_token(token_str: str, expected_nonce: Optional[str] = None)
             )
 
         if settings.GOOGLE_ALLOWED_HD:
-            hd = id_info.get("hd", "")
-            if hd != settings.GOOGLE_ALLOWED_HD:
+            hd = (id_info.get("hd") or "").strip().lower()
+            if hd != allowed_domain:
                 raise HTTPException(
                     status_code=403,
-                    detail=f"Google account hosted domain '{hd}' does not match allowed domain '{settings.GOOGLE_ALLOWED_HD}'."
+                    detail=f"Google account hosted domain '{hd}' does not match allowed domain '{allowed_domain}'."
                 )
 
     token_nonce = id_info.get("nonce")
@@ -436,8 +444,14 @@ def decode_access_jwt(token_str: str) -> Dict:
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Access token has expired.")
     except jwt.MissingRequiredClaimError as e:
+        if settings.is_production:
+            logger.warning("Access token missing required claim: %s", e)
+            raise HTTPException(status_code=401, detail="Invalid access token.")
         raise HTTPException(status_code=401, detail=f"Access token is missing required claim: {e}.")
     except jwt.InvalidTokenError as e:
+        if settings.is_production:
+            logger.warning("Invalid access token: %s", e)
+            raise HTTPException(status_code=401, detail="Invalid access token.")
         raise HTTPException(status_code=401, detail=f"Invalid access token: {str(e)}.")
 
     sub = claims.get("sub", "")
@@ -508,8 +522,7 @@ def _resolve_csrf_backend() -> str:
     """
     if is_upstash_configured():
         return "upstash"
-    if (settings.MONGODB_URI or "").strip():
-        return "mongo"
+    has_mongo_uri = bool((settings.MONGODB_URI or "").strip())
     try:
         if _get_csrf_mongo_db() is not None:
             return "mongo"
@@ -520,6 +533,8 @@ def _resolve_csrf_backend() -> str:
             status_code=503,
             detail="CSRF token store is unavailable in production.",
         )
+    if has_mongo_uri and not is_dev_mock_login_allowed():
+        return "mongo"
     return "memory"
 
 
@@ -609,27 +624,46 @@ def validate_csrf(
     expected_sub: Any = _SUB_UNSET,
 ) -> None:
     """
-    Validates Origin (when present) and the session-bound synchronizer CSRF token
+    Validates Sec-Fetch-Site, Origin/Referer, and the session-bound synchronizer CSRF token
     against the single authoritative backend, enforcing mandatory subject binding.
     """
-    origin = request.headers.get("origin", "")
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        raise HTTPException(status_code=403, detail="Forbidden: Cross-site request blocked.")
 
-    if origin and settings.APP_ORIGIN:
+    allowed: set[str] = set()
+    if settings.APP_ORIGIN:
+        allowed.add(settings.APP_ORIGIN.rstrip("/"))
+    if not settings.is_production:
+        allowed |= {
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:5174",
+            "http://127.0.0.1:5174",
+            "http://localhost:3000",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+        }
+
+    origin = (request.headers.get("origin") or "").strip()
+    referer = (request.headers.get("referer") or "").strip()
+
+    if origin:
         clean_origin = origin.rstrip("/")
-        clean_app = settings.APP_ORIGIN.rstrip("/")
-        allowed = {clean_app}
-        if not settings.is_production:
-            allowed |= {
-                "http://localhost:5173",
-                "http://127.0.0.1:5173",
-                "http://localhost:5174",
-                "http://127.0.0.1:5174",
-                "http://localhost:3000",
-                "http://localhost:8000",
-                "http://127.0.0.1:8000",
-            }
-        if clean_origin not in allowed:
+        if allowed and clean_origin not in allowed:
             raise HTTPException(status_code=403, detail="Forbidden: Origin mismatch.")
+    elif referer:
+        parsed_ref = urlparse(referer)
+        if parsed_ref.scheme not in ("http", "https") or not parsed_ref.netloc:
+            raise HTTPException(status_code=403, detail="Forbidden: Invalid Referer header.")
+        ref_origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}".rstrip("/")
+        if allowed and ref_origin not in allowed:
+            raise HTTPException(status_code=403, detail="Forbidden: Referer origin mismatch.")
+    elif not require_token and settings.is_production:
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Origin or Referer header required.",
+        )
 
     if not require_token:
         return

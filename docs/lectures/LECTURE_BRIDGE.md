@@ -20,11 +20,12 @@ window.addEventListener('beforeunload', () => {
 ## Handshake & Security
 
 1. The lecture posts `{ type: 'sst:bridge:ready', protocolVersion: 1 }` to `window.parent`.
-2. The parent verifies `event.source === iframe.contentWindow`, creates a `MessageChannel`, and transfers `port2` via `sst:bridge:init`.
-3. All subsequent messages travel exclusively over the private `MessageChannel` port and are validated for `protocolVersion === 1`, allowed `type`, and payload size (`<= 32 KB`).
-4. The bridge is strictly for UI coordination—it never carries cookies, JWTs, or backend mutation authority.
+2. The parent (`IsolatedLectureFrame`) enforces a 15-second ready timeout and verifies `event.source === iframe.contentWindow`, creates a `MessageChannel`, and transfers `port2` via `sst:bridge:init` (including initial `theme` and `settings`). Duplicate `init` handshakes cleanly close any prior `MessagePort`.
+3. All subsequent messages travel exclusively over the private `MessageChannel` port and are validated for `protocolVersion === 1`, allowed `type`, and payload size (`<= 32 KB`). Large highlight restoration payloads are chunked by the parent into `<= 24 KB` batches (`append: false` for batch 0, `append: true` for subsequent batches) and aggregated before reporting `onHighlightsRestored`.
+4. `<mark class="sst-highlight">` anchors are keyboard-accessible (`tabIndex="0"`, `role="button"`, `aria-label`, `Enter`/`Space` activation), and `navigate_section` / `jump_annotation` respect `settings.reducedMotion`, `data-reduced-motion="true"`, and `prefers-reduced-motion: reduce`.
+5. The bridge is strictly for UI coordination—it never carries cookies, JWTs, or backend mutation authority.
 
 ## Supported Message Types
 
-- **Lecture -> Parent:** `sst:bridge:ready`, `sst:bridge:toc`, `sst:bridge:selection`, `sst:bridge:highlight_click`, `sst:bridge:reading_position`, `sst:bridge:interaction`, `sst:bridge:highlights_restored`, `sst:bridge:error`.
-- **Parent -> Lecture:** `sst:bridge:init`, `sst:bridge:restore_highlights`, `sst:bridge:navigate_section`, `sst:bridge:jump_annotation`, `sst:bridge:request_outline`, `sst:bridge:set_theme`, `sst:bridge:set_reader_settings`.
+- **Lecture -> Parent:** `sst:bridge:ready`, `sst:bridge:toc`, `sst:bridge:selection`, `sst:bridge:highlight_click`, `sst:bridge:highlight_hover`, `sst:bridge:highlight_hover_end`, `sst:bridge:reading_position`, `sst:bridge:interaction`, `sst:bridge:highlights_restored`, `sst:bridge:error`, `sst:bridge:resize`.
+- **Parent -> Lecture:** `sst:bridge:init` (`theme`, optional `settings`), `sst:bridge:restore_highlights` (`highlights`, optional `append`), `sst:bridge:navigate_section`, `sst:bridge:jump_annotation`, `sst:bridge:request_outline`, `sst:bridge:set_theme`, `sst:bridge:set_reader_settings` (`fontScale`, `reducedMotion`).

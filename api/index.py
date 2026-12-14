@@ -11,11 +11,13 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
 
 from api.core.collections import Collections
 from api.core.config import settings
-from api.core.logging_config import configure_logging
+from api.core.logging_config import configure_logging, redact_sensitive_text
 from api.core.moderation_providers import close_moderation_clients
+from api.core.security import is_dev_mock_login_allowed
 from api.core.upstash import close_upstash_clients
 from api.core.database import (
     close_mongo_client,
@@ -30,6 +32,7 @@ from api.core.dependencies import (
     get_current_student,
     get_user_max_allowed_term,
     require_note_access,
+    shutdown_db_read_executor,
 )
 from api.core.timing import (
     reset_request_timer,
@@ -54,7 +57,41 @@ configure_logging(json_logs=settings.is_production, level=logging.INFO)
 logger = logging.getLogger("api.main")
 
 
+def _scrub_sentry_value(val):
+    if isinstance(val, str):
+        return redact_sensitive_text(val)
+    if isinstance(val, dict):
+        sensitive_keys = {
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "set-cookie",
+            "x-csrf-token",
+            "x-smoke-secret",
+            "x-debug-timing",
+            "x-api-key",
+            "x-amz-security-token",
+            "access_token",
+            "refresh_token",
+            "csrf_token",
+            "id_token",
+            "password",
+            "secret",
+            "token",
+        }
+        return {
+            k: ("[REDACTED]" if str(k).lower() in sensitive_keys else _scrub_sentry_value(v))
+            for k, v in val.items()
+        }
+    if isinstance(val, list):
+        return [_scrub_sentry_value(item) for item in val]
+    return val
+
+
 def _scrub_sentry_event(event, _hint):
+    if not isinstance(event, dict):
+        return event
+    event.pop("user", None)
     request_data = event.get("request")
     if isinstance(request_data, dict):
         request_data.pop("cookies", None)
@@ -63,12 +100,25 @@ def _scrub_sentry_event(event, _hint):
             for key in list(headers.keys()):
                 if key.lower() in {
                     "authorization",
+                    "proxy-authorization",
                     "cookie",
+                    "set-cookie",
                     "x-csrf-token",
                     "x-smoke-secret",
                     "x-debug-timing",
+                    "x-api-key",
+                    "x-amz-security-token",
                 }:
                     headers[key] = "[REDACTED]"
+                elif isinstance(headers[key], str):
+                    headers[key] = redact_sensitive_text(headers[key])
+        for req_field in ("url", "query_string", "data"):
+            if req_field in request_data:
+                request_data[req_field] = _scrub_sentry_value(request_data[req_field])
+
+    for top_field in ("message", "logentry", "breadcrumbs", "exception"):
+        if top_field in event:
+            event[top_field] = _scrub_sentry_value(event[top_field])
     return event
 
 
@@ -144,6 +194,10 @@ async def lifespan(app: FastAPI):
             await run_in_threadpool(close_mongo_client)
         except Exception as exc:
             logger.warning("Cleanup error closing MongoDB client: %s", exc)
+        try:
+            await run_in_threadpool(shutdown_db_read_executor)
+        except Exception as exc:
+            logger.warning("Cleanup error shutting down DB read executor: %s", exc)
 
 
 app = FastAPI(
@@ -211,12 +265,13 @@ _MAX_API_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
 
 
 def _apply_security_headers(response) -> None:
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-    response.headers.setdefault("X-Frame-Options", "DENY")
-    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    headers = response.headers
+    headers.setdefault("X-Content-Type-Options", "nosniff")
+    headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    headers.setdefault("X-Frame-Options", "DENY")
+    headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     if settings.is_production:
-        response.headers.setdefault(
+        headers.setdefault(
             "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
         )
 
@@ -227,6 +282,20 @@ def _body_too_large_response(req_id: str) -> JSONResponse:
         content={
             "error": "PAYLOAD_TOO_LARGE",
             "message": "Request body exceeds maximum allowed size (2 MiB).",
+            "request_id": req_id,
+        },
+    )
+    resp.headers["X-Request-ID"] = req_id
+    _apply_security_headers(resp)
+    return resp
+
+
+def _bad_content_length_response(req_id: str) -> JSONResponse:
+    resp = JSONResponse(
+        status_code=400,
+        content={
+            "error": "BAD_REQUEST",
+            "message": "Invalid or conflicting Content-Length header.",
             "request_id": req_id,
         },
     )
@@ -249,22 +318,38 @@ class ApiBodyLimitMiddleware:
 
         method = (scope.get("method") or "").upper()
         path = scope.get("path") or ""
-        if method not in ("POST", "PUT", "PATCH") or not path.startswith("/api/"):
+        if method not in ("POST", "PUT", "PATCH", "DELETE") or not path.startswith("/api/"):
             await self.app(scope, receive, send)
             return
 
-        req_headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
-        req_id_raw = (req_headers.get(b"x-request-id") or b"").decode("latin-1").strip()
-        req_id = req_id_raw if _SAFE_REQ_ID_RE.match(req_id_raw) else str(uuid.uuid4())
+        raw_headers = scope.get("headers") or []
+        req_headers = {k.lower(): v for k, v in raw_headers}
+        existing_req_id = (scope.get("state") or {}).get("request_id")
+        if existing_req_id:
+            req_id = str(existing_req_id)
+        else:
+            req_id_raw = (req_headers.get(b"x-request-id") or b"").decode("latin-1").strip()
+            req_id = req_id_raw if _SAFE_REQ_ID_RE.match(req_id_raw) else str(uuid.uuid4())
+            scope.setdefault("state", {})["request_id"] = req_id
 
-        raw_cl = req_headers.get(b"content-length")
-        if raw_cl is not None:
-            try:
-                if int(raw_cl.decode("ascii").strip()) > self.max_bytes:
-                    await _body_too_large_response(req_id)(scope, receive, send)
+        cl_values = [
+            v.decode("latin-1").strip()
+            for k, v in raw_headers
+            if k.lower() == b"content-length"
+        ]
+        if cl_values:
+            parsed_cls: list[int] = []
+            for raw_val in cl_values:
+                if not raw_val or not raw_val.isascii() or not raw_val.isdigit():
+                    await _bad_content_length_response(req_id)(scope, receive, send)
                     return
-            except ValueError:
-                pass
+                parsed_cls.append(int(raw_val))
+            if len(set(parsed_cls)) > 1:
+                await _bad_content_length_response(req_id)(scope, receive, send)
+                return
+            if parsed_cls[0] > self.max_bytes:
+                await _body_too_large_response(req_id)(scope, receive, send)
+                return
 
         chunks: list[bytes] = []
         total_bytes = 0
@@ -273,7 +358,6 @@ class ApiBodyLimitMiddleware:
             message = await receive()
             msg_type = message.get("type")
             if msg_type == "http.disconnect":
-                await _body_too_large_response(req_id)(scope, receive, send)
                 return
             if msg_type != "http.request":
                 break
@@ -298,37 +382,74 @@ class ApiBodyLimitMiddleware:
         await self.app(scope, replay_receive, send)
 
 
+class RequestContextLoggingMiddleware:
+    """Pure ASGI middleware setting request_id, security headers, Server-Timing, and access logs."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        raw_headers = scope.get("headers") or []
+        req_headers = {k.lower(): v for k, v in raw_headers}
+        existing_req_id = (scope.get("state") or {}).get("request_id")
+        if existing_req_id:
+            req_id = str(existing_req_id)
+        else:
+            incoming = (req_headers.get(b"x-request-id") or b"").decode("latin-1").strip()
+            req_id = incoming if _SAFE_REQ_ID_RE.match(incoming) else str(uuid.uuid4())
+        scope.setdefault("state", {})["request_id"] = req_id
+
+        timer, timer_token = start_request_timer()
+        start = time.perf_counter()
+        captured_status: int | None = None
+        request_obj = Request(scope)
+
+        async def wrapped_send(message):
+            nonlocal captured_status
+            if message.get("type") == "http.response.start":
+                captured_status = int(message.get("status", 200))
+                duration_ms = round((time.perf_counter() - start) * 1000, 2)
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-ID"] = req_id
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+                headers.setdefault("X-Frame-Options", "DENY")
+                headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+                if settings.is_production:
+                    headers.setdefault(
+                        "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+                    )
+                if should_expose_server_timing(request_obj, settings):
+                    headers["Server-Timing"] = timer.format_server_timing(duration_ms)
+            await send(message)
+
+        try:
+            await self.app(scope, receive, wrapped_send)
+        finally:
+            duration_ms = round((time.perf_counter() - start) * 1000, 2)
+            timings_dict = timer.to_log_dict(duration_ms)
+            reset_request_timer(timer_token)
+            logger.info(
+                json.dumps(
+                    {
+                        "event": "http_request",
+                        "request_id": req_id,
+                        "method": scope.get("method", ""),
+                        "path": scope.get("path", ""),
+                        "status_code": captured_status if captured_status is not None else 499,
+                        "duration_ms": duration_ms,
+                        "timings": timings_dict,
+                    }
+                )
+            )
+
+
 app.add_middleware(ApiBodyLimitMiddleware, max_bytes=_MAX_API_BODY_BYTES)
-
-
-@app.middleware("http")
-async def request_context_logging_middleware(request: Request, call_next):
-    req_id = _get_or_create_request_id(request)
-    timer, timer_token = start_request_timer()
-    start = time.perf_counter()
-    try:
-        response = await call_next(request)
-    finally:
-        reset_request_timer(timer_token)
-    duration_ms = round((time.perf_counter() - start) * 1000, 2)
-    response.headers["X-Request-ID"] = req_id
-    _apply_security_headers(response)
-    if should_expose_server_timing(request, settings):
-        response.headers["Server-Timing"] = timer.format_server_timing(duration_ms)
-    logger.info(
-        json.dumps(
-            {
-                "event": "http_request",
-                "request_id": req_id,
-                "method": request.method,
-                "path": request.url.path,
-                "status_code": response.status_code,
-                "duration_ms": duration_ms,
-                "timings": timer.to_log_dict(duration_ms),
-            }
-        )
-    )
-    return response
+app.add_middleware(RequestContextLoggingMiddleware)
 
 
 # Registered last so CORS wraps outermost around logging, body-limit, and responses.
@@ -527,6 +648,7 @@ async def get_curriculum_config():
         "terms_per_year": settings.TERMS_PER_YEAR,
         "academic_start_month": settings.ACADEMIC_START_MONTH,
         "allowed_domain": settings.GOOGLE_ALLOWED_HD or "sst.scaler.com",
+        "allow_dev_mock_login": is_dev_mock_login_allowed(),
     }
 
 

@@ -76,7 +76,15 @@ let refreshIsForced = false;
 const authSyncListeners = new Set<(event: AuthSyncEvent) => void>();
 let broadcastChannel: BroadcastChannel | null = null;
 
+export function getAuthEpoch(): number {
+  return authEpoch;
+}
+
 function readSharedRefreshState(): { user: User; csrfToken: string; ts: number } | null {
+  const now = Date.now();
+  if (lastRefreshedState && now - lastRefreshedState.ts > RECENT_REFRESH_WINDOW_MS) {
+    lastRefreshedState = null;
+  }
   if (typeof window === 'undefined') return lastRefreshedState;
   const raw = safeStorageGet(window.localStorage, SHARED_REFRESH_STORAGE_KEY);
   if (!raw) return lastRefreshedState;
@@ -89,13 +97,18 @@ function readSharedRefreshState(): { user: User; csrfToken: string; ts: number }
       typeof parsed.csrfToken === 'string' &&
       typeof parsed.ts === 'number'
     ) {
+      if (now - parsed.ts > RECENT_REFRESH_WINDOW_MS) {
+        safeStorageRemove(window.localStorage, SHARED_REFRESH_STORAGE_KEY);
+        return lastRefreshedState;
+      }
       if (!lastRefreshedState || parsed.ts >= lastRefreshedState.ts) {
         lastRefreshedState = parsed;
       }
       return parsed;
     }
+    safeStorageRemove(window.localStorage, SHARED_REFRESH_STORAGE_KEY);
   } catch {
-    // Ignore malformed shared state
+    safeStorageRemove(window.localStorage, SHARED_REFRESH_STORAGE_KEY);
   }
   return lastRefreshedState;
 }

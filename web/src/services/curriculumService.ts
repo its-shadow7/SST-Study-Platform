@@ -6,6 +6,7 @@ export interface CurriculumConfig {
   terms_per_year: number;
   academic_start_month: number;
   allowed_domain: string;
+  allow_dev_mock_login?: boolean;
 }
 
 export const DEFAULT_CURRICULUM_CONFIG: CurriculumConfig = {
@@ -13,6 +14,7 @@ export const DEFAULT_CURRICULUM_CONFIG: CurriculumConfig = {
   terms_per_year: 4,
   academic_start_month: 7,
   allowed_domain: 'sst.scaler.com',
+  allow_dev_mock_login: false,
 };
 
 let cachedConfig: CurriculumConfig | null = null;
@@ -37,6 +39,7 @@ export async function fetchCurriculumConfig(): Promise<CurriculumConfig> {
           academic_start_month:
             typeof data.academic_start_month === 'number' ? data.academic_start_month : 7,
           allowed_domain: data.allowed_domain || 'sst.scaler.com',
+          allow_dev_mock_login: Boolean(data.allow_dev_mock_login),
         };
         return cachedConfig;
       }

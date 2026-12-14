@@ -49,11 +49,13 @@ class _InMemoryUsersRepo:
         is_special: bool,
     ) -> dict:
         user = self._store.upsert_user(
-            sub, email, display_name, avatar_url=avatar_url, is_special=is_special
+            sub,
+            email,
+            display_name,
+            avatar_url=avatar_url,
+            is_special=is_special,
+            batch_info=batch_info,
         )
-        user["batch_year"] = batch_info.get("batch_year")
-        user["year_of_study"] = batch_info.get("year_of_study")
-        user["max_allowed_term"] = batch_info.get("max_allowed_term")
         out = dict(user)
         out["user_id"] = str(out["_id"])
         return out
@@ -67,11 +69,22 @@ class _InMemoryUsersRepo:
     def delete_cascade(self, user_id: str, raw_id: Any = None) -> None:
         self._store.delete_user(user_id)
 
-    def create_session(self, user_id: str, refresh_hash: str, expires_at: datetime) -> None:
-        self._store.create_session(user_id, refresh_hash, expires_at)
+    def create_session(
+        self,
+        user_id: str,
+        refresh_hash: str,
+        expires_at: datetime,
+        absolute_expires_at: Optional[datetime] = None,
+    ) -> None:
+        self._store.create_session(
+            user_id, refresh_hash, expires_at, absolute_expires_at=absolute_expires_at
+        )
 
     def get_active_session(self, refresh_hash: str) -> Optional[dict]:
         return self._store.get_active_session(refresh_hash)
+
+    def get_session_by_any_token_hash(self, refresh_hash: str) -> Optional[dict]:
+        return self._store.get_session_by_any_token_hash(refresh_hash)
 
     def rotate_session(self, old_hash: str, new_hash: str, new_expires: datetime) -> bool:
         return self._store.rotate_session(old_hash, new_hash, new_expires)
@@ -82,13 +95,21 @@ class _InMemoryUsersRepo:
         new_hash: str,
         new_expires: datetime,
         grace_seconds: int = 10,
+        revoke_on_replay: bool = True,
     ) -> Tuple[str, Optional[dict]]:
         return self._store.consume_refresh_session(
-            old_hash, new_hash, new_expires, grace_seconds=grace_seconds
+            old_hash,
+            new_hash,
+            new_expires,
+            grace_seconds=grace_seconds,
+            revoke_on_replay=revoke_on_replay,
         )
 
     def revoke_session(self, refresh_hash: str) -> None:
         self._store.revoke_session(refresh_hash)
+
+    def purge_expired_refresh_tokens(self, now_utc: Optional[datetime] = None) -> int:
+        return self._store.purge_expired_refresh_tokens(now_utc=now_utc)
 
     def list_pending_deletions(self, limit: int = 50) -> List[dict]:
         safe_limit = max(1, min(int(limit), 500))
@@ -469,7 +490,7 @@ class _InMemoryCommentsRepo:
     ) -> Tuple[dict, bool]:
         with self._store._comment_lock:
             c = self._store.get_comment_by_id(comment_id)
-            if not c:
+            if not c or c.get("status", "published") not in ("published", "reported"):
                 raise KeyError(comment_id)
 
             was_quarantined = c.get("status") == "quarantined"
@@ -563,22 +584,8 @@ class _InMemoryCommentsRepo:
         )
         return page, total, next_cursor, has_more
 
-    def resolve_moderation(self, comment_id: str, action: str) -> dict:
-        c = self._store.get_comment_by_id(comment_id)
-        if not c:
-            raise KeyError(comment_id)
-        if action == "approve":
-            c["status"] = "published"
-            c["reported_by"] = []
-            c["report_history"] = []
-            c["moderation_reasons"] = []
-        elif action == "delete":
-            c["status"] = "deleted"
-            c["content"] = "[Deleted]"
-        else:
-            raise ValueError(action)
-        c["updated_at"] = datetime.now(timezone.utc).isoformat()
-        return dict(c)
+    def resolve_moderation(self, comment_id: str, action: str) -> Optional[dict]:
+        return self._store.resolve_moderation(comment_id, action)
 
     def add_audit_log(
         self,
@@ -726,8 +733,16 @@ class _InMemoryQuizzesRepo:
     def get_attempt(self, user_id: str, note_id: str) -> Optional[dict]:
         return self._store.get_quiz_attempt(user_id, note_id)
 
-    def save_attempt(self, user_id: str, note_id: str, data: dict) -> dict:
-        return self._store.save_quiz_attempt(user_id, note_id, data)
+    def save_attempt(
+        self,
+        user_id: str,
+        note_id: str,
+        data: dict,
+        expected_revision: Optional[int] = None,
+    ) -> dict:
+        return self._store.save_quiz_attempt(
+            user_id, note_id, data, expected_revision=expected_revision
+        )
 
     def delete_attempt(self, user_id: str, note_id: str) -> bool:
         return self._store.delete_quiz_attempt(user_id, note_id)
@@ -813,7 +828,7 @@ class _InMemoryAnnotationsRepo:
             self._store.annotations[ann_id] = doc
             return dict(doc)
 
-    def list_for_user(
+    def _filter_user_annotations(
         self,
         user_id: str,
         lecture_id: Optional[str] = None,
@@ -824,10 +839,9 @@ class _InMemoryAnnotationsRepo:
         status: Optional[str] = None,
         has_note: Optional[bool] = None,
         sort: str = "newest",
-        limit: int = 50,
-        offset: int = 0,
-    ):
-        items = [dict(a) for a in self._store.annotations.values() if a.get("user_id") == user_id]
+    ) -> List[dict]:
+        with self._store._annotation_lock:
+            items = [dict(a) for a in self._store.annotations.values() if a.get("user_id") == user_id]
         if lecture_id:
             items = [a for a in items if a.get("lecture_id") == lecture_id]
         if color:
@@ -855,8 +869,37 @@ class _InMemoryAnnotationsRepo:
             key=lambda x: (x.get("created_at", ""), x.get("id", "")),
             reverse=(sort != "oldest"),
         )
+        return items
+
+    def list_for_user(
+        self,
+        user_id: str,
+        lecture_id: Optional[str] = None,
+        q: Optional[str] = None,
+        color: Optional[str] = None,
+        tag: Optional[str] = None,
+        collection_id: Optional[str] = None,
+        status: Optional[str] = None,
+        has_note: Optional[bool] = None,
+        sort: str = "newest",
+        limit: int = 50,
+        offset: int = 0,
+    ):
+        items = self._filter_user_annotations(
+            user_id=user_id,
+            lecture_id=lecture_id,
+            q=q,
+            color=color,
+            tag=tag,
+            collection_id=collection_id,
+            status=status,
+            has_note=has_note,
+            sort=sort,
+        )
         total = len(items)
-        sliced = items[max(0, offset) : max(0, offset) + max(1, min(limit, 100))]
+        start = max(0, offset)
+        safe_limit = max(1, min(limit, 100))
+        sliced = items[start : start + safe_limit]
         return sliced, total
 
     def list_for_user_cursor(
@@ -875,7 +918,7 @@ class _InMemoryAnnotationsRepo:
         cursor: Optional[str] = None,
         include_total: Optional[bool] = None,
     ) -> Tuple[List[dict], Optional[int], Optional[str], bool]:
-        items, raw_total = self.list_for_user(
+        items = self._filter_user_annotations(
             user_id=user_id,
             lecture_id=lecture_id,
             q=q,
@@ -885,9 +928,8 @@ class _InMemoryAnnotationsRepo:
             status=status,
             has_note=has_note,
             sort=sort,
-            limit=max(len(self._store.annotations), 10000),
-            offset=0,
         )
+        raw_total = len(items)
         should_count = include_total if include_total is not None else (cursor is None)
         total: Optional[int] = raw_total if should_count else None
         safe_limit = max(1, min(limit, 100))

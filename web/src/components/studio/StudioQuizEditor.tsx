@@ -70,12 +70,90 @@ export const StudioQuizEditor: React.FC<StudioQuizEditorProps> = ({
 
       {activeQuestion && (
         <div className="space-y-4 pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label
+                htmlFor="studio-quiz-type"
+                className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+              >
+                Question Type
+              </label>
+              <select
+                id="studio-quiz-type"
+                value={activeQuestion.type}
+                onChange={(e) => {
+                  const nextType = e.target.value as 'single_choice' | 'multiple_choice';
+                  updateActiveQuestion((q) => ({
+                    ...q,
+                    type: nextType,
+                    correctOptionIds:
+                      nextType === 'single_choice' && (q.correctOptionIds?.length || 0) > 1
+                        ? [q.correctOptionIds![0]]
+                        : q.correctOptionIds,
+                  }));
+                }}
+                className="w-full text-xs px-3 py-2 rounded-lg bg-white dark:bg-[#141418] border border-zinc-200 dark:border-white/10 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500"
+              >
+                <option value="single_choice">Single Choice</option>
+                <option value="multiple_choice">Multiple Choice</option>
+              </select>
+            </div>
+            <div>
+              <label
+                htmlFor="studio-quiz-difficulty"
+                className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+              >
+                Difficulty
+              </label>
+              <select
+                id="studio-quiz-difficulty"
+                value={activeQuestion.difficulty}
+                onChange={(e) =>
+                  updateActiveQuestion((q) => ({
+                    ...q,
+                    difficulty: e.target.value as 'easy' | 'medium' | 'hard',
+                  }))
+                }
+                className="w-full text-xs px-3 py-2 rounded-lg bg-white dark:bg-[#141418] border border-zinc-200 dark:border-white/10 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500"
+              >
+                <option value="easy">Easy</option>
+                <option value="medium">Medium</option>
+                <option value="hard">Hard</option>
+              </select>
+            </div>
+            <div>
+              <label
+                htmlFor="studio-quiz-subtopic"
+                className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+              >
+                Subtopic
+              </label>
+              <input
+                id="studio-quiz-subtopic"
+                type="text"
+                value={activeQuestion.subtopic || ''}
+                onChange={(e) =>
+                  updateActiveQuestion((q) => ({
+                    ...q,
+                    subtopic: e.target.value || null,
+                  }))
+                }
+                placeholder="e.g. Routing Convergence"
+                className="w-full text-xs px-3 py-2 rounded-lg bg-white dark:bg-[#141418] border border-zinc-200 dark:border-white/10 text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500"
+              />
+            </div>
+          </div>
+
           <div className="flex items-center justify-between gap-3">
             <div className="flex-1">
-              <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+              <label
+                htmlFor="studio-quiz-prompt"
+                className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+              >
                 Question Prompt
               </label>
               <textarea
+                id="studio-quiz-prompt"
                 rows={2}
                 value={activeQuestion.question}
                 onChange={(e) => updateActiveQuestion((q) => ({ ...q, question: e.target.value }))}
@@ -84,7 +162,9 @@ export const StudioQuizEditor: React.FC<StudioQuizEditorProps> = ({
               />
             </div>
             <button
+              type="button"
               onClick={() => onRemoveQuestion(activeQuestionIdx)}
+              aria-label="Delete question"
               className="p-1.5 rounded-lg text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/20 border border-zinc-200 dark:border-white/10 self-start mt-6"
               title="Delete question"
             >
@@ -93,19 +173,34 @@ export const StudioQuizEditor: React.FC<StudioQuizEditorProps> = ({
           </div>
 
           <div className="space-y-2">
-            <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
-              Answer Options (Select the Radio for Correct Answer)
-            </label>
+            <span className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+              {activeQuestion.type === 'multiple_choice'
+                ? 'Answer Options (Check all Correct Answers)'
+                : 'Answer Options (Select the Radio for Correct Answer)'}
+            </span>
             {activeQuestion.options.map((opt, oIdx) => {
-              const isCorrect = activeQuestion.correctOptionIds?.includes(opt.id);
+              const isCorrect = activeQuestion.correctOptionIds?.includes(opt.id) ?? false;
+              const isMulti = activeQuestion.type === 'multiple_choice';
               return (
                 <div key={opt.id || oIdx} className="flex items-center gap-2">
                   <input
-                    type="radio"
+                    type={isMulti ? 'checkbox' : 'radio'}
                     name={`correct-${activeQuestion.id}`}
+                    aria-label={`Mark option ${opt.id} as correct`}
                     checked={isCorrect}
                     onChange={() =>
-                      updateActiveQuestion((q) => ({ ...q, correctOptionIds: [opt.id] }))
+                      updateActiveQuestion((q) => {
+                        if (q.type === 'multiple_choice') {
+                          const cur = new Set(q.correctOptionIds || []);
+                          if (cur.has(opt.id)) {
+                            cur.delete(opt.id);
+                          } else {
+                            cur.add(opt.id);
+                          }
+                          return { ...q, correctOptionIds: Array.from(cur) };
+                        }
+                        return { ...q, correctOptionIds: [opt.id] };
+                      })
                     }
                     className="accent-blue-600 w-4 h-4"
                   />
@@ -114,6 +209,7 @@ export const StudioQuizEditor: React.FC<StudioQuizEditorProps> = ({
                   </span>
                   <input
                     type="text"
+                    aria-label={`Option ${opt.id} text`}
                     value={opt.text}
                     onChange={(e) =>
                       updateActiveQuestion((q) => ({
@@ -131,10 +227,14 @@ export const StudioQuizEditor: React.FC<StudioQuizEditorProps> = ({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+            <label
+              htmlFor="studio-quiz-explanation"
+              className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+            >
               Explanation
             </label>
             <textarea
+              id="studio-quiz-explanation"
               rows={2}
               value={activeQuestion.explanation || ''}
               onChange={(e) =>

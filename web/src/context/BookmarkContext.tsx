@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, ReactNode } from 'react';
 import { api } from '@/services/apiClient';
 import { Bookmark, BookmarkListResponse } from '@/types/note';
 import { useAuth } from './AuthContext';
@@ -20,29 +20,39 @@ export const BookmarkProvider: React.FC<{ children: ReactNode }> = ({ children }
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [bookmarkedIds, setBookmarkedIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState<boolean>(false);
+  const requestIdRef = useRef<number>(0);
 
   const fetchBookmarks = async () => {
-    if (!user) {
+    const reqId = ++requestIdRef.current;
+    if (!user?.user_id) {
       setBookmarks([]);
       setBookmarkedIds(new Set());
+      setLoading(false);
       return;
     }
     setLoading(true);
     try {
       const res = await api.get<BookmarkListResponse>('/api/bookmarks');
+      if (requestIdRef.current !== reqId) return;
       setBookmarks(res.bookmarks || []);
       const ids = new Set((res.bookmarks || []).map((b) => b.note_id));
       setBookmarkedIds(ids);
     } catch (err) {
+      if (requestIdRef.current !== reqId) return;
       console.warn('Failed to load bookmarks', err);
     } finally {
-      setLoading(false);
+      if (requestIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    fetchBookmarks();
-  }, [user]);
+    void fetchBookmarks();
+    return () => {
+      requestIdRef.current += 1;
+    };
+  }, [user?.user_id]);
 
   const isBookmarked = (noteId: string): boolean => {
     return bookmarkedIds.has(noteId);

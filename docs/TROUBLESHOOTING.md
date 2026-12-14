@@ -21,10 +21,16 @@
 - `ENVIRONMENT=production` fails closed if MongoDB `ping` fails at startup or during readiness checks.
 - Verify `MONGODB_URI`, IP allowlisting on MongoDB Atlas, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, and RS256 keypair env vars.
 
-### HTML Lecture Iframe Fails to Load
-- Verify `CONTENT_ORIGIN` matches the deployed Cloudflare Worker URL (no trailing slash).
+### HTML Lecture Iframe Fails to Load or Times Out
+- Verify `CONTENT_ORIGIN` matches the deployed Cloudflare Worker URL (no trailing slash) and `APP_ORIGIN` in `wrangler.toml` is a valid `http://` or `https://` URL (the Worker validates `APP_ORIGIN` via `new URL(...)` and fails closed with `500` if malformed).
 - Confirm `CONTENT_CAPABILITY_SECRET` matches between Vercel (`api`) and Cloudflare Worker secrets.
+- Verify `vercel.json` `Content-Security-Policy` `frame-src` permits your `CONTENT_ORIGIN` (`https://*.workers.dev` or your custom domain).
+- If the iframe displays **"Lecture session timed out or expired"**, the 15-second `sst:bridge:ready` handshake timed out or the capability token expired while backgrounded — click **Reload Session** to mint a fresh session.
 - Check Cloudflare Worker `bundle_checksum` verification in `.github/workflows/lecture-release.yml`.
+
+### Backup / Restore CLI Refuses Plaintext or Mismatched Database
+- In production, `scripts/backup_restore.py backup` requires `BACKUP_ENCRYPTION_KEY` (32-byte base64url), `BACKUP_ENCRYPTION_PASSPHRASE`, or a `0o600` `--key-file`; plaintext exports are only permitted outside production with `--allow-plaintext`.
+- Restores require `--target-db` matching the active MongoDB database name, `--confirm` (or `--dry-run`), and `--allow-production` when targeting production.
 
 ## 3. CI & Tooling
 - **Linting:** `ruff check api/ scripts/ tests/`

@@ -23,7 +23,17 @@ function findDuplicates(items) {
   return Array.from(dups);
 }
 
-export function validateLectureDir(lectureDir, expectedId = null) {
+const QUALITY_SECTIONS = [
+  { name: 'learning objectives', pattern: /\blearning\s+objectives?\b/i },
+  { name: 'prerequisites', pattern: /\bprerequisites?\b/i },
+  { name: 'worked example', pattern: /\bworked\s+examples?\b/i },
+  { name: 'misconceptions', pattern: /\b(?:common\s+)?misconceptions?\b/i },
+  { name: 'takeaways', pattern: /\b(?:key\s+)?takeaways?\b/i },
+  { name: 'references', pattern: /\breferences?\b/i },
+];
+
+export function validateLectureDir(lectureDir, expectedId = null, options = {}) {
+  const strictQuality = Boolean(options?.strictQuality);
   const errors = [];
   const warnings = [];
   let metadata = null;
@@ -113,13 +123,14 @@ export function validateLectureDir(lectureDir, expectedId = null) {
       errors.push(`Duplicate data-sst-block-id values: ${dupBlocks.join(', ')}`);
     }
 
-    // Check for external unversioned CDN resources in script/link/img
-    const resourceRe = /<(?:script|link|img)\b[^>]*\b(?:src|href)\s*=\s*["']([^"']+)["'][^>]*>/gi;
+    // Check for external or protocol-relative URLs in script/link/img/video/audio/iframe/source
+    const resourceRe =
+      /<(?:script|link|img|video|audio|iframe|source)\b[^>]*\b(?:src|href)\s*=\s*["']([^"']+)["'][^>]*>/gi;
     let rm;
     while ((rm = resourceRe.exec(html)) !== null) {
       const ref = rm[1].trim();
-      if (/^https?:\/\//i.test(ref)) {
-        errors.push(`External URL is forbidden in lecture HTML: "${ref}". Store assets locally.`);
+      if (/^(?:https?:)?\/\//i.test(ref)) {
+        errors.push(`External or protocol-relative URL is forbidden in lecture HTML: "${ref}". Store assets locally.`);
         continue;
       }
       if (ref.startsWith('/') && !ref.startsWith('//')) {
@@ -131,6 +142,40 @@ export function validateLectureDir(lectureDir, expectedId = null) {
         const publicPath = path.join(lectureDir, 'public', cleanRef);
         if (!fs.existsSync(directPath) && !fs.existsSync(publicPath)) {
           errors.push(`Missing local asset referenced by index.html: "${ref}"`);
+        }
+      }
+    }
+
+    // Check <img> elements for non-empty alt attributes
+    const imgRe = /<img\b([^>]*)>/gi;
+    let imgMatch;
+    while ((imgMatch = imgRe.exec(html)) !== null) {
+      const attrs = imgMatch[1];
+      const altMatch = attrs.match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      const altValue = altMatch ? (altMatch[1] ?? altMatch[2] ?? '').trim() : '';
+      if (!altValue) {
+        const msg = `Image element is missing a non-empty alt attribute: ${imgMatch[0].slice(0, 80)}`;
+        if (strictQuality) {
+          errors.push(msg);
+        } else {
+          warnings.push(msg);
+        }
+      }
+    }
+
+    // Check structural pedagogical sections (warnings by default, errors with --strict-quality)
+    const strippedHtml = html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ');
+    const searchableText = `${sectionIds.join(' ')} ${strippedHtml}`;
+    for (const section of QUALITY_SECTIONS) {
+      if (!section.pattern.test(searchableText)) {
+        const msg = `Lecture HTML is missing structural pedagogical section: "${section.name}".`;
+        if (strictQuality) {
+          errors.push(msg);
+        } else {
+          warnings.push(msg);
         }
       }
     }

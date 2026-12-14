@@ -10,6 +10,8 @@ from typing import Any, Dict
 
 _SECRET_PATTERNS = (
     (re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"(Basic\s+)[A-Za-z0-9+/=]+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"((?:X-Amz-)?Signature\s*=\s*)[0-9a-fA-F]{16,}", re.IGNORECASE), r"\1[REDACTED]"),
     (
         re.compile(
             r'(["\']?(?:access_token|refresh_token|csrf_token|sst_access|sst_refresh|sst_csrf|token|password|secret|api_key)["\']?\s*[=:]\s*["\']?)[^"\'\s,;}\]]+',
@@ -25,13 +27,18 @@ _SECRET_PATTERNS = (
         r"\1[REDACTED]",
     ),
     (
-        re.compile(r"(/c/)[A-Za-z0-9\-_.~+/=]+(/)", re.IGNORECASE),
-        r"\1[REDACTED]\2",
+        re.compile(r"(/c/)[A-Za-z0-9\-_.~+/=]+(?=/|\?|\s|$)", re.IGNORECASE),
+        r"\1[REDACTED]",
     ),
     (
         re.compile(r"(mongodb(?:\+srv)?://[^:\s/@]+:)[^\s]+(@[^\s/]+)", re.IGNORECASE),
         r"\1[REDACTED]\2",
     ),
+    (
+        re.compile(r"(rediss?://[^:\s/@]*:)[^\s/@]+(@[^\s/]+)", re.IGNORECASE),
+        r"\1[REDACTED]\2",
+    ),
+    (re.compile(r"\bsk-[A-Za-z0-9\-_]{16,}\b"), "[REDACTED]"),
 )
 
 

@@ -7,6 +7,7 @@ import { HighlightsPanel } from '@/features/annotations/HighlightsPanel';
 interface RightSidebarProps {
   noteId: string;
   sections: NoteSection[];
+  externalActiveSectionId?: string;
   onNavigateSection?: (sectionId: string) => void;
   annotations?: AnnotationItem[];
   detachedAnnotationIds?: Set<string>;
@@ -17,6 +18,7 @@ interface RightSidebarProps {
 
 export const RightSidebar: React.FC<RightSidebarProps> = ({
   sections,
+  externalActiveSectionId,
   onNavigateSection,
   annotations,
   detachedAnnotationIds,
@@ -27,13 +29,14 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   const [activeTab, setActiveTab] = useState<'outline' | 'highlights'>('outline');
   const [activeSectionId, setActiveSectionId] = useState<string>('');
   const supportsHighlights = Array.isArray(annotations);
+  const effectiveActiveSectionId = externalActiveSectionId || activeSectionId;
 
-  // Intersection observer for Table of Contents
+  // Intersection observer for Table of Contents (parent DOM sections)
   useEffect(() => {
-    if (sections.length > 0 && !activeSectionId) {
+    if (sections.length > 0 && !sections.some((s) => s.section_id === activeSectionId)) {
       setActiveSectionId(sections[0].section_id);
     }
-    if (typeof IntersectionObserver === 'undefined') {
+    if (externalActiveSectionId !== undefined || typeof IntersectionObserver === 'undefined') {
       return;
     }
 
@@ -59,7 +62,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
     });
 
     return () => observer.disconnect();
-  }, [sections, activeSectionId]);
+  }, [sections, activeSectionId, externalActiveSectionId]);
 
   const scrollToSection = (sectionId: string) => {
     if (onNavigateSection) {
@@ -71,7 +74,11 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
       document.getElementById(sectionId) ||
       document.getElementById(`section-${sectionId}`);
     if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const reducedMotion = Boolean(
+        typeof window.matchMedia === 'function' &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      );
+      el.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' });
       setActiveSectionId(sectionId);
     }
   };
@@ -83,9 +90,15 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
     >
       <div className="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 shrink-0">
         {supportsHighlights ? (
-          <div className="flex items-center p-0.5 rounded-md bg-[var(--bg-subtle)] border border-[var(--border-subtle)] text-xs w-full">
+          <div
+            role="tablist"
+            aria-label="Lecture inspector panels"
+            className="flex items-center p-0.5 rounded-md bg-[var(--bg-subtle)] border border-[var(--border-subtle)] text-xs w-full"
+          >
             <button
               type="button"
+              role="tab"
+              aria-selected={activeTab === 'outline'}
               onClick={() => setActiveTab('outline')}
               className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1 rounded transition-colors ${
                 activeTab === 'outline'
@@ -98,6 +111,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={activeTab === 'highlights'}
               onClick={() => setActiveTab('highlights')}
               className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1 rounded transition-colors ${
                 activeTab === 'highlights'
@@ -131,7 +146,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
         <div className="flex-1 py-4 pl-5 pr-3 overflow-y-auto">
           <nav className="flex flex-col space-y-1 text-sm" aria-label="Page sections">
             {sections.map((sec) => {
-              const isActive = sec.section_id === activeSectionId;
+              const isActive = sec.section_id === effectiveActiveSectionId;
               return (
                 <button
                   key={sec.section_id}

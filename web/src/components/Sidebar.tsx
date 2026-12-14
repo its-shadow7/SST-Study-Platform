@@ -125,8 +125,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div className="flex items-center gap-1">
             <button
               onClick={onToggleZenMode}
-              title={isZenMode ? 'Expand sidebar' : 'Zen Mode (collapse sidebar)'}
-              aria-label={isZenMode ? 'Expand navigation sidebar' : 'Zen mode (collapse sidebar)'}
+              title={isZenMode ? 'Expand sidebar (Alt+Shift+F)' : 'Focus mode: collapse sidebar (Alt+Shift+F)'}
+              aria-label={isZenMode ? 'Expand navigation sidebar (Alt+Shift+F)' : 'Focus mode: collapse sidebar (Alt+Shift+F)'}
               className="p-1.5 rounded-md text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/5 transition-colors hidden lg:flex"
             >
               <PanelLeftClose className="w-4 h-4" />

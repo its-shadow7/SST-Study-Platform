@@ -80,7 +80,42 @@ function b64urlToBytes(b64url) {
   return bytes;
 }
 
-export async function verifyCapability(
+const DEFAULT_APP_ORIGIN = 'https://sst-study-platform.vercel.app';
+const ERROR_SECURITY_HEADERS = {
+  'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+};
+
+function errorResponse(status, body, extraHeaders = {}) {
+  return new Response(body, {
+    status,
+    headers: {
+      ...ERROR_SECURITY_HEADERS,
+      ...extraHeaders,
+    },
+  });
+}
+
+function parseSafeAppOrigin(rawOrigin) {
+  if (rawOrigin === undefined || rawOrigin === null) {
+    return DEFAULT_APP_ORIGIN;
+  }
+  if (typeof rawOrigin !== 'string' || !rawOrigin.trim()) {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawOrigin.trim());
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.origin === 'null') {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyCapabilityWithDetails(
   token,
   noteId,
   version,
@@ -88,13 +123,25 @@ export async function verifyCapability(
   nowSec = Math.floor(Date.now() / 1000)
 ) {
   try {
-    if (!token || typeof token !== 'string' || !secret || typeof secret !== 'string' || secret.length < 32) {
-      return false;
+    if (
+      !token ||
+      typeof token !== 'string' ||
+      !secret ||
+      typeof secret !== 'string' ||
+      secret.length < 32 ||
+      typeof noteId !== 'string' ||
+      !noteId ||
+      !Number.isInteger(version) ||
+      version < 1 ||
+      typeof nowSec !== 'number' ||
+      !Number.isFinite(nowSec)
+    ) {
+      return { valid: false, exp: null };
     }
     const parts = token.split('.');
-    if (parts.length !== 2) return false;
+    if (parts.length !== 2) return { valid: false, exp: null };
     const [payloadB64, sigB64] = parts;
-    if (!payloadB64 || !sigB64) return false;
+    if (!payloadB64 || !sigB64) return { valid: false, exp: null };
 
     const enc = new TextEncoder();
     const key = await crypto.subtle.importKey(
@@ -110,17 +157,39 @@ export async function verifyCapability(
       b64urlToBytes(sigB64),
       enc.encode(payloadB64)
     );
-    if (!ok) return false;
+    if (!ok) return { valid: false, exp: null };
 
     const payload = JSON.parse(new TextDecoder().decode(b64urlToBytes(payloadB64)));
-    if (!payload || typeof payload !== 'object') return false;
-    if (payload.n !== noteId) return false;
-    if (Number(payload.v) !== Number(version)) return false;
-    if (!Number.isFinite(Number(payload.exp)) || Number(payload.exp) < nowSec) return false;
-    return true;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return { valid: false, exp: null };
+    }
+    if (typeof payload.n !== 'string' || payload.n !== noteId) {
+      return { valid: false, exp: null };
+    }
+    if (!Number.isInteger(payload.v) || payload.v !== version) {
+      return { valid: false, exp: null };
+    }
+    if (
+      !Number.isInteger(payload.exp) ||
+      payload.exp < nowSec
+    ) {
+      return { valid: false, exp: null };
+    }
+    return { valid: true, exp: payload.exp };
   } catch {
-    return false;
+    return { valid: false, exp: null };
   }
+}
+
+export async function verifyCapability(
+  token,
+  noteId,
+  version,
+  secret,
+  nowSec = Math.floor(Date.now() / 1000)
+) {
+  const result = await verifyCapabilityWithDetails(token, noteId, version, secret, nowSec);
+  return result.valid;
 }
 
 export default {
@@ -138,30 +207,37 @@ export default {
     }
 
     if (request.method !== 'GET' && request.method !== 'HEAD') {
-      return new Response('Method Not Allowed', { status: 405 });
+      return errorResponse(405, 'Method Not Allowed', { Allow: 'GET, HEAD, OPTIONS' });
     }
 
     const url = new URL(request.url);
     const parsed = parseProtectedPath(url.pathname);
     if (!parsed) {
-      return new Response('Not Found', { status: 404 });
+      return errorResponse(404, 'Not Found');
     }
 
     const secret = typeof env?.CONTENT_CAPABILITY_SECRET === 'string' ? env.CONTENT_CAPABILITY_SECRET : '';
-    if (secret.length < 32) {
-      return new Response('Content gateway misconfigured', { status: 500 });
+    const appOrigin = parseSafeAppOrigin(env?.APP_ORIGIN);
+    if (secret.length < 32 || !appOrigin) {
+      return errorResponse(500, 'Content gateway misconfigured');
     }
 
+    const nowSec = Math.floor(Date.now() / 1000);
     const { token, noteId, version, assetPath } = parsed;
-    const valid = await verifyCapability(token, noteId, version, secret);
-    if (!valid) {
-      return new Response('Forbidden', { status: 403 });
+    const { valid, exp } = await verifyCapabilityWithDetails(token, noteId, version, secret, nowSec);
+    if (!valid || exp === null) {
+      return errorResponse(403, 'Forbidden');
     }
 
     const assetUrl = new URL(`/lectures/${noteId}/versions/${version}/${assetPath}`, url.origin);
     const assetResponse = await env.ASSETS.fetch(new Request(assetUrl.toString(), { method: 'GET' }));
     if (!assetResponse || assetResponse.status !== 200) {
-      return new Response('Not Found', { status: 404 });
+      await assetResponse?.body?.cancel();
+      return errorResponse(404, 'Not Found');
+    }
+
+    if (request.method === 'HEAD') {
+      await assetResponse.body?.cancel();
     }
 
     const ext = assetPath.split('.').pop()?.toLowerCase() || '';
@@ -171,7 +247,7 @@ export default {
       'application/octet-stream';
 
     const prefixUrl = `${url.origin}/c/${token}/lectures/${noteId}/versions/${version}/`;
-    const appOrigin = (env?.APP_ORIGIN || 'https://sst-study-platform.vercel.app').replace(/\/+$/, '');
+    const maxAge = Math.max(0, Math.min(300, Math.floor(exp - nowSec)));
     const csp = [
       `default-src ${prefixUrl}`,
       `script-src ${prefixUrl}`,
@@ -185,18 +261,24 @@ export default {
       `frame-ancestors ${appOrigin}`,
     ].join('; ');
 
+    const responseHeaders = {
+      'Content-Type': contentType,
+      'Access-Control-Allow-Origin': '*',
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+      'Cache-Control': `private, max-age=${maxAge}`,
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+      'Content-Security-Policy': csp,
+    };
+    const upstreamLen = assetResponse.headers.get('content-length');
+    if (upstreamLen && /^\d+$/.test(upstreamLen.trim())) {
+      responseHeaders['Content-Length'] = upstreamLen.trim();
+    }
+
     return new Response(request.method === 'HEAD' ? null : assetResponse.body, {
       status: 200,
-      headers: {
-        'Content-Type': contentType,
-        'Access-Control-Allow-Origin': '*',
-        'Cross-Origin-Resource-Policy': 'cross-origin',
-        'Cache-Control': 'private, max-age=300',
-        'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer',
-        'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
-        'Content-Security-Policy': csp,
-      },
+      headers: responseHeaders,
     });
   },
 };

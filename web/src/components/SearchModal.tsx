@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Search, X, BookOpen, ArrowRight, CornerDownLeft } from 'lucide-react';
+import { Search, X, BookOpen, CornerDownLeft } from 'lucide-react';
 import { NoteIndexItem } from '@/types/note';
 import { useAuth } from '@/context/AuthContext';
+import { useDialogFocusTrap } from '@/shared/hooks/useDialogFocusTrap';
 
 interface SearchModalProps {
   isOpen: boolean;
@@ -21,50 +22,22 @@ export const SearchModal: React.FC<SearchModalProps> = ({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const maxAllowedTerm = user?.max_allowed_term ?? 16;
 
   useEffect(() => {
     if (!isOpen) return;
-    previousFocusRef.current = document.activeElement as HTMLElement | null;
     setQuery('');
     setSelectedIndex(0);
-    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 50);
+  }, [isOpen]);
 
-    const onDocKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-        return;
-      }
-      if (e.key === 'Tab' && dialogRef.current) {
-        const focusable = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(
-            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-          )
-        );
-        if (focusable.length === 0) return;
-        const first = focusable[0];
-        const last = focusable[focusable.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    document.addEventListener('keydown', onDocKeyDown);
-    return () => {
-      window.clearTimeout(focusTimer);
-      document.removeEventListener('keydown', onDocKeyDown);
-      if (previousFocusRef.current && typeof previousFocusRef.current.focus === 'function') {
-        previousFocusRef.current.focus();
-      }
-    };
-  }, [isOpen, onClose]);
+  useDialogFocusTrap({
+    isOpen,
+    onClose,
+    containerRef: dialogRef,
+    initialFocusRef: inputRef,
+    initialFocusDelayMs: 50,
+  });
 
   // Filter notes by allowed term and search query
   const filtered = notes
@@ -147,14 +120,18 @@ export const SearchModal: React.FC<SearchModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close search"
-            className="p-1 rounded text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/5 transition-colors"
+            className="p-1.5 rounded text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/5 transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Results List */}
-        <div className="max-h-96 overflow-y-auto p-2 space-y-1">
+        <div
+          role="listbox"
+          aria-label="Search results"
+          className="max-h-96 overflow-y-auto p-2 space-y-1"
+        >
           {filtered.length === 0 ? (
             <div className="py-12 text-center text-sm text-zinc-500">
               No matching notes found for "{query}".
@@ -163,11 +140,15 @@ export const SearchModal: React.FC<SearchModalProps> = ({
             filtered.map((note, idx) => {
               const isSelected = idx === selectedIndex;
               return (
-                <div
+                <button
                   key={note.note_id}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
                   onClick={() => handleSelectNote(note)}
                   onMouseEnter={() => setSelectedIndex(idx)}
-                  className={`group flex items-center justify-between p-3 rounded-lg cursor-pointer transition-colors ${
+                  onFocus={() => setSelectedIndex(idx)}
+                  className={`w-full text-left group flex items-center justify-between p-3 rounded-lg cursor-pointer transition-colors ${
                     isSelected ? 'bg-blue-50 dark:bg-white/[0.08] text-blue-900 dark:text-white' : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-50 dark:hover:bg-white/[0.03]'
                   }`}
                 >
@@ -198,7 +179,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                       <CornerDownLeft className="w-3.5 h-3.5 text-blue-600 dark:text-zinc-400 ml-1" />
                     )}
                   </div>
-                </div>
+                </button>
               );
             })
           )}

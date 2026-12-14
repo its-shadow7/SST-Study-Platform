@@ -15,6 +15,11 @@ class SaveQuizAttemptRequest(BaseModel):
         False,
         description="Whether the entire quiz has been submitted/completed"
     )
+    expected_revision: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Optional optimistic concurrency revision check"
+    )
 
     @field_validator("selected_answers", "checked_questions")
     @classmethod
@@ -41,6 +46,7 @@ class QuizAttemptResponse(BaseModel):
     questions_available: int = 0
     questions_attempted: int = 0
     percentage: int = 0
+    revision: int = Field(default=0, ge=0)
     updated_at: Optional[str] = None
     question_feedback: Dict[str, QuestionFeedback] = Field(default_factory=dict)
 

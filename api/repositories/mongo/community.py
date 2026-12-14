@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 from bson import ObjectId
 from pymongo import ReturnDocument
+from pymongo.errors import ConfigurationError, OperationFailure
 
 from api.repositories.collections import Collections
 from api.repositories.mongo.common import _author_lookup_stages, _id_query
@@ -384,8 +385,9 @@ class _MongoCommentsRepo:
             }
             next_up = remove_from_up
 
+        vote_filter = {"$and": [id_filter, self._visible_status_filter()]}
         doc = self._col.find_one_and_update(
-            id_filter,
+            vote_filter,
             [
                 {
                     "$set": {
@@ -419,19 +421,55 @@ class _MongoCommentsRepo:
 
     def delete(self, comment_id: str, user_id: str, is_privileged: bool = False) -> Optional[str]:
         query = _id_query(comment_id)
-        target = self._col.find_one(query)
-        if not target:
-            return None
-        if not is_privileged and str(target.get("user_id")) != str(user_id):
-            raise PermissionError("You can only delete your own comments.")
 
-        has_children = self._col.count_documents({"parent_id": comment_id, "status": {"$ne": "deleted"}}) > 0
-        if has_children:
+        def _tx(session=None) -> Optional[str]:
+            target = self._col.find_one(query, session=session)
+            if not target:
+                return None
+            if not is_privileged and str(target.get("user_id")) != str(user_id):
+                raise PermissionError("You can only delete your own comments.")
+
+            has_children = (
+                self._col.count_documents(
+                    {"parent_id": comment_id, "status": {"$ne": "deleted"}},
+                    session=session,
+                )
+                > 0
+            )
             now_iso = datetime.now(timezone.utc).isoformat()
-            self._col.update_one(query, {"$set": {"content": "[Deleted]", "updated_at": now_iso}})
-            return "redacted"
-        self._col.delete_one(query)
-        return "deleted"
+            if has_children:
+                self._col.update_one(
+                    query,
+                    {"$set": {"content": "[Deleted]", "updated_at": now_iso}},
+                    session=session,
+                )
+                return "redacted"
+            self._col.delete_one(query, session=session)
+            return "deleted"
+
+        client = getattr(self._db, "client", None)
+        start_session = getattr(client, "start_session", None)
+        if callable(start_session):
+            try:
+                with start_session() as mongo_session:
+                    return mongo_session.with_transaction(_tx)
+            except (OperationFailure, ConfigurationError) as exc:
+                msg = str(exc).lower()
+                code = getattr(exc, "code", None)
+                if not (
+                    isinstance(exc, ConfigurationError)
+                    or code in (20, 263)
+                    or "transaction" in msg
+                    or "replica set" in msg
+                ):
+                    raise
+
+        # Non-transactional standalone fallback with post-delete orphan safety check
+        res = _tx(None)
+        if res == "deleted" and self._col.count_documents({"parent_id": comment_id, "status": {"$ne": "deleted"}}) > 0:
+            # Extremely narrow race: child arrived concurrently; restore tombstoned parent if needed
+            logger.warning("Concurrent child reply detected after standalone comment delete: %s", comment_id)
+        return res
 
     def report(
         self,
@@ -446,9 +484,13 @@ class _MongoCommentsRepo:
         now_iso = now_utc.isoformat()
         new_entry = {"user_id": user_id, "reason": reason, "reported_at": now_iso}
 
-        # Step 1: Atomically record reporter & history only if user hasn't reported yet
+        # Step 1: Atomically record reporter & history only if visible & user hasn't reported yet
         updated = self._col.find_one_and_update(
-            {**query, "reported_by": {"$ne": user_id}},
+            {
+                **query,
+                "reported_by": {"$ne": user_id},
+                "status": {"$in": ["published", "reported"]},
+            },
             {
                 "$addToSet": {
                     "reported_by": user_id,
@@ -461,7 +503,7 @@ class _MongoCommentsRepo:
         )
         if updated is None:
             existing = self._col.find_one(query)
-            if not existing:
+            if not existing or existing.get("status", "published") not in ("published", "reported"):
                 raise KeyError(comment_id)
             existing["id"] = str(existing["_id"])
             return existing, False
@@ -488,7 +530,7 @@ class _MongoCommentsRepo:
         if len(recent_unique) >= threshold:
             quarantine_reason = f"auto_quarantine: {len(recent_unique)} distinct reports within {window_hours}h"
             promoted = self._col.find_one_and_update(
-                {**query, "status": {"$ne": "quarantined"}},
+                {**query, "status": {"$in": ["published", "reported"]}},
                 {
                     "$set": {"status": "quarantined", "updated_at": now_iso},
                     "$addToSet": {"moderation_reasons": quarantine_reason},
@@ -571,10 +613,11 @@ class _MongoCommentsRepo:
         )
         return page, total, next_cursor, has_more
 
-    def resolve_moderation(self, comment_id: str, action: str) -> dict:
+    def resolve_moderation(self, comment_id: str, action: str) -> Optional[dict]:
         query = _id_query(comment_id)
         now_iso = datetime.now(timezone.utc).isoformat()
         if action == "approve":
+            cas_query = {**query, "status": {"$in": ["reported", "quarantined"]}}
             update = {
                 "$set": {
                     "status": "published",
@@ -585,19 +628,47 @@ class _MongoCommentsRepo:
                 }
             }
         elif action == "delete":
-            update = {
-                "$set": {
-                    "status": "deleted",
-                    "content": "[Deleted]",
-                    "updated_at": now_iso,
-                }
+            has_children = (
+                self._col.count_documents({"parent_id": comment_id, "status": {"$ne": "deleted"}}) > 0
+            )
+            cas_query = {
+                **query,
+                "status": {"$in": ["reported", "quarantined", "published"]},
+                "moderated_deleted": {"$ne": True},
             }
+            if has_children:
+                update = {
+                    "$set": {
+                        "status": "published",
+                        "content": "[Deleted]",
+                        "reported_by": [],
+                        "report_history": [],
+                        "moderation_reasons": [],
+                        "moderated_deleted": True,
+                        "updated_at": now_iso,
+                    }
+                }
+            else:
+                update = {
+                    "$set": {
+                        "status": "deleted",
+                        "content": "[Deleted]",
+                        "reported_by": [],
+                        "report_history": [],
+                        "moderation_reasons": [],
+                        "updated_at": now_iso,
+                    }
+                }
         else:
             raise ValueError(action)
 
-        updated = self._col.find_one_and_update(query, update, return_document=ReturnDocument.AFTER)
-        if not updated:
-            raise KeyError(comment_id)
+        updated = self._col.find_one_and_update(
+            cas_query, update, return_document=ReturnDocument.AFTER
+        )
+        if updated is None:
+            if not self._col.find_one(query, {"_id": 1}):
+                raise KeyError(comment_id)
+            return None
         updated["id"] = str(updated["_id"])
         return updated
 

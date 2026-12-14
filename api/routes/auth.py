@@ -81,7 +81,7 @@ def _validate_login_origin(request: Request, in_dev_mode: bool) -> None:
         clean_origin = origin.rstrip("/")
         clean_app = settings.APP_ORIGIN.rstrip("/")
         allowed = {clean_app}
-        if in_dev_mode:
+        if in_dev_mode or not settings.is_production:
             allowed |= {
                 "http://localhost:5173",
                 "http://127.0.0.1:5173",
@@ -217,7 +217,7 @@ def _rotate_refresh_session(
 
 
 @router.get("/api/auth/nonce")
-async def get_login_nonce(request: Request):
+async def get_login_nonce(request: Request, response: Response):
     """Async handler: checks async rate limit, then issues nonce in worker threadpool."""
     await check_rate_limit_async(
         request,
@@ -227,6 +227,7 @@ async def get_login_nonce(request: Request):
         window_seconds=settings.RATE_LIMIT_NONCE_WINDOW,
     )
     nonce = await run_in_threadpool(generate_login_nonce)
+    response.headers["Cache-Control"] = "no-store"
     return {"nonce": nonce}
 
 
@@ -274,6 +275,7 @@ async def login_google(
         is_special,
     )
     set_auth_cookies(response, access_jwt, raw_refresh)
+    response.headers["Cache-Control"] = "no-store"
 
     return AuthResponse(user=_to_user_response(user_doc, batch_info), csrf_token=csrf_token)
 
@@ -298,6 +300,7 @@ async def refresh_session(
                 "request_id": req_id,
             },
         )
+        err_resp.headers["Cache-Control"] = "no-store"
         clear_auth_cookies(err_resp)
         return err_resp
 
@@ -325,6 +328,7 @@ async def refresh_session(
                     "request_id": req_id,
                 },
             )
+            err_resp.headers["Cache-Control"] = "no-store"
             clear_auth_cookies(err_resp)
             return err_resp
         raise
@@ -333,12 +337,13 @@ async def refresh_session(
         set_auth_cookies(response, new_access_jwt, new_raw_refresh)
     else:
         set_access_cookie(response, new_access_jwt)
+    response.headers["Cache-Control"] = "no-store"
 
     return AuthResponse(user=_to_user_response(user_doc, batch_info), csrf_token=csrf_token)
 
 
 @router.post("/api/auth/smoke-token")
-async def issue_smoke_readonly_token(request: Request):
+async def issue_smoke_readonly_token(request: Request, response: Response):
     """
     Mints a short-lived (120s) read-only JWT for automated production smoke checks
     when presented with the configured SMOKE_CLIENT_SECRET in `X-Smoke-Secret`.
@@ -363,6 +368,7 @@ async def issue_smoke_readonly_token(request: Request):
             detail="Invalid smoke client secret.",
         )
     token = create_smoke_readonly_jwt(ttl_seconds=120)
+    response.headers["Cache-Control"] = "no-store"
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -372,7 +378,7 @@ async def issue_smoke_readonly_token(request: Request):
 
 
 def _resolve_logout_caller_sub(request: Request, repos: RepositoryBundle) -> Optional[str]:
-    """Identifies the logout caller from valid access JWT, active refresh session, or signature-verified JWT."""
+    """Identifies the logout caller from valid access JWT, session token family, or signature-verified JWT."""
     raw_jwt = request.cookies.get("access_token")
     if not raw_jwt:
         auth_hdr = request.headers.get("authorization", "")
@@ -389,7 +395,7 @@ def _resolve_logout_caller_sub(request: Request, repos: RepositoryBundle) -> Opt
 
     refresh_token = request.cookies.get("refresh_token")
     if refresh_token:
-        session = repos.users.get_active_session(hash_token(refresh_token))
+        session = repos.users.get_session_by_any_token_hash(hash_token(refresh_token))
         if session:
             user_doc = repos.users.get_by_id(session["user_id"])
             if user_doc and user_doc.get("google_sub_id"):
@@ -400,13 +406,7 @@ def _resolve_logout_caller_sub(request: Request, repos: RepositoryBundle) -> Opt
     return None
 
 
-@router.post("/api/auth/logout", status_code=204)
-def logout(
-    request: Request,
-    response: Response,
-    repos: RepositoryBundle = Depends(get_repositories),
-):
-    """Synchronous handler (threadpool): validates CSRF with resolved subject, revokes session, clears cookies."""
+def _logout_sync(request: Request, repos: RepositoryBundle) -> None:
     caller_sub = _resolve_logout_caller_sub(request, repos)
     validate_csrf(request, expected_sub=caller_sub)
     refresh_token = request.cookies.get("refresh_token")
@@ -417,6 +417,22 @@ def logout(
     if csrf_header:
         invalidate_csrf_token(csrf_header)
 
+
+@router.post("/api/auth/logout", status_code=204)
+async def logout(
+    request: Request,
+    response: Response,
+    repos: RepositoryBundle = Depends(get_repositories),
+):
+    """Async handler: rate-limits, validates CSRF via threadpool, revokes session, clears cookies."""
+    await check_rate_limit_async(
+        request,
+        action="logout",
+        identifier="logout_ip",
+        max_requests=30,
+        window_seconds=60,
+    )
+    await run_in_threadpool(_logout_sync, request, repos)
     clear_auth_cookies(response)
     response.status_code = status.HTTP_204_NO_CONTENT
     return None
@@ -425,22 +441,35 @@ def logout(
 @router.get("/api/users/me", response_model=UserResponse)
 def get_me(user: dict = Depends(get_current_student)):
     """Synchronous handler (threadpool): returns authenticated user profile."""
+    if user.get("is_smoke_readonly"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Read-only smoke principal does not have a user profile.",
+        )
     email = user["email"]
-    batch_info = extract_batch_info(email) or {
-        "batch_year": None,
-        "year_of_study": 1,
-        "max_allowed_term": 4,
-    }
+    batch_info = extract_batch_info(email)
+    if not batch_info:
+        if is_dev_mock_login_allowed() and any(k in email for k in _DEV_MOCK_EMAIL_KEYWORDS):
+            batch_info = {
+                "batch_year": 2024,
+                "year_of_study": 2,
+                "max_allowed_term": 8,
+            }
+        else:
+            batch_info = {
+                "batch_year": None,
+                "year_of_study": 1,
+                "max_allowed_term": 4,
+            }
     return _to_user_response(user, batch_info)
 
 
-@router.get("/api/users/{username}/profile", response_model=PublicUserProfileResponse)
-def get_public_user_profile(
+def _get_public_user_profile_sync(
     username: str,
-    user: dict = Depends(get_current_student),
-    repos: RepositoryBundle = Depends(get_repositories),
-):
-    """Synchronous handler (threadpool): fetches public student profile & stats."""
+    user: dict,
+    repos: RepositoryBundle,
+) -> PublicUserProfileResponse:
+    """Synchronous public student profile & stats fetch executed in threadpool."""
     clean_username = username.strip().lower()
     target_user = repos.users.get_by_username(clean_username)
     if not target_user or target_user.get("status") != "active":
@@ -459,7 +488,12 @@ def get_public_user_profile(
     )
     quiz_stats = repos.quizzes.get_user_stats(target_user_id)
 
-    user_role = target_user.get("role", "student")
+    target_email = target_user.get("email", "")
+    user_role = (
+        "admin"
+        if (target_user.get("is_special") or is_special_email(target_email))
+        else (target_user.get("role") or "student")
+    )
     badges = ["🎓 Academic Peer"]
     if total_upvotes >= 10:
         badges.append("⭐ Helpful Contributor")
@@ -470,7 +504,7 @@ def get_public_user_profile(
     if user_role in ("moderator", "admin"):
         badges.append("🛡️ Community Guardian")
 
-    batch_info = extract_batch_info(target_user.get("email", "")) or {}
+    batch_info = extract_batch_info(target_email) or {}
 
     return PublicUserProfileResponse(
         user_id=target_user_id,
@@ -487,6 +521,28 @@ def get_public_user_profile(
         recent_comments=recent_comments,
         quiz_stats=quiz_stats,
     )
+
+
+@router.get("/api/users/{username}/profile", response_model=PublicUserProfileResponse)
+async def get_public_user_profile(
+    username: str,
+    request: Request,
+    user: dict = Depends(get_current_student),
+    repos: RepositoryBundle = Depends(get_repositories),
+):
+    """Async handler: rate-limits and fetches public student profile & stats in threadpool."""
+    if user.get("is_smoke_readonly"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Read-only smoke principal cannot view student profiles.",
+        )
+    await enforce_rate_limit(
+        limiter_key=f"rate_limit:profile_view:{user['user_id']}",
+        max_requests=60,
+        window_seconds=60,
+        detail="Too many profile requests. Please wait a moment before trying again.",
+    )
+    return await run_in_threadpool(_get_public_user_profile_sync, username, user, repos)
 
 
 def _update_my_profile_sync(
@@ -563,20 +619,35 @@ async def update_my_profile(
     return await run_in_threadpool(_update_my_profile_sync, body, user, repos)
 
 
-@router.delete("/api/users/me", status_code=204)
-def delete_me(
+def _delete_me_sync(
     request: Request,
-    response: Response,
-    user: dict = Depends(get_current_student),
-    repos: RepositoryBundle = Depends(get_repositories),
-):
-    """Synchronous handler (threadpool): cascade-deletes account and clears session."""
-    validate_csrf(request, expected_sub=user.get("google_sub_id"))
+    user: dict,
+    repos: RepositoryBundle,
+) -> None:
+    """Synchronous cascade account deletion and CSRF invalidation executed in threadpool."""
     repos.users.delete_cascade(user["user_id"], raw_id=user.get("_id"))
 
     csrf_header = request.headers.get("x-csrf-token", "").strip()
     if csrf_header:
         invalidate_csrf_token(csrf_header)
+
+
+@router.delete("/api/users/me", status_code=204)
+async def delete_me(
+    request: Request,
+    response: Response,
+    user: dict = Depends(get_current_student),
+    repos: RepositoryBundle = Depends(get_repositories),
+):
+    """Async handler: validates CSRF, enforces rate limit, cascade-deletes account via threadpool."""
+    await run_in_threadpool(validate_csrf, request, expected_sub=user.get("google_sub_id"))
+    await enforce_rate_limit(
+        limiter_key=f"rate_limit:account_delete:{user['user_id']}",
+        max_requests=5,
+        window_seconds=60,
+        detail="Too many account deletion requests. Please wait a moment before trying again.",
+    )
+    await run_in_threadpool(_delete_me_sync, request, user, repos)
 
     clear_auth_cookies(response)
     response.status_code = status.HTTP_204_NO_CONTENT

@@ -1,7 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
+import { isSafeHttpsUrl } from '@/components/comments/CommentMedia';
+import { useDialogFocusTrap } from '@/shared/hooks/useDialogFocusTrap';
 import {
   Settings as SettingsIcon,
   User as UserIcon,
@@ -44,8 +46,16 @@ export const SettingsPage: React.FC = () => {
   // Danger zone state
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  const deleteDialogRef = useRef<HTMLDivElement | null>(null);
 
-  // Sync state whenever user object refreshes
+  useDialogFocusTrap({
+    isOpen: showDeleteModal,
+    onClose: () => setShowDeleteModal(false),
+    disabled: isDeleting,
+    containerRef: deleteDialogRef,
+  });
+
+  // Sync state only when switching authenticated user
   useEffect(() => {
     if (user) {
       setUsername(user.username || '');
@@ -54,7 +64,7 @@ export const SettingsPage: React.FC = () => {
       setBio(user.bio || '');
       setAvatarLoadError(false);
     }
-  }, [user]);
+  }, [user?.user_id]);
 
   const hasChanges =
     user &&
@@ -112,13 +122,13 @@ export const SettingsPage: React.FC = () => {
     setIsDeleting(true);
     try {
       await deleteAccount();
+      setShowDeleteModal(false);
       navigate('/login');
       toast.success('Account and session data removed successfully');
     } catch (err: any) {
-      toast.error(`Account deletion failed: ${err.message || 'Error'}`);
+      toast.error(`Account deletion failed: ${err?.message || 'Error'}`);
     } finally {
       setIsDeleting(false);
-      setShowDeleteModal(false);
     }
   };
 
@@ -252,9 +262,9 @@ export const SettingsPage: React.FC = () => {
         {/* Avatar Section */}
         <div className="flex flex-col sm:flex-row sm:items-center gap-5">
           <div className="relative w-16 h-16 rounded-2xl overflow-hidden bg-gradient-to-br from-blue-600 to-indigo-800 border border-zinc-200 dark:border-white/20 flex items-center justify-center shrink-0 shadow-lg">
-            {avatarUrl && !avatarLoadError ? (
+            {isSafeHttpsUrl(avatarUrl) && !avatarLoadError ? (
               <img
-                src={avatarUrl}
+                src={avatarUrl.trim()}
                 alt={user.display_name}
                 onError={() => setAvatarLoadError(true)}
                 className="w-full h-full object-cover"
@@ -267,11 +277,15 @@ export const SettingsPage: React.FC = () => {
           </div>
 
           <div className="flex-1 space-y-1.5">
-            <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5">
+            <label
+              htmlFor="settings-avatar-url"
+              className="text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5"
+            >
               <ImageIcon className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400" />
               <span>Avatar Image URL</span>
             </label>
             <input
+              id="settings-avatar-url"
               type="url"
               value={avatarUrl}
               onChange={(e) => {
@@ -292,7 +306,10 @@ export const SettingsPage: React.FC = () => {
           {/* Username Input */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5">
+              <label
+                htmlFor="settings-username"
+                className="text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5"
+              >
                 <AtSign className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400" />
                 <span>Public Handle / Username</span>
               </label>
@@ -301,6 +318,7 @@ export const SettingsPage: React.FC = () => {
             <div className="relative flex items-center">
               <span className="absolute left-3 text-xs text-zinc-400 dark:text-zinc-500 font-mono select-none">@</span>
               <input
+                id="settings-username"
                 type="text"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
@@ -317,11 +335,15 @@ export const SettingsPage: React.FC = () => {
 
           {/* Active Term Dropdown */}
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5">
+            <label
+              htmlFor="settings-active-term"
+              className="text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5"
+            >
               <Layers className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400" />
               <span>Active Curriculum Term</span>
             </label>
             <select
+              id="settings-active-term"
               value={activeTerm}
               onChange={(e) => setActiveTerm(parseInt(e.target.value, 10))}
               className="w-full bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-blue-500 transition-colors cursor-pointer shadow-sm dark:shadow-none"
@@ -348,7 +370,10 @@ export const SettingsPage: React.FC = () => {
         {/* Bio Textarea */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
-            <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5">
+            <label
+              htmlFor="settings-bio"
+              className="text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5"
+            >
               <FileText className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400" />
               <span>Student Bio</span>
             </label>
@@ -357,6 +382,7 @@ export const SettingsPage: React.FC = () => {
             </span>
           </div>
           <textarea
+            id="settings-bio"
             value={bio}
             onChange={(e) => setBio(e.target.value.slice(0, 300))}
             rows={3}
@@ -440,7 +466,7 @@ export const SettingsPage: React.FC = () => {
               <span>Unlocked Curriculum</span>
             </span>
             <span className="font-mono text-zinc-800 dark:text-zinc-300">
-              Terms 1–{user.max_allowed_term || 16}
+              Terms 1–{user.max_allowed_term || totalTerms}
             </span>
           </div>
 
@@ -505,20 +531,34 @@ export const SettingsPage: React.FC = () => {
 
       {/* Confirmation Modal */}
       {showDeleteModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-account-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        >
           <div
             className="fixed inset-0 bg-black/60 backdrop-blur-sm"
-            onClick={() => setShowDeleteModal(false)}
+            onClick={() => !isDeleting && setShowDeleteModal(false)}
           />
-          <div className="relative w-full max-w-md rounded-2xl border border-rose-500/30 bg-white dark:bg-[#0d0d10] p-6 shadow-2xl space-y-4 z-10">
+          <div
+            ref={deleteDialogRef}
+            className="relative w-full max-w-md rounded-2xl border border-rose-500/30 bg-white dark:bg-[#0d0d10] p-6 shadow-2xl space-y-4 z-10"
+          >
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-rose-600 dark:text-rose-400 font-semibold text-sm">
+              <div
+                id="delete-account-modal-title"
+                className="flex items-center gap-2 text-rose-600 dark:text-rose-400 font-semibold text-sm"
+              >
                 <AlertTriangle className="w-5 h-5" />
                 <span>Confirm Account Deletion</span>
               </div>
               <button
+                type="button"
+                aria-label="Close confirmation dialog"
+                disabled={isDeleting}
                 onClick={() => setShowDeleteModal(false)}
-                className="text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300"
+                className="p-1.5 rounded text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 disabled:opacity-50"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -531,12 +571,15 @@ export const SettingsPage: React.FC = () => {
 
             <div className="flex items-center justify-end gap-3 pt-3">
               <button
+                type="button"
+                disabled={isDeleting}
                 onClick={() => setShowDeleteModal(false)}
-                className="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-white/10 text-xs text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/5"
+                className="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-white/10 text-xs text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/5 disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
+                type="button"
                 onClick={handleDeleteAccount}
                 disabled={isDeleting}
                 className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-xs font-semibold text-white disabled:opacity-50"

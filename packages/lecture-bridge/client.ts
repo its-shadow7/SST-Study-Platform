@@ -5,6 +5,7 @@ import {
   LectureOutlineItem,
   LectureToParentMessage,
   ParentToLectureMessage,
+  ReaderSettingsPayload,
   isParentToLectureMessage,
 } from './protocol';
 
@@ -25,6 +26,10 @@ export interface LectureBridgeHandle {
 export interface RestoreHighlightsResult {
   anchoredIds: string[];
   detachedIds: string[];
+}
+
+export interface RestoreHighlightsOptions {
+  append?: boolean;
 }
 
 const CONTEXT_CHARS = 48;
@@ -285,12 +290,111 @@ function findUnambiguousMatch(
   return { start: scored[0].idx, end: scored[0].idx + target.length };
 }
 
+interface MarkHighlightMeta {
+  color: HighlightRestoreItem['color'];
+  hasNote?: boolean;
+  label: string;
+}
+
+function getMarkAnnotationIds(mark: HTMLElement): string[] {
+  const overlapAttr = mark.getAttribute('data-sst-overlapping-ids');
+  const raw = overlapAttr ? overlapAttr.split(',') : [mark.getAttribute('data-sst-annotation-id') || ''];
+  const out: string[] = [];
+  for (const id of raw) {
+    const clean = id.trim();
+    if (clean && !out.includes(clean)) {
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+function getMarkMetaMap(mark: HTMLElement): Record<string, MarkHighlightMeta> {
+  const rawJson = mark.getAttribute('data-sst-overlap-meta');
+  if (rawJson) {
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, MarkHighlightMeta>;
+      }
+    } catch {
+      // ignore malformed attribute
+    }
+  }
+  const primaryId = mark.getAttribute('data-sst-annotation-id');
+  const color = (mark.getAttribute('data-sst-hl-color') || 'yellow') as HighlightRestoreItem['color'];
+  if (!primaryId) return {};
+  return {
+    [primaryId]: {
+      color,
+      hasNote: mark.getAttribute('data-sst-has-note') === 'true',
+      label: mark.getAttribute('aria-label') || `Highlighted text`,
+    },
+  };
+}
+
+function applyMarkMetadata(
+  mark: HTMLElement,
+  primaryId: string,
+  allIds: string[],
+  metaMap: Record<string, MarkHighlightMeta>
+): void {
+  const activeMeta = metaMap[primaryId] || { color: 'yellow' as const, label: 'Highlighted text' };
+  mark.setAttribute('data-sst-annotation-id', primaryId);
+  mark.setAttribute('data-sst-hl-color', activeMeta.color);
+  if (activeMeta.hasNote) {
+    mark.setAttribute('data-sst-has-note', 'true');
+  } else {
+    mark.removeAttribute('data-sst-has-note');
+  }
+  mark.setAttribute('aria-label', activeMeta.label);
+  if (allIds.length > 1) {
+    mark.setAttribute('data-sst-overlapping-ids', allIds.join(','));
+    mark.setAttribute('data-sst-overlap-meta', JSON.stringify(metaMap));
+  } else {
+    mark.removeAttribute('data-sst-overlapping-ids');
+    mark.removeAttribute('data-sst-overlap-meta');
+  }
+}
+
+function unwrapMarkElement(mark: HTMLElement): void {
+  const parent = mark.parentNode;
+  if (!parent) return;
+  while (mark.firstChild) {
+    parent.insertBefore(mark.firstChild, mark);
+  }
+  parent.removeChild(mark);
+  parent.normalize();
+}
+
+function removeAnnotationFromMarks(root: HTMLElement, annotationId: string): void {
+  const marks = Array.from(root.querySelectorAll<HTMLElement>('mark.sst-highlight[data-sst-annotation-id]'));
+  for (const mark of marks) {
+    const ids = getMarkAnnotationIds(mark);
+    if (!ids.includes(annotationId)) continue;
+    const remaining = ids.filter((id) => id !== annotationId);
+    if (remaining.length === 0) {
+      unwrapMarkElement(mark);
+      continue;
+    }
+    const metaMap = getMarkMetaMap(mark);
+    delete metaMap[annotationId];
+    const nextPrimary = remaining[remaining.length - 1];
+    applyMarkMetadata(mark, nextPrimary, remaining, metaMap);
+  }
+}
+
 function wrapRangeWithMark(
   segments: { node: Text; start: number; end: number }[],
   matchStart: number,
   matchEnd: number,
   item: HighlightRestoreItem
 ): void {
+  const previewText = item.selectedText.slice(0, 80);
+  const label = item.hasNote
+    ? `Highlighted text with note: ${previewText}`
+    : `Highlighted text: ${previewText}`;
+
   for (const seg of segments) {
     if (seg.end <= matchStart || seg.start >= matchEnd) {
       continue;
@@ -307,13 +411,60 @@ function wrapRangeWithMark(
       targetNode.splitText(localEnd - localStart);
     }
 
+    const existingMark = targetNode.parentElement?.closest<HTMLElement>('mark.sst-highlight');
+    if (existingMark && existingMark.contains(targetNode)) {
+      const parent = existingMark.parentNode;
+      if (parent) {
+        const beforeNodes: Node[] = [];
+        let cursorNode = existingMark.firstChild;
+        while (cursorNode && cursorNode !== targetNode) {
+          beforeNodes.push(cursorNode);
+          cursorNode = cursorNode.nextSibling;
+        }
+        if (beforeNodes.length > 0) {
+          const beforeMark = existingMark.cloneNode(false) as HTMLElement;
+          beforeNodes.forEach((n) => beforeMark.appendChild(n));
+          parent.insertBefore(beforeMark, existingMark);
+        }
+
+        const afterNodes: Node[] = [];
+        cursorNode = targetNode.nextSibling;
+        while (cursorNode) {
+          afterNodes.push(cursorNode);
+          cursorNode = cursorNode.nextSibling;
+        }
+        if (afterNodes.length > 0) {
+          const afterMark = existingMark.cloneNode(false) as HTMLElement;
+          afterNodes.forEach((n) => afterMark.appendChild(n));
+          parent.insertBefore(afterMark, existingMark.nextSibling);
+        }
+      }
+
+      const ids = getMarkAnnotationIds(existingMark);
+      if (!ids.includes(item.annotationId)) {
+        ids.push(item.annotationId);
+      }
+      const metaMap = getMarkMetaMap(existingMark);
+      metaMap[item.annotationId] = {
+        color: item.color,
+        hasNote: Boolean(item.hasNote),
+        label,
+      };
+      applyMarkMetadata(existingMark, item.annotationId, ids, metaMap);
+      continue;
+    }
+
     const mark = document.createElement('mark');
     mark.className = 'sst-highlight';
-    mark.setAttribute('data-sst-annotation-id', item.annotationId);
-    mark.setAttribute('data-sst-hl-color', item.color);
-    if (item.hasNote) {
-      mark.setAttribute('data-sst-has-note', 'true');
-    }
+    mark.tabIndex = 0;
+    mark.setAttribute('role', 'button');
+    applyMarkMetadata(mark, item.annotationId, [item.annotationId], {
+      [item.annotationId]: {
+        color: item.color,
+        hasNote: Boolean(item.hasNote),
+        label,
+      },
+    });
     targetNode.parentNode?.insertBefore(mark, targetNode);
     mark.appendChild(targetNode);
   }
@@ -321,14 +472,21 @@ function wrapRangeWithMark(
 
 export function restoreHighlightsInRoot(
   root: HTMLElement,
-  items: HighlightRestoreItem[]
+  items: HighlightRestoreItem[],
+  options: RestoreHighlightsOptions = {}
 ): RestoreHighlightsResult {
-  unwrapExistingHighlights(root);
+  if (!options.append) {
+    unwrapExistingHighlights(root);
+  }
 
   const anchoredIds: string[] = [];
   const detachedIds: string[] = [];
 
   for (const item of items) {
+    if (options.append) {
+      removeAnnotationFromMarks(root, item.annotationId);
+    }
+
     const blockEl = root.querySelector<HTMLElement>(
       `[data-sst-block-id="${escapeCssIdent(item.blockId)}"]`
     );
@@ -353,15 +511,45 @@ export function restoreHighlightsInRoot(
 
 function extractOutline(root: HTMLElement): LectureOutlineItem[] {
   const sections = Array.from(root.querySelectorAll<HTMLElement>('[data-sst-section-id]'));
+  const scrollY = typeof window !== 'undefined' ? window.scrollY || 0 : 0;
   return sections
     .map((sec) => {
       const sectionId = sec.getAttribute('data-sst-section-id') || '';
       const heading = sec.querySelector('h1, h2, h3, h4');
       const title = (heading?.textContent || sectionId).trim();
       const level = heading ? Number(heading.tagName.slice(1)) || 2 : 2;
-      return { sectionId, title, level };
+      const rectTop = typeof sec.getBoundingClientRect === 'function' ? sec.getBoundingClientRect().top : 0;
+      const rawTop = rectTop + scrollY;
+      const offsetTop = rawTop > 0 ? Math.round(rawTop) : Math.max(0, Math.round(sec.offsetTop || 0));
+      return { sectionId, title, level, offsetTop };
     })
     .filter((item) => Boolean(item.sectionId));
+}
+
+function getElementDocTop(el: HTMLElement): number {
+  const scrollY = typeof window !== 'undefined' ? window.scrollY || 0 : 0;
+  const rectTop = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect().top : 0;
+  const rawTop = rectTop + scrollY;
+  return rawTop > 0 ? Math.round(rawTop) : Math.max(0, Math.round(el.offsetTop || 0));
+}
+
+function findMarkByAnnotationId(root: HTMLElement, annotationId: string): HTMLElement | null {
+  const escapedAnn = escapeCssIdent(annotationId);
+  const direct = root.querySelector<HTMLElement>(
+    `mark.sst-highlight[data-sst-annotation-id="${escapedAnn}"]`
+  );
+  if (direct) return direct;
+  const shared = Array.from(
+    root.querySelectorAll<HTMLElement>('mark.sst-highlight[data-sst-overlapping-ids]')
+  );
+  return (
+    shared.find((m) =>
+      (m.getAttribute('data-sst-overlapping-ids') || '')
+        .split(',')
+        .map((s) => s.trim())
+        .includes(annotationId)
+    ) || null
+  );
 }
 
 function applyThemeToDocument(theme: 'light' | 'dark'): void {
@@ -378,6 +566,28 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
   let port: MessagePort | null = null;
   let observer: IntersectionObserver | null = null;
   let lastReportedSection = '';
+  let reducedMotionSetting = false;
+
+  const applyReaderSettings = (settings?: ReaderSettingsPayload) => {
+    if (!settings) return;
+    const docEl = document.documentElement;
+    if (settings.fontScale) {
+      docEl.setAttribute('data-font-scale', settings.fontScale);
+    }
+    if (typeof settings.reducedMotion === 'boolean') {
+      reducedMotionSetting = settings.reducedMotion;
+      docEl.setAttribute('data-reduced-motion', String(settings.reducedMotion));
+    }
+  };
+
+  const prefersReducedMotion = (): boolean =>
+    reducedMotionSetting ||
+    document.documentElement.getAttribute('data-reduced-motion') === 'true' ||
+    Boolean(
+      typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
 
   const send = (msg: LectureToParentMessage) => {
     if (port) {
@@ -387,12 +597,20 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
     }
   };
 
-  const sendOutline = () => {
+  let lastSentOutlineJson = '';
+
+  const sendOutline = (force = false) => {
     if (!rootEl) return;
+    const sections = extractOutline(rootEl);
+    const serialized = JSON.stringify(sections);
+    if (!force && serialized === lastSentOutlineJson) {
+      return;
+    }
+    lastSentOutlineJson = serialized;
     send({
       type: 'sst:bridge:toc',
       protocolVersion: BRIDGE_PROTOCOL_VERSION,
-      sections: extractOutline(rootEl),
+      sections,
     });
   };
 
@@ -409,6 +627,7 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
         protocolVersion: BRIDGE_PROTOCOL_VERSION,
         height,
       });
+      sendOutline(false);
     }
   };
 
@@ -419,7 +638,8 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
     switch (msg.type) {
       case 'sst:bridge:init':
         applyThemeToDocument(msg.theme);
-        sendOutline();
+        applyReaderSettings(msg.settings);
+        sendOutline(false);
         sendHeight();
         break;
       case 'sst:bridge:set_theme':
@@ -427,7 +647,7 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
         sendHeight();
         break;
       case 'sst:bridge:request_outline':
-        sendOutline();
+        sendOutline(true);
         break;
       case 'sst:bridge:navigate_section': {
         if (!rootEl) break;
@@ -435,17 +655,34 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
         const sec = rootEl.querySelector<HTMLElement>(
           `[data-sst-section-id="${escapedSec}"]`
         );
-        sec?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (sec) {
+          const behavior = prefersReducedMotion() ? 'auto' : 'smooth';
+          send({
+            type: 'sst:bridge:scroll_request',
+            protocolVersion: BRIDGE_PROTOCOL_VERSION,
+            top: getElementDocTop(sec),
+            behavior,
+          });
+          if (typeof sec.scrollIntoView === 'function') {
+            sec.scrollIntoView({ behavior, block: 'start' });
+          }
+        }
         break;
       }
       case 'sst:bridge:jump_annotation': {
         if (!rootEl) break;
-        const escapedAnn = escapeCssIdent(msg.annotationId);
-        const mark = rootEl.querySelector<HTMLElement>(
-          `mark.sst-highlight[data-sst-annotation-id="${escapedAnn}"]`
-        );
+        const mark = findMarkByAnnotationId(rootEl, msg.annotationId);
         if (mark) {
-          mark.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          const behavior = prefersReducedMotion() ? 'auto' : 'smooth';
+          send({
+            type: 'sst:bridge:scroll_request',
+            protocolVersion: BRIDGE_PROTOCOL_VERSION,
+            top: getElementDocTop(mark),
+            behavior,
+          });
+          if (typeof mark.scrollIntoView === 'function') {
+            mark.scrollIntoView({ behavior, block: 'center' });
+          }
           mark.classList.add('sst-highlight-flash');
           window.setTimeout(() => mark.classList.remove('sst-highlight-flash'), 1200);
         }
@@ -453,7 +690,9 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
       }
       case 'sst:bridge:restore_highlights': {
         if (!rootEl) break;
-        const res = restoreHighlightsInRoot(rootEl, msg.highlights);
+        const res = restoreHighlightsInRoot(rootEl, msg.highlights, {
+          append: Boolean(msg.append),
+        });
         send({
           type: 'sst:bridge:highlights_restored',
           protocolVersion: BRIDGE_PROTOCOL_VERSION,
@@ -463,9 +702,8 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
         break;
       }
       case 'sst:bridge:set_reader_settings': {
-        if (msg.settings.fontScale) {
-          document.documentElement.setAttribute('data-font-scale', msg.settings.fontScale);
-        }
+        applyReaderSettings(msg.settings);
+        sendHeight();
         break;
       }
       default:
@@ -477,6 +715,10 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
     if (event.source !== window.parent) return;
     if (!isParentToLectureMessage(event.data)) return;
     if (event.data.type === 'sst:bridge:init' && event.ports && event.ports[0]) {
+      if (port) {
+        port.onmessage = null;
+        port.close();
+      }
       port = event.ports[0];
       port.onmessage = (portEvent) => handleParentMessage(portEvent.data);
       port.start();
@@ -538,10 +780,7 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
     });
   };
 
-  const onRootClick = (event: MouseEvent) => {
-    const target = event.target as HTMLElement | null;
-    const mark = target?.closest<HTMLElement>('mark.sst-highlight[data-sst-annotation-id]');
-    if (!mark) return;
+  const emitHighlightClick = (mark: HTMLElement) => {
     const annotationId = mark.getAttribute('data-sst-annotation-id');
     if (!annotationId) return;
     const rect = mark.getBoundingClientRect();
@@ -556,6 +795,22 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
         height: rect.height,
       },
     });
+  };
+
+  const onRootClick = (event: MouseEvent) => {
+    const target = event.target as HTMLElement | null;
+    const mark = target?.closest<HTMLElement>('mark.sst-highlight[data-sst-annotation-id]');
+    if (!mark) return;
+    emitHighlightClick(mark);
+  };
+
+  const onRootKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const target = event.target as HTMLElement | null;
+    const mark = target?.closest<HTMLElement>('mark.sst-highlight[data-sst-annotation-id]');
+    if (!mark) return;
+    event.preventDefault();
+    emitHighlightClick(mark);
   };
 
   let activeHoverMark: HTMLElement | null = null;
@@ -611,6 +866,7 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
   document.addEventListener('mouseup', onSelectionUp);
   document.addEventListener('touchend', onSelectionUp);
   rootEl?.addEventListener('click', onRootClick);
+  rootEl?.addEventListener('keydown', onRootKeyDown);
   rootEl?.addEventListener('mouseover', onRootMouseOver);
   rootEl?.addEventListener('mouseout', onRootMouseOut);
 
@@ -667,6 +923,7 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
       document.removeEventListener('mouseup', onSelectionUp);
       document.removeEventListener('touchend', onSelectionUp);
       rootEl?.removeEventListener('click', onRootClick);
+      rootEl?.removeEventListener('keydown', onRootKeyDown);
       rootEl?.removeEventListener('mouseover', onRootMouseOver);
       rootEl?.removeEventListener('mouseout', onRootMouseOut);
       observer?.disconnect();

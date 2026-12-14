@@ -161,7 +161,8 @@ async def _run_virtual_user(
         now = time.perf_counter()
         if now >= measure_end:
             break
-        if workflow == "write" and now < measure_start:
+        is_warmup = now < measure_start
+        if workflow == "write" and is_warmup:
             name, method, path, json_body = ("note_detail", "GET", f"/api/notes/{note_id}", None)
         else:
             name, method, path, json_body = _select_operation(workflow, step, note_id, quiz_payload)
@@ -187,9 +188,9 @@ async def _run_virtual_user(
             net_error = True
         t1 = time.perf_counter()
 
-        # Discard requests finishing during warm-up or started after measurement window
-        if t0 >= measure_start and t0 < measure_end:
-            stats[name].record((t1 - t0) * 1000.0, status_code, net_error)
+        # Discard requests started during warm-up or after measurement window
+        if not is_warmup and t0 < measure_end:
+            stats.setdefault(name, EndpointStats()).record((t1 - t0) * 1000.0, status_code, net_error)
 
 
 def _summarize_stage(

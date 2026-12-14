@@ -130,19 +130,20 @@ def delete_note(
     """Synchronous handler (threadpool): deletes a course lecture note."""
     validate_csrf(request, expected_sub=user.get("google_sub_id"))
     check_rate_limit(request, action="notes_write", identifier=user["user_id"], max_requests=30, window_seconds=60)
-    deleted = repos.notes.delete(note_id)
+    clean_note_id = note_id.strip().lower()
+    deleted = repos.notes.delete(clean_note_id)
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Note '{note_id}' not found.",
+            detail=f"Note '{clean_note_id}' not found.",
         )
 
     repos.comments.add_audit_log(
         action="deleted_note",
-        comment_id=f"note_{note_id}",
+        comment_id=f"note_{clean_note_id}",
         moderator_id=user["user_id"],
         moderator_name=user.get("display_name", "Moderator"),
         moderator_role=user.get("role", "moderator"),
-        note_id=note_id,
-        comment_content=f"Deleted note '{note_id}'",
+        note_id=clean_note_id,
+        comment_content=f"Deleted note '{clean_note_id}'",
     )

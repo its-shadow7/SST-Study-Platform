@@ -137,8 +137,15 @@ export const NoteStudioPage: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex items-center p-0.5 rounded-lg bg-zinc-100 dark:bg-white/[0.04] border border-zinc-200 dark:border-white/10 text-xs">
+        <div
+          role="tablist"
+          aria-label="Studio workspace views"
+          className="flex items-center p-0.5 rounded-lg bg-zinc-100 dark:bg-white/[0.04] border border-zinc-200 dark:border-white/10 text-xs"
+        >
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'editor'}
             onClick={() => setActiveTab('editor')}
             className={`flex items-center gap-1.5 px-3 py-1 rounded-md transition-colors ${
               activeTab === 'editor'
@@ -150,6 +157,9 @@ export const NoteStudioPage: React.FC = () => {
             <span>Split Editor</span>
           </button>
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'preview'}
             onClick={() => setActiveTab('preview')}
             className={`flex items-center gap-1.5 px-3 py-1 rounded-md transition-colors ${
               activeTab === 'preview'
@@ -161,6 +171,9 @@ export const NoteStudioPage: React.FC = () => {
             <span>Full Preview</span>
           </button>
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'json'}
             onClick={() => setActiveTab('json')}
             className={`flex items-center gap-1.5 px-3 py-1 rounded-md transition-colors ${
               activeTab === 'json'

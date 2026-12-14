@@ -138,7 +138,7 @@ describe('Phase 8 Global Library', () => {
     );
 
     // Collections tab creates a new collection
-    fireEvent.click(screen.getByRole('button', { name: /Collections/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Collections/i }));
     fireEvent.change(screen.getByPlaceholderText(/Collection name/i), {
       target: { value: 'CN Revision' },
     });

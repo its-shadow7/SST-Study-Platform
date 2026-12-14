@@ -25,6 +25,7 @@ def build_release_record(
     worker_deployment_id: Optional[str] = None,
     activation_status: str = "not_run",
     activation_data: Optional[Dict[str, Any]] = None,
+    candidate_version: Optional[int] = None,
     smoke_check_status: str = "not_run",
     rollback_attempted: bool = False,
     rollback_succeeded: bool = False,
@@ -33,17 +34,40 @@ def build_release_record(
     durable_persistence_status: str = "pending",
     durable_persistence_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    index_data = json.loads(published_index_path.read_text(encoding="utf-8"))
-    entries = (index_data.get("lectures") or {}).get(lecture_id) or []
-    if not entries:
-        raise ValueError(f"Lecture '{lecture_id}' not found in {published_index_path}")
-
-    target_version = (
-        int(activation_data["version"])
-        if activation_data and activation_data.get("version") is not None
-        else int(entries[-1]["version"])
+    index_data = (
+        json.loads(published_index_path.read_text(encoding="utf-8"))
+        if published_index_path.is_file()
+        else {}
     )
-    entry = next((e for e in entries if int(e.get("version", -1)) == target_version), entries[-1])
+    entries = (index_data.get("lectures") or {}).get(lecture_id) or []
+
+    entry: Optional[Dict[str, Any]] = None
+    resolved_version: Optional[int] = candidate_version
+
+    if activation_data and activation_data.get("version") is not None:
+        target_version = int(activation_data["version"])
+        entry = next((e for e in entries if int(e.get("version", -1)) == target_version), entries[-1] if entries else None)
+        resolved_version = int(entry["version"]) if entry else target_version
+    elif build_and_persist_status != "succeeded":
+        if not entries and activation_status == "succeeded":
+            raise ValueError(f"Lecture '{lecture_id}' not found in {published_index_path}")
+        if candidate_version is not None:
+            entry = next((e for e in entries if int(e.get("version", -1)) == candidate_version), None)
+            resolved_version = candidate_version
+        else:
+            entry = None
+            resolved_version = None
+    elif not entries:
+        if activation_status == "succeeded" or (worker_deploy_status == "not_run" and activation_status == "not_run" and not failure_reason):
+            raise ValueError(f"Lecture '{lecture_id}' not found in {published_index_path}")
+        entry = None
+        resolved_version = candidate_version
+    else:
+        if candidate_version is not None:
+            entry = next((e for e in entries if int(e.get("version", -1)) == candidate_version), entries[-1])
+        else:
+            entry = entries[-1]
+        resolved_version = int(entry["version"])
 
     clean_deploy_id = (worker_deployment_id or "").strip() or None
     prev_version = activation_data.get("previous_version") if activation_data else None
@@ -71,14 +95,15 @@ def build_release_record(
     return {
         "schema_version": 3,
         "lecture_id": lecture_id,
-        "version": int(entry["version"]),
-        "bundle_checksum": entry["bundle_checksum"],
-        "private_content_repo": private_content_repo or entry.get("source_repo"),
-        "private_source_commit": entry.get("source_commit"),
-        "private_source_sha256": entry.get("source_sha256"),
-        "public_tool_commit": public_tool_commit or entry.get("tool_commit"),
-        "built_at": entry.get("released_at"),
-        "node_version": entry.get("node_version"),
+        "version": resolved_version,
+        "intended_version": candidate_version if candidate_version is not None else resolved_version,
+        "bundle_checksum": entry["bundle_checksum"] if entry else None,
+        "private_content_repo": private_content_repo or (entry.get("source_repo") if entry else None),
+        "private_source_commit": entry.get("source_commit") if entry else None,
+        "private_source_sha256": entry.get("source_sha256") if entry else None,
+        "public_tool_commit": public_tool_commit or (entry.get("tool_commit") if entry else None),
+        "built_at": entry.get("released_at") if entry else None,
+        "node_version": entry.get("node_version") if entry else None,
         "release_actor": release_actor,
         "release_note": (release_note or "").strip() or None,
         "build_and_persist_status": build_and_persist_status,
@@ -127,6 +152,7 @@ def main() -> int:
     parser.add_argument("--worker-deployment-id", default="")
     parser.add_argument("--activation-status", default="not_run")
     parser.add_argument("--activation-json", default="")
+    parser.add_argument("--candidate-version", default="")
     parser.add_argument("--smoke-check-status", default="not_run")
     parser.add_argument("--rollback-attempted", action="store_true")
     parser.add_argument("--rollback-succeeded", action="store_true")
@@ -140,6 +166,11 @@ def main() -> int:
     if args.activation_json and Path(args.activation_json).is_file():
         activation_data = json.loads(Path(args.activation_json).read_text(encoding="utf-8"))
 
+    candidate_version = None
+    raw_cand = (args.candidate_version or "").strip()
+    if raw_cand:
+        candidate_version = int(raw_cand)
+
     record = build_release_record(
         published_index_path=Path(args.published_index),
         lecture_id=args.lecture_id.strip().lower(),
@@ -152,6 +183,7 @@ def main() -> int:
         worker_deployment_id=args.worker_deployment_id,
         activation_status=args.activation_status,
         activation_data=activation_data,
+        candidate_version=candidate_version,
         smoke_check_status=args.smoke_check_status,
         rollback_attempted=args.rollback_attempted,
         rollback_succeeded=args.rollback_succeeded,

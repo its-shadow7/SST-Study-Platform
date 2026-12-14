@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
@@ -15,6 +15,7 @@ import {
   LogIn,
   LogOut,
   Menu,
+  PanelLeft,
   X,
   ShieldAlert,
   FileText,
@@ -46,6 +47,23 @@ export const Navbar: React.FC<NavbarProps> = ({
   const pathParts = location.pathname.split('/').filter(Boolean);
   const isReaderPage = (pathParts[0] === 'term' && pathParts.length >= 4) || pathParts[0] === 'read';
   const activeTab = searchParams.get('tab') === 'quiz' ? 'quiz' : 'notes';
+
+  // Close mobile global nav drawer on route change
+  useEffect(() => {
+    setMobileNavOpen(false);
+  }, [location.pathname, location.search]);
+
+  // Dismiss mobile global nav drawer on Escape
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMobileNavOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileNavOpen]);
 
   const handleSwitchTab = (tab: 'notes' | 'quiz') => {
     setSearchParams((prev) => {
@@ -82,30 +100,31 @@ export const Navbar: React.FC<NavbarProps> = ({
   return (
     <>
       <header className="sticky top-0 z-40 h-14 w-full border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/90 backdrop-blur-md px-4 sm:px-6 flex items-center justify-between select-none transition-colors">
-        {/* Left: Mobile Toggle & Brand Logo */}
-        <div className="flex items-center gap-2.5">
-          {showMobileMenuButton ? (
+        {/* Left: Mobile Toggles & Brand Logo */}
+        <div className="flex items-center gap-1.5 sm:gap-2.5">
+          {user && (
             <button
+              type="button"
+              onClick={() => setMobileNavOpen((prev) => !prev)}
+              className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] md:hidden transition-colors"
+              title="Toggle global navigation"
+              aria-label="Toggle global navigation"
+              aria-expanded={mobileNavOpen}
+            >
+              {mobileNavOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+            </button>
+          )}
+
+          {showMobileMenuButton && (
+            <button
+              type="button"
               onClick={onOpenMobileMenu}
               className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] lg:hidden transition-colors"
               title="Open lecture navigation"
               aria-label="Open course navigation menu"
             >
-              <Menu className="w-5 h-5" />
+              <PanelLeft className="w-5 h-5" />
             </button>
-          ) : (
-            user && (
-              <button
-                type="button"
-                onClick={() => setMobileNavOpen((prev) => !prev)}
-                className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] md:hidden transition-colors"
-                title="Toggle navigation"
-                aria-label="Toggle global navigation"
-                aria-expanded={mobileNavOpen}
-              >
-                {mobileNavOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
-              </button>
-            )
           )}
 
           <Link to={user ? '/' : '/login'} className="flex items-center gap-2.5 group">
@@ -160,6 +179,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <Link
                   key={to}
                   to={to}
+                  aria-current={active ? 'page' : undefined}
                   className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md transition-colors ${
                     active
                       ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)] font-medium'
@@ -176,6 +196,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                   <span className="mx-1 h-4 w-px bg-[var(--border-subtle)]" aria-hidden="true" />
                   <Link
                     to="/studio"
+                    aria-current={isCurrent('/studio') ? 'page' : undefined}
                     className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md transition-colors ${
                       isCurrent('/studio')
                         ? 'bg-[var(--accent-subtle)] text-[var(--accent-primary)] font-medium'
@@ -187,6 +208,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                   </Link>
                   <Link
                     to="/moderation"
+                    aria-current={isCurrent('/moderation') ? 'page' : undefined}
                     className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md transition-colors ${
                       isCurrent('/moderation')
                         ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium'
@@ -203,12 +225,17 @@ export const Navbar: React.FC<NavbarProps> = ({
 
           {/* Command Palette Trigger */}
           <button
+            type="button"
             onClick={onOpenSearch}
             aria-label="Search lecture notes"
-            className="flex items-center gap-2 px-2.5 py-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-xs text-[var(--text-muted)] transition-colors w-36 sm:w-52"
+            className={`flex items-center gap-2 py-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] text-xs text-[var(--text-muted)] transition-colors ${
+              isReaderPage ? 'px-2 sm:px-2.5 sm:w-52' : 'px-2.5 w-36 sm:w-52'
+            }`}
           >
             <Search className="w-3.5 h-3.5 shrink-0" />
-            <span className="flex-1 text-left truncate">Search...</span>
+            <span className={`${isReaderPage ? 'hidden sm:inline' : ''} flex-1 text-left truncate`}>
+              Search...
+            </span>
             <kbd className="hidden lg:inline-flex items-center px-1.5 py-0.5 text-[10px] font-mono rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-muted)]">
               Ctrl K
             </kbd>
@@ -236,6 +263,8 @@ export const Navbar: React.FC<NavbarProps> = ({
 
               <Link
                 to="/settings"
+                aria-label="Profile settings"
+                aria-current={isCurrent('/settings') ? 'page' : undefined}
                 className={`flex items-center gap-2 px-2 py-1 rounded-md transition-colors border ${
                   isCurrent('/settings')
                     ? 'bg-[var(--bg-subtle)] border-[var(--border-strong)] text-[var(--text-primary)]'
@@ -294,11 +323,15 @@ export const Navbar: React.FC<NavbarProps> = ({
 
       {/* Mobile Navigation Drawer */}
       {user && mobileNavOpen && (
-        <div className="md:hidden border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 space-y-1">
+        <nav
+          aria-label="Mobile global navigation"
+          className="md:hidden border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 space-y-1"
+        >
           {mainNavItems.map(({ to, label, icon: Icon, active }) => (
             <Link
               key={to}
               to={to}
+              aria-current={active ? 'page' : undefined}
               onClick={() => setMobileNavOpen(false)}
               className={`flex items-center gap-2.5 px-3 py-2 rounded-md text-xs ${
                 active
@@ -314,23 +347,33 @@ export const Navbar: React.FC<NavbarProps> = ({
             <>
               <Link
                 to="/studio"
+                aria-current={isCurrent('/studio') ? 'page' : undefined}
                 onClick={() => setMobileNavOpen(false)}
-                className="flex items-center gap-2.5 px-3 py-2 rounded-md text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]/60"
+                className={`flex items-center gap-2.5 px-3 py-2 rounded-md text-xs ${
+                  isCurrent('/studio')
+                    ? 'bg-[var(--accent-subtle)] text-[var(--accent-primary)] font-medium'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]/60'
+                }`}
               >
                 <FileEdit className="w-4 h-4" />
                 <span>Note Studio</span>
               </Link>
               <Link
                 to="/moderation"
+                aria-current={isCurrent('/moderation') ? 'page' : undefined}
                 onClick={() => setMobileNavOpen(false)}
-                className="flex items-center gap-2.5 px-3 py-2 rounded-md text-xs text-amber-700 dark:text-amber-400 hover:bg-amber-500/10"
+                className={`flex items-center gap-2.5 px-3 py-2 rounded-md text-xs ${
+                  isCurrent('/moderation')
+                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium'
+                    : 'text-amber-700 dark:text-amber-400 hover:bg-amber-500/10'
+                }`}
               >
                 <ShieldAlert className="w-4 h-4" />
                 <span>Moderation</span>
               </Link>
             </>
           )}
-        </div>
+        </nav>
       )}
     </>
   );

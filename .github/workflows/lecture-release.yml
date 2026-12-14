@@ -39,7 +39,7 @@ jobs:
 
     steps:
       - name: Check out public application repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -88,7 +88,7 @@ jobs:
           echo "ROLLBACK_SUCCEEDED=false" >> "$GITHUB_ENV"
 
       - name: Check out private lecture content repository (without persisted credentials)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ secrets.PRIVATE_LECTURES_REPO }}
           token: ${{ secrets.PRIVATE_LECTURES_WRITE_TOKEN || secrets.PRIVATE_LECTURES_TOKEN }}
@@ -119,14 +119,14 @@ jobs:
           echo "Private content source revision: $PRIVATE_REV"
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: 'npm'
           cache-dependency-path: web/package-lock.json
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
           cache: 'pip'
@@ -160,6 +160,7 @@ jobs:
             node scripts/lectures/cli.mjs release --id "$LECTURE_ID" --published-dir "$TMP_PUB" --source-commit "$PRIVATE_CONTENT_REV" --source-repo "$PRIVATE_LECTURES_REPO" --actor "$RELEASE_ACTOR"
             node scripts/lectures/cli.mjs verify-published --published-dir "$TMP_PUB"
             node scripts/lectures/cli.mjs worker-assets --published-dir "$TMP_PUB" --min-lectures 1
+            cp "$TMP_PUB/index.json" "$RUNNER_TEMP/dry-run-published-index.json"
             rm -rf "$TMP_PUB"
             echo "BUILD_PERSIST_STATUS=dry_run_ok" >> "$GITHUB_ENV"
           else
@@ -310,64 +311,72 @@ jobs:
         if: ${{ always() }}
         env:
           LECTURE_ID: ${{ inputs.lecture_id }}
+          INPUT_VERSION: ${{ inputs.version }}
           DRY_RUN: ${{ inputs.dry_run }}
           RELEASE_NOTE: ${{ inputs.release_note }}
           PRIVATE_LECTURES_REPO: ${{ secrets.PRIVATE_LECTURES_REPO }}
           PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_LECTURES_WRITE_TOKEN || secrets.PRIVATE_LECTURES_TOKEN }}
           RUN_ID: ${{ github.run_id }}
         run: |
-          if [ ! -f "content/published/index.json" ]; then
-            exit 0
+          PUBLISHED_INDEX_PATH="content/published/index.json"
+          if [ "$DRY_RUN" = "true" ] && [ -f "$RUNNER_TEMP/dry-run-published-index.json" ]; then
+            PUBLISHED_INDEX_PATH="$RUNNER_TEMP/dry-run-published-index.json"
           fi
           RB_FLAGS=""
-          if [ "$ROLLBACK_ATTEMPTED" = "true" ]; then RB_FLAGS="$RB_FLAGS --rollback-attempted"; fi
-          if [ "$ROLLBACK_SUCCEEDED" = "true" ]; then RB_FLAGS="$RB_FLAGS --rollback-succeeded"; fi
+          if [ "${ROLLBACK_ATTEMPTED:-}" = "true" ]; then RB_FLAGS="$RB_FLAGS --rollback-attempted"; fi
+          if [ "${ROLLBACK_SUCCEEDED:-}" = "true" ]; then RB_FLAGS="$RB_FLAGS --rollback-succeeded"; fi
 
+          CANDIDATE_VER="${TARGET_VERSION:-${INPUT_VERSION:-}}"
           REL_DEST="releases/${LECTURE_ID}/run-${RUN_ID}.json"
           DURABLE_STATUS="skipped_dry_run"
           DURABLE_PATH=""
-          if [ "$DRY_RUN" != "true" ]; then
+          if [ "$DRY_RUN" != "true" ] && [ -d ".private-content" ]; then
             DURABLE_STATUS="persisted"
+            DURABLE_PATH="$REL_DEST"
+          elif [ "$DRY_RUN" != "true" ]; then
+            DURABLE_STATUS="failed"
             DURABLE_PATH="$REL_DEST"
           fi
 
           python scripts/lectures/write_release_record.py \
-            --published-index content/published/index.json \
+            --published-index "$PUBLISHED_INDEX_PATH" \
             --lecture-id "$LECTURE_ID" \
             --out "$RUNNER_TEMP/release-record.json" \
-            --private-repo "$PRIVATE_LECTURES_REPO" \
-            --public-commit "$PUBLIC_TOOL_COMMIT" \
-            --actor "$RELEASE_ACTOR" \
-            --release-note "$RELEASE_NOTE" \
-            --build-persist-status "$BUILD_PERSIST_STATUS" \
-            --worker-deploy-status "$WORKER_DEPLOY_STATUS" \
+            --private-repo "${PRIVATE_LECTURES_REPO:-}" \
+            --public-commit "${PUBLIC_TOOL_COMMIT:-}" \
+            --actor "${RELEASE_ACTOR:-${GITHUB_ACTOR:-unknown}}" \
+            --release-note "${RELEASE_NOTE:-}" \
+            --build-persist-status "${BUILD_PERSIST_STATUS:-failed}" \
+            --worker-deploy-status "${WORKER_DEPLOY_STATUS:-not_run}" \
             --worker-deployment-id "${WORKER_DEPLOYMENT_ID:-}" \
-            --activation-status "$ACTIVATION_STATUS" \
+            --activation-status "${ACTIVATION_STATUS:-not_run}" \
             --activation-json "$RUNNER_TEMP/activation.json" \
-            --smoke-check-status "$SMOKE_STATUS_LABEL" \
+            --candidate-version "$CANDIDATE_VER" \
+            --smoke-check-status "${SMOKE_STATUS_LABEL:-not_run}" \
             --rollback-error "${ROLLBACK_ERROR:-}" \
             --failure-reason "${FAILURE_REASON:-}" \
             --durable-persistence-status "$DURABLE_STATUS" \
             --durable-persistence-path "$DURABLE_PATH" \
             $RB_FLAGS
 
-          if [ "$DRY_RUN" != "true" ]; then
-            if ! node scripts/lectures/persist_release.mjs --repo-dir .private-content --id "$LECTURE_ID" --actor "$RELEASE_ACTOR" --record-only --record-file "$RUNNER_TEMP/release-record.json" --record-dest "$REL_DEST"; then
+          if [ "$DRY_RUN" != "true" ] && [ -d ".private-content" ]; then
+            if ! node scripts/lectures/persist_release.mjs --repo-dir .private-content --id "$LECTURE_ID" --actor "${RELEASE_ACTOR:-${GITHUB_ACTOR:-unknown}}" --record-only --record-file "$RUNNER_TEMP/release-record.json" --record-dest "$REL_DEST"; then
               echo "::warning::Failed to durably persist final release record to private repo; updating diagnostic artifact."
               python scripts/lectures/write_release_record.py \
-                --published-index content/published/index.json \
+                --published-index "$PUBLISHED_INDEX_PATH" \
                 --lecture-id "$LECTURE_ID" \
                 --out "$RUNNER_TEMP/release-record.json" \
-                --private-repo "$PRIVATE_LECTURES_REPO" \
-                --public-commit "$PUBLIC_TOOL_COMMIT" \
-                --actor "$RELEASE_ACTOR" \
-                --release-note "$RELEASE_NOTE" \
-                --build-persist-status "$BUILD_PERSIST_STATUS" \
-                --worker-deploy-status "$WORKER_DEPLOY_STATUS" \
+                --private-repo "${PRIVATE_LECTURES_REPO:-}" \
+                --public-commit "${PUBLIC_TOOL_COMMIT:-}" \
+                --actor "${RELEASE_ACTOR:-${GITHUB_ACTOR:-unknown}}" \
+                --release-note "${RELEASE_NOTE:-}" \
+                --build-persist-status "${BUILD_PERSIST_STATUS:-failed}" \
+                --worker-deploy-status "${WORKER_DEPLOY_STATUS:-not_run}" \
                 --worker-deployment-id "${WORKER_DEPLOYMENT_ID:-}" \
-                --activation-status "$ACTIVATION_STATUS" \
+                --activation-status "${ACTIVATION_STATUS:-not_run}" \
                 --activation-json "$RUNNER_TEMP/activation.json" \
-                --smoke-check-status "$SMOKE_STATUS_LABEL" \
+                --candidate-version "$CANDIDATE_VER" \
+                --smoke-check-status "${SMOKE_STATUS_LABEL:-not_run}" \
                 --rollback-error "${ROLLBACK_ERROR:-}" \
                 --failure-reason "${FAILURE_REASON:-}" \
                 --durable-persistence-status "failed" \
@@ -379,7 +388,7 @@ jobs:
 
       - name: Upload final release record artifact (non-secret provenance fallback)
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lecture-release-record-${{ inputs.lecture_id }}
           path: ${{ runner.temp }}/release-record.json

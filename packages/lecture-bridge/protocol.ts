@@ -14,6 +14,7 @@ export interface LectureOutlineItem {
   sectionId: string;
   title: string;
   level: number;
+  offsetTop?: number;
 }
 
 export interface AnnotationAnchor {
@@ -100,6 +101,12 @@ export type LectureToParentMessage =
       type: 'sst:bridge:resize';
       protocolVersion: typeof BRIDGE_PROTOCOL_VERSION;
       height: number;
+    }
+  | {
+      type: 'sst:bridge:scroll_request';
+      protocolVersion: typeof BRIDGE_PROTOCOL_VERSION;
+      top: number;
+      behavior?: 'smooth' | 'auto';
     };
 
 // Parent -> Lecture messages
@@ -114,6 +121,7 @@ export type ParentToLectureMessage =
       type: 'sst:bridge:restore_highlights';
       protocolVersion: typeof BRIDGE_PROTOCOL_VERSION;
       highlights: HighlightRestoreItem[];
+      append?: boolean;
     }
   | {
       type: 'sst:bridge:navigate_section';
@@ -154,6 +162,7 @@ const ALLOWED_BRIDGE_TYPES = new Set<string>([
   'sst:bridge:highlights_restored',
   'sst:bridge:error',
   'sst:bridge:resize',
+  'sst:bridge:scroll_request',
   'sst:bridge:init',
   'sst:bridge:restore_highlights',
   'sst:bridge:navigate_section',
@@ -212,7 +221,9 @@ function isLectureOutlineItem(val: unknown): val is LectureOutlineItem {
     val.title.length <= 400 &&
     isFiniteNumber(val.level) &&
     val.level >= 1 &&
-    val.level <= 6
+    val.level <= 6 &&
+    (val.offsetTop === undefined ||
+      (isFiniteNumber(val.offsetTop) && val.offsetTop >= 0 && val.offsetTop <= MAX_RESIZE_HEIGHT))
   );
 }
 
@@ -333,6 +344,13 @@ export function isLectureToParentMessage(msg: unknown): msg is LectureToParentMe
       return isNonEmptyString(msg.code, 120) && typeof msg.message === 'string' && msg.message.length <= 2000;
     case 'sst:bridge:resize':
       return isFiniteNumber(msg.height) && msg.height > 0 && msg.height <= MAX_RESIZE_HEIGHT;
+    case 'sst:bridge:scroll_request':
+      return (
+        isFiniteNumber(msg.top) &&
+        msg.top >= 0 &&
+        msg.top <= MAX_RESIZE_HEIGHT &&
+        (msg.behavior === undefined || msg.behavior === 'smooth' || msg.behavior === 'auto')
+      );
     default:
       return false;
   }
@@ -347,7 +365,8 @@ export function isParentToLectureMessage(msg: unknown): msg is ParentToLectureMe
       return (
         Array.isArray(msg.highlights) &&
         msg.highlights.length <= MAX_RESTORE_HIGHLIGHTS &&
-        msg.highlights.every(isHighlightRestoreItem)
+        msg.highlights.every(isHighlightRestoreItem) &&
+        (msg.append === undefined || typeof msg.append === 'boolean')
       );
     case 'sst:bridge:navigate_section':
       return isNonEmptyString(msg.sectionId, 160);

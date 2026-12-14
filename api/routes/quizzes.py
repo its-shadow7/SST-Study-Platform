@@ -169,6 +169,7 @@ def get_quiz_attempt(
             questions_available=doc.get("questions_available", total_q),
             questions_attempted=doc.get("questions_attempted", len(checked)),
             percentage=doc.get("percentage", 0),
+            revision=int(doc.get("revision", 1)),
             updated_at=doc.get("updated_at"),
             question_feedback=feedback,
         )
@@ -184,6 +185,7 @@ def get_quiz_attempt(
         questions_available=0,
         questions_attempted=0,
         percentage=0,
+        revision=0,
         updated_at=None,
         question_feedback={},
     )
@@ -207,8 +209,20 @@ def _save_quiz_attempt_sync(
         **graded,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
-    repos.quizzes.save_attempt(user_id, clean_note_id, update_data)
-    return QuizAttemptResponse(**update_data, question_feedback=question_feedback)
+    try:
+        saved = repos.quizzes.save_attempt(
+            user_id,
+            clean_note_id,
+            update_data,
+            expected_revision=payload.expected_revision,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return QuizAttemptResponse(
+        **update_data,
+        revision=int(saved.get("revision", 1)),
+        question_feedback=question_feedback,
+    )
 
 
 def _reset_quiz_attempt_sync(

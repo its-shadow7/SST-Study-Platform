@@ -22,7 +22,7 @@ html:not(.dark) {
 
   --text-primary: #18181b;
   --text-secondary: #52525b;
-  --text-muted: #71717a;
+  --text-muted: #57534e;
 
   --border-subtle: #e6e3dd;
   --border-strong: #d4d0c8;
@@ -55,7 +55,7 @@ html.dark {
 
   --text-primary: #ededef;
   --text-secondary: #a8adb8;
-  --text-muted: #7b818f;
+  --text-muted: #94a3b8;
 
   --border-subtle: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.14);

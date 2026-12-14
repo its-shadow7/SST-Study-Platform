@@ -7,6 +7,41 @@ html {
   scroll-behavior: smooth;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+html[data-reduced-motion="true"] {
+  scroll-behavior: auto;
+}
+
+html[data-reduced-motion="true"] *,
+html[data-reduced-motion="true"] *::before,
+html[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
+
+html[data-font-scale="large"] body {
+  font-size: 18px;
+  line-height: 1.8;
+}
+
+html[data-font-scale="large"] .lede {
+  font-size: 17px;
+}
+
 body {
   margin: 0;
   background: var(--bg);
@@ -370,6 +405,11 @@ mark.sst-highlight[data-sst-has-note="true"] {
 }
 
 mark.sst-highlight.sst-highlight-flash {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+mark.sst-highlight:focus-visible {
   outline: 2px solid var(--blue);
   outline-offset: 2px;
 }

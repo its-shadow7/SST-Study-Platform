@@ -253,7 +253,7 @@ docs/
 
 - **`ContentStorageAdapter` protocol:** `put_object`, `get_object`, `head_object`, `list_prefix`, `exists`.
 - **`LocalFilesystemStorage`:** Default in dev/tests (`LECTURE_STORAGE_LOCAL_DIR`, default `.local_storage/lectures`). Rejects path traversal (`..`, absolute paths, null bytes). No cloud credentials needed locally.
-- **`S3CompatibleStorage`:** Targets private Cloudflare R2 / AWS S3 bucket configured via environment variables (`LECTURE_STORAGE_BACKEND=s3`, `LECTURE_S3_ENDPOINT`, `LECTURE_S3_BUCKET`, `LECTURE_S3_ACCESS_KEY_ID`, `LECTURE_S3_SECRET_ACCESS_KEY`, `LECTURE_S3_REGION`).
+- **`S3CompatibleStorage`:** Targets private Cloudflare R2 / AWS S3 bucket configured via environment variables (`LECTURE_STORAGE_BACKEND=s3`, `LECTURE_S3_ENDPOINT`, `LECTURE_S3_BUCKET`, `LECTURE_S3_ACCESS_KEY_ID`, `LECTURE_S3_SECRET_ACCESS_KEY`, `LECTURE_S3_REGION`), using a pooled `requests.Session` (`pool_connections=10`, `pool_maxsize=20`), `Retry` on transient `429`/`5xx`, split connect/read timeouts, `allow_redirects=False`, and `list_prefix` pagination token-cycle protection.
 - **Immutable Version Layout:**
   ```text
   lectures/{note_id}/versions/{version}/
@@ -277,10 +277,10 @@ Because `<iframe sandbox="allow-scripts">` (without `allow-same-origin`) has an 
    - Canonicalizes `{asset_path}` and rejects traversal (`..`, `\`, control chars).
    - Serves `index.html` and all relative assets directly from private storage—zero FastAPI proxying and zero 403s on relative `./assets/...`.
 6. **Gateway Response Headers:**
-   - `Cache-Control: private, max-age=300` (never `public` or shared-cacheable across unauthorized users)
+   - `Cache-Control: private, max-age=min(300, exp - nowSec)` on `200` (and `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` on all `403`/`404`/`405`/`500` error responses, plus `Allow: GET, HEAD, OPTIONS` on `405`).
    - `X-Content-Type-Options: nosniff`
    - `Referrer-Policy: no-referrer`
-   - Prefix-scoped CSP:
+   - Prefix-scoped CSP with `new URL(APP_ORIGIN)` validation before embedding `frame-ancestors`:
      `default-src {CONTENT_ORIGIN}/c/{token}/lectures/{note_id}/versions/{v}/; script-src {CONTENT_ORIGIN}/c/{token}/lectures/{note_id}/versions/{v}/; style-src {CONTENT_ORIGIN}/c/{token}/lectures/{note_id}/versions/{v}/ 'unsafe-inline'; img-src {CONTENT_ORIGIN}/c/{token}/lectures/{note_id}/versions/{v}/ data: blob:; font-src {CONTENT_ORIGIN}/c/{token}/lectures/{note_id}/versions/{v}/ data:; connect-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors {APP_ORIGIN};`
 
 ---
@@ -289,11 +289,11 @@ Because `<iframe sandbox="allow-scripts">` (without `allow-same-origin`) has an 
 
 - **Iframe Sandbox:** `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" src={entryUrl} />` hosted on `CONTENT_ORIGIN` (different origin from `APP_ORIGIN`).
   - Explicitly withheld: `allow-same-origin`, `allow-top-navigation`, `allow-popups`, `allow-forms`, `allow-downloads`, `allow-modals`.
-- **Handshake:** Parent sends `{ type: 'sst:bridge:init', protocolVersion: 1, theme, density }` with a transferred `MessageChannel` `port2` after verifying `event.source === iframeRef.current?.contentWindow` and `event.origin === 'null'` (or configured `CONTENT_ORIGIN`). Subsequent communication flows exclusively over the private `MessageChannel` port.
+- **Handshake:** Parent sends `{ type: 'sst:bridge:init', protocolVersion: 1, theme, settings }` with a transferred `MessageChannel` `port2` after verifying `event.source === iframeRef.current?.contentWindow` (with a 15-second ready timeout and `visibilitychange` expiration recovery). Subsequent communication flows exclusively over the private `MessageChannel` port, with highlight restoration chunked into `<= 24 KB` `append` batches.
 - **Validation:** Every incoming message checks schema, allowed `type`, `protocolVersion === 1`, and payload byte/length caps (`<= 32 KB`). Bridge messages never carry auth tokens or grant backend mutation privileges.
 - **Message Types:**
-  - **Lecture -> Parent:** `ready`, `toc`, `selection` (`selectedText`, `prefix`, `suffix`, `sectionId`, `blockId`, `startOffset`, `endOffset`, `rect`), `highlight_click` (`annotationId`, `rect`), `reading_position` (`sectionId`, `scrollRatio`), `interaction` (UI telemetry/state), `error`.
-  - **Parent -> Lecture:** `init`, `restore_highlights` (`annotations[]`), `navigate_section` (`sectionId`), `jump_annotation` (`annotationId`), `request_outline`, `set_theme` (`light|dark`), `set_reader_settings`.
+  - **Lecture -> Parent:** `ready`, `toc`, `selection` (`selectedText`, `prefix`, `suffix`, `sectionId`, `blockId`, `startOffset`, `endOffset`, `rect`), `highlight_click` (`annotationId`, `rect`), `highlight_hover`, `highlight_hover_end`, `reading_position` (`sectionId`, `scrollRatio`), `interaction` (UI telemetry/state), `highlights_restored`, `error`, `resize`.
+  - **Parent -> Lecture:** `init`, `restore_highlights` (`highlights[]`, `append?`), `navigate_section` (`sectionId`), `jump_annotation` (`annotationId`), `request_outline`, `set_theme` (`light|dark`), `set_reader_settings` (`fontScale`, `reducedMotion`).
 
 ---
 

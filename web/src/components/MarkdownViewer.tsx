@@ -101,7 +101,7 @@ export const MarkdownViewer: React.FC<MarkdownViewerProps> = ({ content, isCompa
     : 'text-2xl font-bold tracking-tight text-zinc-900 dark:text-zinc-100 mt-8 mb-4 border-b border-zinc-200 dark:border-white/10 pb-2';
 
   const h2Class = isCompact
-    ? 'text-lg font-semibold tracking-tight text-zinc-900 dark:text-zinc-100 mt-4.5 mb-2'
+    ? 'text-lg font-semibold tracking-tight text-zinc-900 dark:text-zinc-100 mt-4 mb-2'
     : 'text-xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100 mt-7 mb-3';
 
   const h3Class = isCompact
@@ -223,7 +223,7 @@ export const MarkdownViewer: React.FC<MarkdownViewerProps> = ({ content, isCompa
 
             if (isBlock) {
               const lang = match ? match[1] : '';
-              return <CodeBlock language={lang} value={String(children)} />;
+              return <CodeBlock language={lang} value={String(children)} isCompact={isCompact} />;
             }
 
             return (

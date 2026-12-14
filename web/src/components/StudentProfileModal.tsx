@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { formatDistanceToNow } from 'date-fns';
 import {
@@ -14,6 +14,7 @@ import { PublicUserProfile } from '@/types/note';
 import { fetchPublicUserProfile } from '@/services/userService';
 import { RoleBadge } from './RoleBadge';
 import { isSafeHttpsUrl } from '@/components/comments/CommentMedia';
+import { useDialogFocusTrap } from '@/shared/hooks/useDialogFocusTrap';
 
 export type { PublicUserProfile };
 
@@ -29,33 +30,35 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
   const [profile, setProfile] = useState<PublicUserProfile | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const navigate = useNavigate();
 
   useEffect(() => {
     if (!username) return;
+    let active = true;
     const fetchProfile = async () => {
       try {
         setLoading(true);
         setError(null);
         const data = await fetchPublicUserProfile(username);
-        setProfile(data);
+        if (active) setProfile(data);
       } catch (err: any) {
-        setError(err.message || 'Could not load student profile.');
+        if (active) setError(err.message || 'Could not load student profile.');
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
     };
     void fetchProfile();
+    return () => {
+      active = false;
+    };
   }, [username]);
 
-  // Handle ESC key
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose]);
+  useDialogFocusTrap({
+    isOpen: Boolean(username),
+    onClose,
+    containerRef: dialogRef,
+  });
 
   if (!username) return null;
 
@@ -63,17 +66,24 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
     <div
       role="dialog"
       aria-modal="true"
+      aria-labelledby="student-profile-modal-title"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-150 select-none"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="relative w-full max-w-md overflow-hidden rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#09090b] shadow-2xl text-zinc-800 dark:text-zinc-200 animate-in zoom-in-95 duration-150">
+      <div
+        ref={dialogRef}
+        className="relative w-full max-w-md overflow-hidden rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#09090b] shadow-2xl text-zinc-800 dark:text-zinc-200 animate-in zoom-in-95 duration-150"
+      >
         {/* Subtle Banner */}
         <div className="h-20 w-full bg-gradient-to-r from-blue-100 via-indigo-50 to-purple-100 dark:from-blue-950/30 dark:via-zinc-900/50 dark:to-purple-950/20 border-b border-zinc-200 dark:border-white/[0.06] relative">
+          <h2 id="student-profile-modal-title" className="sr-only">
+            Student profile for @{username}
+          </h2>
           <button
             onClick={onClose}
-            className="absolute top-2.5 right-2.5 p-1 rounded-md text-zinc-500 hover:text-zinc-800 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:text-zinc-200 dark:hover:bg-white/5 transition-colors"
+            className="absolute top-2.5 right-2.5 p-1.5 rounded-md text-zinc-500 hover:text-zinc-800 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:text-zinc-200 dark:hover:bg-white/5 transition-colors"
             aria-label="Close modal"
           >
             <X className="w-4 h-4" />

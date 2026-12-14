@@ -30,6 +30,7 @@ def ensure_mongo_indexes(db) -> None:
     db[Collections.SESSIONS].create_index("user_id")
     db[Collections.SESSIONS].create_index("previous_refresh_token_hash", sparse=True)
     db[Collections.SESSIONS].create_index("rotated_token_hashes", sparse=True)
+    db[Collections.SESSIONS].create_index("family_id", sparse=True)
     try:
         db[Collections.SESSIONS].create_index("expires_at", expireAfterSeconds=0)
     except Exception:
@@ -38,6 +39,19 @@ def ensure_mongo_indexes(db) -> None:
             db[Collections.SESSIONS].create_index("expires_at", expireAfterSeconds=0)
         except Exception as e2:
             logger.warning("Could not update TTL index on sessions.expires_at: %s", e2)
+
+    db[Collections.REFRESH_TOKEN_HISTORY].create_index("token_hash", unique=True)
+    db[Collections.REFRESH_TOKEN_HISTORY].create_index("session_id")
+    db[Collections.REFRESH_TOKEN_HISTORY].create_index("family_id")
+    db[Collections.REFRESH_TOKEN_HISTORY].create_index("user_id")
+    try:
+        db[Collections.REFRESH_TOKEN_HISTORY].create_index("expires_at", expireAfterSeconds=0)
+    except Exception:
+        try:
+            db[Collections.REFRESH_TOKEN_HISTORY].drop_index("expires_at_1")
+            db[Collections.REFRESH_TOKEN_HISTORY].create_index("expires_at", expireAfterSeconds=0)
+        except Exception as e_hist:
+            logger.warning("Could not update TTL index on refresh_token_history.expires_at: %s", e_hist)
 
     db[Collections.BOOKMARKS].create_index([("user_id", 1), ("note_id", 1)], unique=True)
     db[Collections.BOOKMARKS].create_index([("user_id", 1), ("created_at", -1)])
@@ -55,6 +69,8 @@ def ensure_mongo_indexes(db) -> None:
     db[Collections.NOTIFICATIONS].create_index([("user_id", 1), ("created_at", -1)])
     db[Collections.NOTIFICATIONS].create_index([("user_id", 1), ("read", 1)])
     db[Collections.MODERATION_LOGS].create_index([("created_at", -1), ("_id", -1)])
+    db[Collections.MODERATION_LOGS].create_index("moderator_id")
+    db[Collections.MODERATION_LOGS].create_index("comment_id")
     db[Collections.QUIZ_ATTEMPTS].create_index([("user_id", 1), ("note_id", 1)], unique=True)
 
     db[Collections.ANNOTATIONS].create_index([("user_id", 1), ("lecture_id", 1), ("created_at", 1), ("_id", 1)])
@@ -101,6 +117,8 @@ def get_mongo_db():
             mongo_kwargs = {
                 "maxPoolSize": 10,
                 "serverSelectionTimeoutMS": 10000,
+                "connectTimeoutMS": 10000,
+                "socketTimeoutMS": 20000,
             }
             try:
                 import certifi
