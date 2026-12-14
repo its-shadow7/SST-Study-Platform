@@ -268,6 +268,9 @@ def test_encrypted_v2_backup_tamper_guards_and_key_modes(tmp_path: Path, monkeyp
         with pytest.raises(ValueError, match="0o600"):
             backup_database(source_db, tmp_path / "bad_perm", key_file=key_file)
 
+    if os.name != "nt":
+        os.chmod(key_file, 0o600)
+
     enc_dir = tmp_path / "enc_key_backup"
     manifest = backup_database(
         source_db,
