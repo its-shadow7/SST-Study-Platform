@@ -103,7 +103,10 @@ export function useContentSession({
     let expiryTimer: number | undefined;
     const scheduleForegroundExpiry = () => {
       const remaining = expiresMs - Date.now();
-      if (remaining <= 0) return;
+      if (remaining <= 0) {
+        setSessionExpired(true);
+        return;
+      }
       const delay = Math.min(MAX_TIMEOUT_DELAY_MS, remaining);
       expiryTimer = window.setTimeout(() => {
         if (Date.now() >= expiresMs) {

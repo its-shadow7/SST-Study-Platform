@@ -194,7 +194,9 @@ describe('Stabilization Regression Suite', () => {
     expect(onOutlineChange).not.toHaveBeenCalled();
 
     // Reloading session resets handshakeCompletedRef, discards old port, and fires onFrameReady again
-    fireEvent(document, new Event('visibilitychange'));
+    await act(async () => {
+      fireEvent(document, new Event('visibilitychange'));
+    });
     const reloadBtn = await screen.findByRole('button', { name: /Reload Session/i });
     postSpy.mockResolvedValueOnce({
       note_id: 'cn-t5-l06',
@@ -208,13 +210,15 @@ describe('Stabilization Regression Suite', () => {
 
     const iframe2 = await screen.findByTitle('Security Frame');
     Object.defineProperty(iframe2, 'contentWindow', { value: fakeWin, configurable: true });
-    window.dispatchEvent(
-      new MessageEvent('message', {
-        origin: 'null',
-        source: fakeWin,
-        data: { type: 'sst:bridge:ready', protocolVersion: BRIDGE_PROTOCOL_VERSION },
-      })
-    );
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: 'null',
+          source: fakeWin,
+          data: { type: 'sst:bridge:ready', protocolVersion: BRIDGE_PROTOCOL_VERSION },
+        })
+      );
+    });
     expect(onFrameReady).toHaveBeenCalledTimes(2);
 
     // Late message arriving on the superseded first session port must be ignored
