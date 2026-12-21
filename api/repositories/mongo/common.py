@@ -1,5 +1,5 @@
 """Shared MongoDB query and aggregation helpers for repository adapters."""
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from bson import ObjectId
 from pymongo.errors import ConfigurationError, OperationFailure, WriteError
 
@@ -50,12 +50,34 @@ def _id_query(raw_id: str) -> Dict[str, Any]:
         return {"_id": raw_id}
 
 
-def _author_lookup_stages() -> List[dict]:
+def _author_lookup_stages(extra_project: Optional[Dict[str, Any]] = None) -> List[dict]:
     """
     Shared MongoDB aggregation stages joining author username, avatar, and role
     via an index-backed lookup on `users._id` (supporting both ObjectId and
     non-ObjectId string user IDs).
     """
+    project_spec: Dict[str, Any] = {
+        "_id": 0,
+        "id": {"$toString": "$_id"},
+        "note_id": 1,
+        "user_id": 1,
+        "content": 1,
+        "parent_id": 1,
+        "score": {"$ifNull": ["$score", 0]},
+        "upvoted_by": {"$ifNull": ["$upvoted_by", []]},
+        "downvoted_by": {"$ifNull": ["$downvoted_by", []]},
+        "status": {"$ifNull": ["$status", "published"]},
+        "moderation_reasons": {"$ifNull": ["$moderation_reasons", []]},
+        "reported_by": {"$ifNull": ["$reported_by", []]},
+        "report_history": {"$ifNull": ["$report_history", []]},
+        "created_at": 1,
+        "updated_at": 1,
+        "username": "$author.username",
+        "avatar_url": "$author.avatar_url",
+        "author_role": {"$ifNull": ["$author.role", "student"]},
+    }
+    if extra_project:
+        project_spec.update(extra_project)
     return [
         {
             "$addFields": {
@@ -87,25 +109,6 @@ def _author_lookup_stages() -> List[dict]:
             }
         },
         {
-            "$project": {
-                "_id": 0,
-                "id": {"$toString": "$_id"},
-                "note_id": 1,
-                "user_id": 1,
-                "content": 1,
-                "parent_id": 1,
-                "score": {"$ifNull": ["$score", 0]},
-                "upvoted_by": {"$ifNull": ["$upvoted_by", []]},
-                "downvoted_by": {"$ifNull": ["$downvoted_by", []]},
-                "status": {"$ifNull": ["$status", "published"]},
-                "moderation_reasons": {"$ifNull": ["$moderation_reasons", []]},
-                "reported_by": {"$ifNull": ["$reported_by", []]},
-                "report_history": {"$ifNull": ["$report_history", []]},
-                "created_at": 1,
-                "updated_at": 1,
-                "username": "$author.username",
-                "avatar_url": "$author.avatar_url",
-                "author_role": {"$ifNull": ["$author.role", "student"]},
-            }
+            "$project": project_spec,
         },
     ]

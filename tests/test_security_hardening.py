@@ -1496,10 +1496,9 @@ def test_admin_demotion_immediately_revokes_access_jwt_refresh_and_csrf(monkeypa
 def test_github_workflow_separation_and_pinning():
     import re
     from pathlib import Path
-    import yaml
 
     wf_dir = Path(__file__).resolve().parent.parent / ".github" / "workflows"
-    workflows = {p.name: yaml.safe_load(p.read_text(encoding="utf-8")) for p in sorted(wf_dir.glob("*.yml"))}
+    wf_texts = {p.name: p.read_text(encoding="utf-8") for p in sorted(wf_dir.glob("*.yml"))}
     assert {
         "ci.yml",
         "lecture-release.yml",
@@ -1507,30 +1506,95 @@ def test_github_workflow_separation_and_pinning():
         "recover-pending-deletions.yml",
         "scheduled-backup.yml",
         "staging-smoke.yml",
-    }.issubset(workflows.keys())
+    }.issubset(wf_texts.keys())
 
-    sha_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
-    for name, wf in workflows.items():
-        assert wf.get("permissions") == {"contents": "read"}, name
-        assert wf.get("concurrency"), name
-        for job_name, job in (wf.get("jobs") or {}).items():
-            assert isinstance(job.get("timeout-minutes"), int) and job["timeout-minutes"] > 0, (name, job_name)
-            for step in job.get("steps") or []:
-                uses = step.get("uses")
-                if uses:
-                    assert sha_re.match(uses), (name, job_name, uses)
+    sha_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+    uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^\s#'\"]+)")
+    job_hdr_re = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$")
+    timeout_re = re.compile(r"^    timeout-minutes:\s*([1-9][0-9]*)\s*$")
+    env_re = re.compile(r"^    environment:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*$")
 
-    assert workflows["lecture-release.yml"]["jobs"]["release-lecture"]["environment"] == "production-release"
-    for prod_wf in ("production-smoke.yml", "recover-pending-deletions.yml", "scheduled-backup.yml"):
-        for job in workflows[prod_wf]["jobs"].values():
-            assert job["environment"] == "production", prod_wf
+    for name, text in wf_texts.items():
+        # Least-privilege permissions and concurrency group at top level
+        assert re.search(r"(?m)^permissions:\s*\n  contents:\s*read\s*$", text), name
+        assert re.search(r"(?m)^concurrency:\s*$", text), name
 
-    staging = workflows["staging-smoke.yml"]
-    on_block = staging.get("on") or staging.get(True)
-    assert list(on_block.keys()) == ["workflow_dispatch"]
-    inputs = (on_block["workflow_dispatch"] or {}).get("inputs") or {}
-    assert not any("url" in k.lower() for k in inputs.keys())
-    assert staging["jobs"]["staging-smoke"]["environment"] == "staging"
+        # Every action reference must be pinned to a full 40-hex commit SHA
+        for line in text.splitlines():
+            m_uses = uses_re.match(line)
+            if m_uses:
+                assert sha_re.match(m_uses.group(1)), (name, m_uses.group(1))
+
+        # Parse top-level `jobs:` blocks to confirm timeout-minutes and environment on each job
+        jobs_section = text.split("\njobs:\n", 1)[1]
+        jobs: dict[str, dict[str, str]] = {}
+        current_job: str | None = None
+        for line in jobs_section.splitlines():
+            m_job = job_hdr_re.match(line)
+            if m_job:
+                current_job = m_job.group(1)
+                jobs[current_job] = {}
+                continue
+            if current_job is None:
+                continue
+            m_to = timeout_re.match(line)
+            if m_to:
+                jobs[current_job]["timeout-minutes"] = m_to.group(1)
+            m_env = env_re.match(line)
+            if m_env:
+                jobs[current_job]["environment"] = m_env.group(1)
+
+        assert jobs, name
+        for job_name, meta in jobs.items():
+            assert "timeout-minutes" in meta and int(meta["timeout-minutes"]) > 0, (name, job_name)
+
+        if name == "lecture-release.yml":
+            assert jobs["release-lecture"].get("environment") == "production-release"
+        elif name in ("production-smoke.yml", "recover-pending-deletions.yml", "scheduled-backup.yml"):
+            for job_name, meta in jobs.items():
+                assert meta.get("environment") == "production", (name, job_name)
+        elif name == "staging-smoke.yml":
+            assert jobs["staging-smoke"].get("environment") == "staging"
+            on_block = text.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
+            triggers = re.findall(r"(?m)^  ([a-z_]+):", on_block)
+            assert triggers == ["workflow_dispatch"], triggers
+            inputs_block = on_block.split("    inputs:\n", 1)[1]
+            input_names = re.findall(r"(?m)^      ([A-Za-z0-9_-]+):", inputs_block)
+            assert not any("url" in k.lower() for k in input_names), input_names
+
+
+def test_mongo_comment_report_query_and_author_lookup_extra_project():
+    from unittest.mock import MagicMock
+    from bson import ObjectId
+    from api.repositories.mongo.common import _author_lookup_stages
+    from api.repositories.mongo.community import _MongoCommentsRepo
+
+    # 1. _author_lookup_stages preserves extra_project fields like _parent_total_count
+    stages = _author_lookup_stages(extra_project={"_parent_total_count": 1})
+    assert stages[-1]["$project"]["_parent_total_count"] == 1
+    default_stages = _author_lookup_stages()
+    assert "_parent_total_count" not in default_stages[-1]["$project"]
+
+    # 2. report() preserves _id_query's $or alongside _visible_status_filter's $or via $and
+    oid = ObjectId()
+    col = MagicMock()
+    col.find_one_and_update.return_value = {
+        "_id": oid,
+        "status": "reported",
+        "reported_by": ["rep_1"],
+        "report_history": [],
+    }
+    db = MagicMock()
+    db.__getitem__.return_value = col
+    repo = _MongoCommentsRepo(db)
+    repo.report(str(oid), "rep_1", "Spam", threshold=5, window_hours=2)
+
+    step1_filter = col.find_one_and_update.call_args_list[0].args[0]
+    assert "$and" in step1_filter
+    clauses = step1_filter["$and"]
+    assert any("$or" in c and {"_id": oid} in c["$or"] for c in clauses)
+    assert any(c == {"reported_by": {"$ne": "rep_1"}} for c in clauses)
+    assert any("$or" in c and {"status": {"$in": ["published", "reported"]}} in c["$or"] for c in clauses)
 
 
 def test_all_privileged_account_and_note_routes_enforce_token_version_and_profile_guard(monkeypatch):

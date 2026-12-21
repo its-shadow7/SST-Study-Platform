@@ -108,7 +108,7 @@ class _MongoCommentsRepo:
                 }
             },
             {"$sort": {"created_at": 1, "_id": 1}},
-            *_author_lookup_stages(),
+            *_author_lookup_stages(extra_project={"_parent_total_count": 1}),
         ]
         reply_docs = list(self._col.aggregate(pipeline))
         total_by_parent: Dict[str, int] = {}
@@ -491,12 +491,15 @@ class _MongoCommentsRepo:
         now_iso = now_utc.isoformat()
         new_entry = {"user_id": user_id, "reason": reason, "reported_at": now_iso}
 
-        # Step 1: Atomically record reporter & history only if visible & user hasn't reported yet
+        # Step 1: Atomically record reporter & history only if visible & user hasn't reported yet.
+        # Use $and so `_id_query`'s `$or` and `_visible_status_filter`'s `$or` never overwrite each other.
         updated = self._col.find_one_and_update(
             {
-                **query,
-                "reported_by": {"$ne": user_id},
-                **self._visible_status_filter(),
+                "$and": [
+                    query,
+                    {"reported_by": {"$ne": user_id}},
+                    self._visible_status_filter(),
+                ]
             },
             {
                 "$addToSet": {

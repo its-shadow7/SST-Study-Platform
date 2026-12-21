@@ -122,6 +122,7 @@ export default defineConfig({
         AUTO_LOAD_LOCAL_HTML_LECTURES: 'true',
         OPENAI_API_KEY: ' ',
         OPENAI_MODERATION_ENABLED: 'false',
+        RATE_LIMIT_REFRESH_MAX: '200',
         MONGODB_URI: ' ',
         UPSTASH_REDIS_REST_URL: ' ',
         UPSTASH_REDIS_REST_TOKEN: ' ',
