@@ -1,19 +1,24 @@
 import hmac
 import logging
 import re
+from concurrent.futures import wait
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from api.core.config import settings
 from api.core.dependencies import (
+    _get_db_read_executor,
+    _timed_call,
     get_current_student,
     get_user_max_allowed_term,
     require_note_access,
 )
 from api.core.rate_limiter import check_rate_limit_async, enforce_rate_limit
+from api.core.timing import get_request_timer, measure_sequential_db
 from api.core.security import (
     clear_auth_cookies,
     create_access_jwt,
@@ -76,23 +81,36 @@ def _resolve_batch_info_or_forbid(email: str, allow_dev_keywords: bool = False, 
 
 
 def _validate_login_origin(request: Request, in_dev_mode: bool) -> None:
-    origin = request.headers.get("origin", "")
-    if origin and settings.APP_ORIGIN:
-        clean_origin = origin.rstrip("/")
-        clean_app = settings.APP_ORIGIN.rstrip("/")
-        allowed = {clean_app}
-        if in_dev_mode or not settings.is_production:
-            allowed |= {
-                "http://localhost:5173",
-                "http://127.0.0.1:5173",
-                "http://localhost:5174",
-                "http://127.0.0.1:5174",
-                "http://localhost:3000",
-                "http://localhost:8000",
-                "http://127.0.0.1:8000",
-            }
-        if clean_origin not in allowed:
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        raise HTTPException(status_code=403, detail="Forbidden: Cross-site login blocked.")
+
+    allowed = set()
+    if settings.APP_ORIGIN:
+        allowed.add(settings.APP_ORIGIN.rstrip("/"))
+    if in_dev_mode or not settings.is_deployed:
+        allowed |= {
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:5174",
+            "http://127.0.0.1:5174",
+            "http://localhost:3000",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+        }
+
+    origin = (request.headers.get("origin") or "").strip()
+    referer = (request.headers.get("referer") or "").strip()
+    if origin:
+        if allowed and origin.rstrip("/") not in allowed:
             raise HTTPException(status_code=403, detail="Forbidden: Origin mismatch on login.")
+    elif referer:
+        parsed_ref = urlparse(referer)
+        if parsed_ref.scheme not in ("http", "https") or not parsed_ref.netloc:
+            raise HTTPException(status_code=403, detail="Forbidden: Invalid Referer header on login.")
+        ref_origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}".rstrip("/")
+        if allowed and ref_origin not in allowed:
+            raise HTTPException(status_code=403, detail="Forbidden: Referer origin mismatch on login.")
 
 
 def _to_user_response(user_doc: dict, batch_info: dict) -> UserResponse:
@@ -160,11 +178,18 @@ def _create_google_login_session(
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     user_id = user_doc["user_id"]
     repos.users.create_session(user_id, refresh_hash, refresh_expires)
 
     user_role = user_doc.get("role") or ("admin" if is_special else "student")
-    access_jwt = create_access_jwt(sub=sub, email=email, role=user_role)
+    access_jwt = create_access_jwt(
+        sub=sub,
+        email=email,
+        role=user_role,
+        token_version=int(user_doc.get("token_version") or 0),
+    )
     csrf_token = generate_csrf_token(sub=sub)
     return user_doc, access_jwt, raw_refresh, csrf_token
 
@@ -210,7 +235,12 @@ def _rotate_refresh_session(
         raise
 
     user_role = user_doc.get("role") or ("admin" if is_special_email(email) else "student")
-    new_access_jwt = create_access_jwt(sub=sub, email=email, role=user_role)
+    new_access_jwt = create_access_jwt(
+        sub=sub,
+        email=email,
+        role=user_role,
+        token_version=int(user_doc.get("token_version") or 0),
+    )
     csrf_token = generate_csrf_token(sub=sub)
     rotated_raw = new_raw_refresh if outcome == "rotated" else None
     return outcome, user_doc, batch_info, new_access_jwt, rotated_raw, csrf_token
@@ -301,7 +331,6 @@ async def refresh_session(
             },
         )
         err_resp.headers["Cache-Control"] = "no-store"
-        clear_auth_cookies(err_resp)
         return err_resp
 
     await check_rate_limit_async(
@@ -471,7 +500,8 @@ def _get_public_user_profile_sync(
 ) -> PublicUserProfileResponse:
     """Synchronous public student profile & stats fetch executed in threadpool."""
     clean_username = username.strip().lower()
-    target_user = repos.users.get_by_username(clean_username)
+    with measure_sequential_db("db_user"):
+        target_user = repos.users.get_by_username(clean_username)
     if not target_user or target_user.get("status") != "active":
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -481,17 +511,41 @@ def _get_public_user_profile_sync(
     target_user_id = target_user["user_id"]
     is_elevated = user.get("role") in ("moderator", "admin")
     max_term = None if is_elevated else get_user_max_allowed_term(user)
-    total_comments, total_upvotes, recent_comments = repos.comments.get_user_comment_stats(
-        target_user_id,
-        viewer_max_term=max_term,
-        viewer_is_elevated=is_elevated,
+
+    timer = get_request_timer()
+    executor = _get_db_read_executor()
+    import time as _time
+
+    db_start = _time.perf_counter()
+    comment_fut = executor.submit(
+        _timed_call,
+        timer,
+        "db_note",
+        lambda: repos.comments.get_user_comment_stats(
+            target_user_id,
+            viewer_max_term=max_term,
+            viewer_is_elevated=is_elevated,
+        ),
     )
-    quiz_stats = repos.quizzes.get_user_stats(target_user_id)
+    quiz_fut = executor.submit(
+        _timed_call,
+        timer,
+        "db_note",
+        repos.quizzes.get_user_stats,
+        target_user_id,
+    )
+    try:
+        wait((comment_fut, quiz_fut))
+        total_comments, total_upvotes, recent_comments = comment_fut.result()
+        quiz_stats = quiz_fut.result()
+    finally:
+        if timer is not None:
+            timer.add("db_wait", (_time.perf_counter() - db_start) * 1000.0)
 
     target_email = target_user.get("email", "")
     user_role = (
         "admin"
-        if (target_user.get("is_special") or is_special_email(target_email))
+        if is_special_email(target_email)
         else (target_user.get("role") or "student")
     )
     badges = ["🎓 Academic Peer"]
@@ -570,8 +624,12 @@ def _update_my_profile_sync(
         updates["username"] = clean_uname
 
     if body.active_term is not None:
-        if body.active_term < 1 or body.active_term > settings.TOTAL_TERMS:
-            raise HTTPException(status_code=400, detail=f"Active term must be between 1 and {settings.TOTAL_TERMS}.")
+        max_allowed = get_user_max_allowed_term(user)
+        if body.active_term < 1 or body.active_term > max_allowed:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Active term must be between 1 and {max_allowed}.",
+            )
         updates["active_term"] = body.active_term
 
     if "avatar_url" in body.model_fields_set:
@@ -590,6 +648,8 @@ def _update_my_profile_sync(
         updated_user = repos.users.update_profile(user_id, updates)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
 
     batch_info = extract_batch_info(updated_user["email"]) or {
         "batch_year": user.get("batch_year"),
@@ -647,7 +707,26 @@ async def delete_me(
         window_seconds=60,
         detail="Too many account deletion requests. Please wait a moment before trying again.",
     )
-    await run_in_threadpool(_delete_me_sync, request, user, repos)
+    try:
+        await run_in_threadpool(_delete_me_sync, request, user, repos)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        req_id = getattr(request.state, "request_id", None)
+        logger.error("Account deletion failed midway [req_id=%s]: %s", req_id, type(exc).__name__)
+        err_resp = JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={
+                "error": "INTERNAL_SERVER_ERROR",
+                "message": "Account deletion encountered an error and will be completed automatically. Please sign in again later.",
+                "request_id": req_id,
+            },
+        )
+        if req_id:
+            err_resp.headers["X-Request-ID"] = str(req_id)
+        err_resp.headers["Cache-Control"] = "no-store"
+        clear_auth_cookies(err_resp)
+        return err_resp
 
     clear_auth_cookies(response)
     response.status_code = status.HTTP_204_NO_CONTENT

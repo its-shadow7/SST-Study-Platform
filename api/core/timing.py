@@ -173,11 +173,13 @@ def should_expose_server_timing(request: Request, cfg=None) -> bool:
     explicit_flag = getattr(active_cfg, "ENABLE_SERVER_TIMING", None)
     if explicit_flag is True:
         return True
-    if explicit_flag is None and not getattr(active_cfg, "is_production", False):
+    if explicit_flag is None and not (
+        getattr(active_cfg, "is_deployed", False) or getattr(active_cfg, "is_production", False)
+    ):
         return True
 
     configured_secret = (getattr(active_cfg, "SERVER_TIMING_DEBUG_TOKEN", "") or "").strip()
-    if not configured_secret:
+    if len(configured_secret) < 24:
         return False
 
     provided_header = (request.headers.get("x-debug-timing") or "").strip()

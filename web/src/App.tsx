@@ -2,7 +2,7 @@ import React, { Suspense, lazy, useState, useEffect, useRef } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
 import { NoteIndexItem } from '@/types/note';
-import { fetchNotesIndex } from '@/services/notesService';
+import { fetchNotesIndex, subscribeNotesCacheInvalidation } from '@/services/notesService';
 import { Navbar } from '@/components/Navbar';
 import { SearchModal } from '@/components/SearchModal';
 import { ProfileSetupModal } from '@/components/ProfileSetupModal';
@@ -84,6 +84,9 @@ export const App: React.FC = () => {
       });
   };
 
+  const loadNotesIndexRef = useRef<() => void>(() => {});
+  loadNotesIndexRef.current = loadNotesIndex;
+
   // Fetch approved notes index once authenticated and invalidate in-flight loads on principal changes
   useEffect(() => {
     loadNotesIndex();
@@ -91,6 +94,9 @@ export const App: React.FC = () => {
       indexRequestIdRef.current += 1;
     };
   }, [user?.user_id, user?.role, user?.max_allowed_term, user?.is_special]);
+
+  // Refresh notes index live when Note Studio invalidates the client notes cache
+  useEffect(() => subscribeNotesCacheInvalidation(() => loadNotesIndexRef.current()), []);
 
   // Loading screen while checking existing auth session
   if (authLoading) {
@@ -233,6 +239,7 @@ export const App: React.FC = () => {
               user ? (
                 <ReaderPage
                   notesIndex={notesIndex}
+                  indexLoading={indexLoading}
                   isMobileOpen={isMobileOpen}
                   onCloseMobile={() => setIsMobileOpen(false)}
                 />
@@ -249,6 +256,7 @@ export const App: React.FC = () => {
               user ? (
                 <ReaderPage
                   notesIndex={notesIndex}
+                  indexLoading={indexLoading}
                   isMobileOpen={isMobileOpen}
                   onCloseMobile={() => setIsMobileOpen(false)}
                 />
@@ -264,6 +272,7 @@ export const App: React.FC = () => {
               user ? (
                 <ReaderPage
                   notesIndex={notesIndex}
+                  indexLoading={indexLoading}
                   isMobileOpen={isMobileOpen}
                   onCloseMobile={() => setIsMobileOpen(false)}
                 />

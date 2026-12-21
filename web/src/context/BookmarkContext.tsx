@@ -21,6 +21,9 @@ export const BookmarkProvider: React.FC<{ children: ReactNode }> = ({ children }
   const [bookmarkedIds, setBookmarkedIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState<boolean>(false);
   const requestIdRef = useRef<number>(0);
+  const inFlightNotesRef = useRef<Set<string>>(new Set());
+  const activeUserIdRef = useRef<string | undefined>(user?.user_id);
+  activeUserIdRef.current = user?.user_id;
 
   const fetchBookmarks = async () => {
     const reqId = ++requestIdRef.current;
@@ -63,9 +66,14 @@ export const BookmarkProvider: React.FC<{ children: ReactNode }> = ({ children }
       toast.error('Please sign in with your @sst.scaler.com account to bookmark notes.');
       return false;
     }
+    if (inFlightNotesRef.current.has(noteId)) {
+      return bookmarkedIds.has(noteId);
+    }
 
+    const reqUserId = user.user_id;
     const wasBookmarked = bookmarkedIds.has(noteId);
     const label = noteTitle || noteId;
+    inFlightNotesRef.current.add(noteId);
 
     // 1. Optimistic UI update immediately to mask serverless cold starts
     setBookmarkedIds((prev) => {
@@ -93,32 +101,37 @@ export const BookmarkProvider: React.FC<{ children: ReactNode }> = ({ children }
     }
 
     try {
+      const encodedId = encodeURIComponent(noteId);
       if (wasBookmarked) {
-        await api.delete(`/api/bookmarks/${noteId}`);
+        await api.delete(`/api/bookmarks/${encodedId}`);
       } else {
-        await api.put(`/api/bookmarks/${noteId}`);
+        await api.put(`/api/bookmarks/${encodedId}`);
       }
       return !wasBookmarked;
     } catch (err: any) {
-      // 2. Rollback optimistic update on server error
-      setBookmarkedIds((prev) => {
-        const rollback = new Set(prev);
-        if (wasBookmarked) {
-          rollback.add(noteId);
-        } else {
-          rollback.delete(noteId);
-        }
-        return rollback;
-      });
-      setBookmarks((prev) => {
-        if (wasBookmarked) {
-          return [{ note_id: noteId, created_at: new Date().toISOString() }, ...prev];
-        } else {
-          return prev.filter((b) => b.note_id !== noteId);
-        }
-      });
-      toast.error(`Bookmark sync failed: ${err.message || 'Server error'}. Rolled back.`);
+      // 2. Rollback optimistic update only if still signed in as the same user
+      if (activeUserIdRef.current === reqUserId) {
+        setBookmarkedIds((prev) => {
+          const rollback = new Set(prev);
+          if (wasBookmarked) {
+            rollback.add(noteId);
+          } else {
+            rollback.delete(noteId);
+          }
+          return rollback;
+        });
+        setBookmarks((prev) => {
+          if (wasBookmarked) {
+            return [{ note_id: noteId, created_at: new Date().toISOString() }, ...prev];
+          } else {
+            return prev.filter((b) => b.note_id !== noteId);
+          }
+        });
+        toast.error(`Bookmark sync failed: ${err.message || 'Server error'}. Rolled back.`);
+      }
       return wasBookmarked;
+    } finally {
+      inFlightNotesRef.current.delete(noteId);
     }
   };
 

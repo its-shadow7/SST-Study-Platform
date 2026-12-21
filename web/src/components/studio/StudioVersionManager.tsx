@@ -18,19 +18,23 @@ export const StudioVersionManager: React.FC<StudioVersionManagerProps> = ({
 }) => {
   const [previewVersion, setPreviewVersion] = useState<number | null>(null);
   const [rollingBackVersion, setRollingBackVersion] = useState<number | null>(null);
+  const [confirmRollbackVersion, setConfirmRollbackVersion] = useState<number | null>(null);
 
   useEffect(() => {
     setPreviewVersion(null);
+    setConfirmRollbackVersion(null);
   }, [note.note_id]);
 
   const isHtmlPackage = note.content_format === 'html_package' && Boolean(note.html_package);
   const pkg = note.html_package;
 
   const handleRollback = async (version: number) => {
+    if (rollingBackVersion !== null) return;
     setRollingBackVersion(version);
     try {
       await api.post(`/api/notes/${encodeURIComponent(note.note_id)}/versions/${version}/rollback`);
       clearNotesCache();
+      setConfirmRollbackVersion(null);
       toast.success(`Rolled back "${note.note_id}" to version ${version}`);
       onRolledBack();
     } catch (err: any) {
@@ -117,17 +121,38 @@ export const StudioVersionManager: React.FC<StudioVersionManagerProps> = ({
                           <Eye className="w-3.5 h-3.5" />
                           <span>{previewVersion === ver.version ? 'Hide' : 'Preview'}</span>
                         </Button>
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={isActive || rollingBackVersion === ver.version}
-                          onClick={() => handleRollback(ver.version)}
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          <span>
-                            {rollingBackVersion === ver.version ? 'Rolling back...' : 'Rollback'}
-                          </span>
-                        </Button>
+                        {confirmRollbackVersion === ver.version ? (
+                          <div className="flex items-center gap-1">
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              disabled={rollingBackVersion !== null}
+                              onClick={() => handleRollback(ver.version)}
+                            >
+                              {rollingBackVersion === ver.version ? 'Rolling back...' : `Confirm v${ver.version}`}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={rollingBackVersion !== null}
+                              onClick={() => setConfirmRollbackVersion(null)}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={isActive || rollingBackVersion !== null}
+                            onClick={() => setConfirmRollbackVersion(ver.version)}
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>
+                              {rollingBackVersion === ver.version ? 'Rolling back...' : 'Rollback'}
+                            </span>
+                          </Button>
+                        )}
                       </div>
                     </div>
                   );

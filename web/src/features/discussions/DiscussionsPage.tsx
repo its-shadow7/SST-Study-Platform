@@ -37,6 +37,7 @@ export const DiscussionsPage: React.FC<DiscussionsPageProps> = ({ notes }) => {
         <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
         <input
           type="text"
+          aria-label="Search lectures for discussions"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Search lectures for discussions..."

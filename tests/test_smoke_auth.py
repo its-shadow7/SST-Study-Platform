@@ -58,12 +58,92 @@ def test_smoke_token_endpoint_and_readonly_enforcement(monkeypatch):
     c_body = comments_res.json()
     assert "comments" in c_body and "has_more" in c_body and "next_cursor" in c_body
 
-    # 5. Mutations and moderator endpoints are strictly forbidden (403)
+    # 5. Mutations, personal GET routes, and moderator endpoints are strictly forbidden (403)
     assert client.post("/api/notes/cn-t5-l02/comments", json={"content": "blocked"}, headers=headers).status_code == 403
     assert client.post("/api/annotations", json={}, headers=headers).status_code == 403
     assert client.patch("/api/users/me", json={"display_name": "hacked"}, headers=headers).status_code == 403
     assert client.delete("/api/users/me", headers=headers).status_code == 403
     assert client.get("/api/moderation/queue", headers=headers).status_code == 403
+    for forbidden_get in (
+        "/api/users/me",
+        "/api/users/me/quiz-stats",
+        "/api/users/someuser/profile",
+        "/api/bookmarks",
+        "/api/notifications",
+        "/api/annotations",
+        "/api/notes/cn-t5-l02/annotations",
+        "/api/notes/cn-t5-l02/quiz/attempt",
+        "/api/annotation-collections",
+    ):
+        assert client.get(forbidden_get, headers=headers).status_code == 403, forbidden_get
+
+
+def test_smoke_prod_helpers_precedence_case_insensitivity_and_leak_detection(monkeypatch):
+    from scripts import smoke_prod
+
+    # 1. Case-insensitive SMOKE_REQUIRE_AUTH parsing
+    assert smoke_prod.should_require_auth(False, "TRUE") is True
+    assert smoke_prod.should_require_auth(False, "True") is True
+    assert smoke_prod.should_require_auth(False, "YES") is True
+    assert smoke_prod.should_require_auth(False, "false") is False
+    assert smoke_prod.should_require_auth(True, "false") is True
+
+    # 2. SMOKE_CLIENT_SECRET takes precedence over stale SMOKE_BEARER_TOKEN
+    monkeypatch.setattr(
+        smoke_prod,
+        "_http_post_json",
+        lambda url, headers=None, timeout=15.0: (200, {"access_token": "fresh_service_jwt"}, 12.0, True),
+    )
+    tok, ex_ok, _ms, _detail = smoke_prod.resolve_smoke_bearer_token(
+        "https://example.invalid",
+        "secret_at_least_32_characters_long_1234",
+        "stale_old_bearer_token",
+    )
+    assert tok == "fresh_service_jwt"
+    assert ex_ok is True
+
+    # 3. 503 readiness body diagnostics are preserved
+    ok_r, detail_r = smoke_prod.validate_readiness_payload(
+        503,
+        {
+            "status": "degraded",
+            "checks": {"mongodb": "ok", "redis": "unavailable", "catalogue": "ok"},
+        },
+        is_json=True,
+    )
+    assert ok_r is False
+    assert "mongodb=ok" in detail_r and "redis=unavailable" in detail_r and "catalogue=ok" in detail_r
+
+    # 4. Note payload rejects empty legacy sections and quiz answer-key leaks
+    ok_empty, detail_empty = smoke_prod.validate_note_payload(
+        200,
+        {"note_id": "n1", "content_format": "legacy_json", "sections": []},
+        "n1",
+    )
+    assert ok_empty is False and "empty_sections" in detail_empty
+
+    ok_leak, detail_leak = smoke_prod.validate_note_payload(
+        200,
+        {
+            "note_id": "n1",
+            "content_format": "legacy_json",
+            "sections": [{"section_id": "s1"}],
+            "quiz": {"questions": [{"id": "q1", "correctOptionIds": ["a"]}]},
+        },
+        "n1",
+    )
+    assert ok_leak is False and "correctOptionIds" in detail_leak
+
+    # 5. Comment payload detects private field leaks and reports checked count
+    ok_c, detail_c = smoke_prod.validate_comments_payload(
+        200,
+        {
+            "comments": [{"id": "c1", "reported_by": ["u1"]}],
+            "has_more": False,
+            "next_cursor": None,
+        },
+    )
+    assert ok_c is False and "reported_by" in detail_c and "checked_comments=1" in detail_c
 
 
 def test_smoke_prod_require_auth_fails_closed_without_credentials():

@@ -1,0 +1,75 @@
+name: Staging Read-Only Smoke Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      note_id:
+        description: "Lecture note_id to probe against the staging deployment"
+        required: false
+        default: "cn-t5-l02"
+        type: string
+      require_auth:
+        description: "Require authenticated smoke checks (default true)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-smoke
+  cancel-in-progress: false
+
+jobs:
+  staging-smoke:
+    name: Read-Only Staging Smoke Check
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate staging environment secrets (fail closed)
+        env:
+          SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL }}
+          SMOKE_CLIENT_SECRET: ${{ secrets.SMOKE_CLIENT_SECRET }}
+          SMOKE_BEARER_TOKEN: ${{ secrets.SMOKE_BEARER_TOKEN }}
+          REQUIRE_AUTH: ${{ inputs.require_auth }}
+        run: |
+          if [ -z "$SMOKE_BASE_URL" ]; then
+            echo "::error::Missing required secret SMOKE_BASE_URL in GitHub Settings -> Environments -> staging."
+            exit 1
+          fi
+          NORMALIZED_URL="${SMOKE_BASE_URL%/}"
+          case "$NORMALIZED_URL" in
+            https://*) ;;
+            *)
+              echo "::error::SMOKE_BASE_URL in staging environment must use https://."
+              exit 1
+              ;;
+          esac
+          if [ "$NORMALIZED_URL" = "https://sst-study-platform.vercel.app" ]; then
+            echo "::error::Refusing to run staging-smoke.yml against the production origin."
+            exit 1
+          fi
+          if [ "$REQUIRE_AUTH" != "false" ] && [ -z "$SMOKE_CLIENT_SECRET" ] && [ -z "$SMOKE_BEARER_TOKEN" ]; then
+            echo "::error::Missing SMOKE_CLIENT_SECRET (preferred) or SMOKE_BEARER_TOKEN in GitHub Settings -> Environments -> staging."
+            exit 1
+          fi
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run read-only staging smoke script
+        env:
+          SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL }}
+          SMOKE_CLIENT_SECRET: ${{ secrets.SMOKE_CLIENT_SECRET }}
+          SMOKE_BEARER_TOKEN: ${{ secrets.SMOKE_BEARER_TOKEN }}
+          SMOKE_NOTE_ID: ${{ inputs.note_id || 'cn-t5-l02' }}
+          SMOKE_REQUIRE_AUTH: ${{ format('{0}', inputs.require_auth) }}
+        run: python scripts/smoke_prod.py

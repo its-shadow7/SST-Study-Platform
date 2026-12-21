@@ -78,14 +78,31 @@ class JsonLogFormatter(logging.Formatter):
     """Formats log records as single-line JSON for log aggregators."""
 
     def format(self, record: logging.LogRecord) -> str:
+        raw_msg = record.getMessage()
+        redacted_msg = redact_sensitive_text(raw_msg)
         payload: Dict[str, Any] = {
             "timestamp": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": redact_sensitive_text(record.getMessage()),
         }
+        parsed_obj: Any = None
+        stripped = redacted_msg.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                candidate = json.loads(stripped)
+                if isinstance(candidate, dict):
+                    parsed_obj = candidate
+            except Exception:
+                parsed_obj = None
+        if parsed_obj is not None:
+            for k, v in parsed_obj.items():
+                if k not in ("timestamp", "level", "logger"):
+                    payload[k] = v
+        else:
+            payload["message"] = redacted_msg
+
         request_id = getattr(record, "request_id", None)
-        if request_id:
+        if request_id and "request_id" not in payload:
             payload["request_id"] = request_id
         if record.exc_info:
             payload["exception"] = redact_sensitive_text(self.formatException(record.exc_info))

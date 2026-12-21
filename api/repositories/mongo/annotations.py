@@ -14,6 +14,7 @@ from pymongo.errors import ConfigurationError, DuplicateKeyError, OperationFailu
 
 from api.repositories.base import QuotaExceededError
 from api.repositories.collections import Collections
+from api.repositories.mongo.common import is_transactions_unsupported_error
 from api.repositories.pagination import (
     annotation_cursor_scope,
     decode_keyset_cursor,
@@ -49,9 +50,7 @@ class _MongoAnnotationsRepo:
                 time.sleep(random.uniform(0.005, 0.02))
                 continue
             except (OperationFailure, ConfigurationError) as exc:
-                msg = str(exc).lower()
-                code = getattr(exc, "code", None)
-                if code in (20, 263) or "transaction numbers are only allowed" in msg or "replica set" in msg:
+                if is_transactions_unsupported_error(exc):
                     raise RuntimeError(
                         "MongoDB multi-document transactions are required for atomic annotation quotas. "
                         "Configure MongoDB as a replica set (e.g., Atlas or single-node --replSet rs0)."
@@ -211,9 +210,9 @@ class _MongoAnnotationsRepo:
         if status:
             query["status"] = status
         if has_note is True:
-            query["note"] = {"$nin": ["", None]}
+            query["note"] = {"$regex": r"\S"}
         elif has_note is False:
-            query["$or"] = [{"note": ""}, {"note": None}]
+            query["$or"] = [{"note": ""}, {"note": None}, {"note": {"$regex": r"^\s*$"}}]
         if q and q.strip():
             escaped = re.escape(q.strip())
             query["$and"] = query.get("$and", []) + [
@@ -263,9 +262,9 @@ class _MongoAnnotationsRepo:
         if status:
             query["status"] = status
         if has_note is True:
-            query["note"] = {"$nin": ["", None]}
+            query["note"] = {"$regex": r"\S"}
         elif has_note is False:
-            query["$or"] = [{"note": ""}, {"note": None}]
+            query["$or"] = [{"note": ""}, {"note": None}, {"note": {"$regex": r"^\s*$"}}]
         if q and q.strip():
             escaped = re.escape(q.strip())
             query["$and"] = query.get("$and", []) + [

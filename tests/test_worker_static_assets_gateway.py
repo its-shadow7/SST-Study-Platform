@@ -181,6 +181,9 @@ def test_worker_static_assets_gateway_authorization_and_security(tmp_path, monke
     assert res["post_method"]["assets_calls"] == []
     assert res["options_method"]["status"] == 204
     assert res["options_method"]["assets_calls"] == []
+    assert res["options_method"]["headers"].get("x-content-type-options") == "nosniff"
+    assert res["options_method"]["headers"].get("referrer-policy") == "no-referrer"
+    assert "max-age=31536000" in (res["options_method"]["headers"].get("strict-transport-security") or "")
 
     # Missing secret -> 500 fail closed, zero ASSETS calls
     no_sec = _run_harness(
@@ -208,8 +211,12 @@ def test_worker_static_assets_gateway_authorization_and_security(tmp_path, monke
         app_origin="https://app.test/some/path",
     )
     assert path_origin["path_origin"]["status"] == 200
-    assert "frame-ancestors https://app.test" in path_origin["path_origin"]["headers"]["content-security-policy"]
-    assert "/some/path" not in path_origin["path_origin"]["headers"]["content-security-policy"]
+    path_csp = path_origin["path_origin"]["headers"]["content-security-policy"]
+    assert "frame-ancestors https://app.test" in path_csp
+    assert "/some/path" not in path_csp
+    assert "base-uri 'none'" in path_csp
+    assert "frame-src 'none'" in path_csp
+    assert "sandbox allow-scripts" in path_csp
 
     # Cache-Control max-age capped to min(300, exp - nowSec)
     short_tok, _ = mint_content_capability("fixture-assets", 1, ttl_seconds=45)

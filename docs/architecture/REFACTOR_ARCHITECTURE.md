@@ -253,7 +253,7 @@ docs/
 
 - **`ContentStorageAdapter` protocol:** `put_object`, `get_object`, `head_object`, `list_prefix`, `exists`.
 - **`LocalFilesystemStorage`:** Default in dev/tests (`LECTURE_STORAGE_LOCAL_DIR`, default `.local_storage/lectures`). Rejects path traversal (`..`, absolute paths, null bytes). No cloud credentials needed locally.
-- **`S3CompatibleStorage`:** Targets private Cloudflare R2 / AWS S3 bucket configured via environment variables (`LECTURE_STORAGE_BACKEND=s3`, `LECTURE_S3_ENDPOINT`, `LECTURE_S3_BUCKET`, `LECTURE_S3_ACCESS_KEY_ID`, `LECTURE_S3_SECRET_ACCESS_KEY`, `LECTURE_S3_REGION`), using a pooled `requests.Session` (`pool_connections=10`, `pool_maxsize=20`), `Retry` on transient `429`/`5xx`, split connect/read timeouts, `allow_redirects=False`, and `list_prefix` pagination token-cycle protection.
+- **`S3CompatibleStorage`:** Optional S3/R2 adapter (`LECTURE_STORAGE_BACKEND=s3`) using a pooled `requests.Session` (`pool_connections=10`, `pool_maxsize=20`), explicit per-attempt re-signed retries on `GET`/`HEAD` for transient `429`/`5xx`, split connect/read timeouts, `allow_redirects=False`, and `list_prefix` pagination token-cycle protection. *(Default production lecture storage is Cloudflare Workers Static Assets `env.ASSETS`, requiring zero R2/S3 credentials.)*
 - **Immutable Version Layout:**
   ```text
   lectures/{note_id}/versions/{version}/
@@ -292,7 +292,7 @@ Because `<iframe sandbox="allow-scripts">` (without `allow-same-origin`) has an 
 - **Handshake:** Parent sends `{ type: 'sst:bridge:init', protocolVersion: 1, theme, settings }` with a transferred `MessageChannel` `port2` after verifying `event.source === iframeRef.current?.contentWindow` (with a 15-second ready timeout and `visibilitychange` expiration recovery). Subsequent communication flows exclusively over the private `MessageChannel` port, with highlight restoration chunked into `<= 24 KB` `append` batches.
 - **Validation:** Every incoming message checks schema, allowed `type`, `protocolVersion === 1`, and payload byte/length caps (`<= 32 KB`). Bridge messages never carry auth tokens or grant backend mutation privileges.
 - **Message Types:**
-  - **Lecture -> Parent:** `ready`, `toc`, `selection` (`selectedText`, `prefix`, `suffix`, `sectionId`, `blockId`, `startOffset`, `endOffset`, `rect`), `highlight_click` (`annotationId`, `rect`), `highlight_hover`, `highlight_hover_end`, `reading_position` (`sectionId`, `scrollRatio`), `interaction` (UI telemetry/state), `highlights_restored`, `error`, `resize`.
+  - **Lecture -> Parent:** `ready`, `toc`, `selection` (`selectedText`, `prefix`, `suffix`, `sectionId`, `blockId`, `startOffset`, `endOffset`, `rect`), `highlight_click` (`annotationId`, `rect`), `highlight_hover`, `highlight_hover_end`, `reading_position` (`sectionId`, `scrollRatio`), `scroll_request`, `interaction` (UI telemetry/state), `highlights_restored`, `error`, `resize`.
   - **Parent -> Lecture:** `init`, `restore_highlights` (`highlights[]`, `append?`), `navigate_section` (`sectionId`), `jump_annotation` (`annotationId`), `request_outline`, `set_theme` (`light|dark`), `set_reader_settings` (`fontScale`, `reducedMotion`).
 
 ---

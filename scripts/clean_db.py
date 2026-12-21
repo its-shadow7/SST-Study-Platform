@@ -22,25 +22,42 @@ except ImportError as exc:
 # Add project root to sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from api.core.database import get_mongo_db
+from api.core.config import settings
+from api.core.database import get_mongo_db, verify_mongo_connection
 from api.repositories.collections import Collections
 
 
-def clean_database(dry_run: bool = False):
+def clean_database(dry_run: bool = True, *, confirm: bool = False, allow_production: bool = False) -> int:
+    effective_dry_run = dry_run or not confirm
+    if not effective_dry_run and settings.is_production and not allow_production:
+        print(
+            "[ERROR] Refusing destructive cleanup in production without --allow-production.",
+            file=sys.stderr,
+        )
+        return 1
+
     db = get_mongo_db()
     if db is None:
-        print("[ERROR] Could not connect to MongoDB Atlas. Check MONGODB_URI in .env.")
-        return
+        print("[ERROR] Could not connect to MongoDB Atlas. Check MONGODB_URI in .env.", file=sys.stderr)
+        return 1
+
+    try:
+        verify_mongo_connection()
+    except Exception as exc:
+        print(f"[ERROR] MongoDB connectivity check failed ({type(exc).__name__}).", file=sys.stderr)
+        return 1
 
     print(f"Connected to MongoDB Atlas: {db.name}")
 
     # 1. Identify special admin user records from SPECIAL_EMAILS
-    special_raw = os.getenv("SPECIAL_EMAILS", "")
+    special_raw = settings.SPECIAL_EMAILS or os.getenv("SPECIAL_EMAILS", "")
     special_emails = [e.strip().lower() for e in special_raw.split(",") if e.strip()]
     special_users = list(db[Collections.USERS].find({"email": {"$in": special_emails}})) if special_emails else []
     special_ids = [str(u["_id"]) for u in special_users]
 
-    if special_users:
+    if not special_emails:
+        print("[WARNING] SPECIAL_EMAILS is empty — ALL users would be deleted on confirmed execution!")
+    elif special_users:
         print(f"[PRESERVED] Found {len(special_users)} admin user records ({', '.join(special_emails)}). They will NOT be deleted.")
     else:
         print("[INFO] No special admin users found in DB yet.")
@@ -84,9 +101,9 @@ def clean_database(dry_run: bool = False):
     print(f"  CSRF Tokens:           {csrf_to_delete}")
     print(f"  Nonces:                {nonces_to_delete}")
 
-    if dry_run:
-        print("\n[DRY RUN] No changes were made.")
-        return
+    if effective_dry_run:
+        print("\n[DRY RUN] No changes were made. Pass --confirm to execute deletions.")
+        return 0
 
     print("\nExecuting deletions...")
     res_comments = db[Collections.COMMENTS].delete_many(comment_filter)
@@ -117,8 +134,13 @@ def clean_database(dry_run: bool = False):
     print(f"  Deleted {res_notifs.deleted_count} notifications")
     print(f"  Deleted {res_csrf.deleted_count} CSRF tokens")
     print(f"  Deleted {res_nonces.deleted_count} nonces")
+    return 0
 
 
 if __name__ == "__main__":
     dry = "--dry-run" in sys.argv
-    clean_database(dry_run=dry)
+    confirm_flag = "--confirm" in sys.argv and not dry
+    allow_prod = "--allow-production" in sys.argv
+    raise SystemExit(
+        clean_database(dry_run=not confirm_flag, confirm=confirm_flag, allow_production=allow_prod)
+    )

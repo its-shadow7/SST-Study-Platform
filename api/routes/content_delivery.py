@@ -9,7 +9,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 
 from api.core.config import settings
 from api.core.content_capability import mint_content_capability
-from api.core.dependencies import get_current_student, require_moderator, require_note_access
+from api.core.dependencies import (
+    authenticate_and_require_note_access,
+    require_moderator,
+)
 from api.core.rate_limiter import check_rate_limit
 from api.core.security import validate_csrf
 from api.repositories import RepositoryBundle, get_repositories
@@ -23,17 +26,19 @@ def issue_content_session(
     request: Request,
     response: Response,
     version: Optional[int] = Query(None, ge=1),
-    user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     """
-    Authenticates student/staff access to `note_id` and issues a short-lived
-    path-scoped capability URL on the separate content origin.
+    Authenticates student/staff access to `note_id` (fetching user + lightweight
+    package metadata concurrently) and issues a short-lived capability URL on the
+    separate content origin.
     """
+    clean_id = note_id.lower().strip()
+    user, doc = authenticate_and_require_note_access(
+        request, clean_id, repos, content_session_only=True
+    )
     validate_csrf(request, expected_sub=user["google_sub_id"])
     check_rate_limit(request, action="content_session", identifier=user["user_id"], max_requests=120, window_seconds=60)
-    clean_id = note_id.lower().strip()
-    doc = require_note_access(clean_id, user, repos)
 
     if doc.get("content_format") != "html_package" or not doc.get("html_package"):
         raise HTTPException(

@@ -72,12 +72,36 @@ def load_validated_fixtures(fixtures_dir: Optional[Path] = None) -> list[dict]:
     return validated_notes
 
 
+_SERVER_MANAGED_PACKAGE_FIELDS = ("content_format", "html_package", "schema_version")
+
+
+def build_seed_update_spec(note_dict: dict, *, force_overwrite: bool = False) -> dict:
+    """
+    Builds a MongoDB update document for fixture seeding.
+    When `force_overwrite=True`, server-managed HTML package fields are placed in
+    `$setOnInsert` so live HTML lecture packages and version history are never clobbered.
+    """
+    if not force_overwrite:
+        return {"$setOnInsert": dict(note_dict)}
+    set_fields = {k: v for k, v in note_dict.items() if k not in _SERVER_MANAGED_PACKAGE_FIELDS}
+    on_insert_fields = {k: note_dict[k] for k in _SERVER_MANAGED_PACKAGE_FIELDS if k in note_dict}
+    spec: dict = {"$set": set_fields}
+    if on_insert_fields:
+        spec["$setOnInsert"] = on_insert_fields
+    return spec
+
+
 def bootstrap_cli(
     force_overwrite: bool = False,
     indexes_only: bool = False,
     seed_only: bool = False,
     fixtures_dir: Optional[Path] = None,
+    confirm: bool = False,
 ) -> None:
+    if force_overwrite and settings.is_production and not confirm:
+        logger.error("Refusing --force fixture overwrite in production without --confirm.")
+        sys.exit(1)
+
     db = get_mongo_db()
     if db is None and settings.is_production:
         logger.error("Production bootstrap aborted: MongoDB connection is unavailable.")
@@ -100,7 +124,7 @@ def bootstrap_cli(
         operations = [
             UpdateOne(
                 {"note_id": note_dict["note_id"]},
-                {"$set": note_dict} if force_overwrite else {"$setOnInsert": note_dict},
+                build_seed_update_spec(note_dict, force_overwrite=force_overwrite),
                 upsert=True,
             )
             for note_dict in validated_notes
@@ -138,7 +162,12 @@ if __name__ == "__main__":
         "--force",
         "-f",
         action="store_true",
-        help="Overwrite existing note documents in MongoDB instead of $setOnInsert.",
+        help="Overwrite legacy fixture fields in MongoDB (always preserves html_package/version history).",
+    )
+    parser.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Required alongside --force when running in production.",
     )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
@@ -156,4 +185,5 @@ if __name__ == "__main__":
         force_overwrite=args.force,
         indexes_only=args.indexes_only,
         seed_only=args.seed_only,
+        confirm=args.confirm,
     )

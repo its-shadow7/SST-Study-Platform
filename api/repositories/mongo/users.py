@@ -4,11 +4,11 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
 from pymongo import ReturnDocument
-from pymongo.errors import ConfigurationError, DuplicateKeyError, OperationFailure
+from pymongo.errors import DuplicateKeyError
 
 from api.core.config import settings
 from api.repositories.collections import Collections
-from api.repositories.mongo.common import _id_query
+from api.repositories.mongo.common import _id_query, is_transactions_unsupported_error
 
 
 def _as_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -89,7 +89,6 @@ class _MongoUsersRepo:
                             "$set": {
                                 "email": email,
                                 "display_name": display_name,
-                                "status": "active",
                                 "batch_year": batch_info.get("batch_year"),
                                 "year_of_study": batch_info.get("year_of_study"),
                                 "max_allowed_term": batch_info.get("max_allowed_term"),
@@ -99,6 +98,9 @@ class _MongoUsersRepo:
                             "$setOnInsert": {
                                 "google_sub_id": sub,
                                 "username": username,
+                                "role": "admin" if is_special else "student",
+                                "token_version": 0,
+                                "status": "active",
                                 "active_term": 1,
                                 "avatar_url": avatar_url,
                                 "bio": None,
@@ -116,6 +118,8 @@ class _MongoUsersRepo:
 
             if existing.get("status") == "deletion_pending":
                 raise ValueError("Account deletion is in progress. Please try again shortly.")
+            if existing.get("status", "active") != "active":
+                raise PermissionError("Account is disabled. Please contact an administrator.")
 
             resolved_avatar = existing.get("avatar_url") or avatar_url
             set_fields: Dict[str, Any] = {
@@ -124,13 +128,16 @@ class _MongoUsersRepo:
                 "active_term": existing.get("active_term", 1),
                 "avatar_url": resolved_avatar,
                 "bio": existing.get("bio"),
-                "status": "active",
                 "batch_year": batch_info.get("batch_year"),
                 "year_of_study": batch_info.get("year_of_study"),
                 "max_allowed_term": batch_info.get("max_allowed_term"),
                 "is_special": is_special,
                 "updated_at": now_iso,
             }
+            if is_special:
+                set_fields["role"] = "admin"
+            elif not existing.get("role"):
+                set_fields["role"] = "student"
             if not existing.get("username"):
                 set_fields["username"] = self._unique_username(
                     email, existing["_id"], start_count=start_count
@@ -151,7 +158,16 @@ class _MongoUsersRepo:
         if not target:
             raise KeyError(user_id)
 
-        payload = dict(updates)
+        protected_fields = {
+            "_id",
+            "role",
+            "token_version",
+            "status",
+            "is_special",
+            "google_sub_id",
+            "email",
+        }
+        payload = {k: v for k, v in updates.items() if k not in protected_fields}
         if "username" in payload and payload["username"]:
             clean_uname = payload["username"].strip().lower()
             existing = self._col.find_one({"username": clean_uname})
@@ -183,13 +199,16 @@ class _MongoUsersRepo:
         authored_docs = list(comments_col.find({"user_id": user_id}, {"_id": 1}))
         authored_ids = [str(d["_id"]) for d in authored_docs]
 
-        tombstone_update: Dict[str, Any] = {
-            "$set": {
-                "status": "deletion_pending",
-                "deletion_started_at": now_iso,
-                "updated_at": now_iso,
-            }
+        existing_tombstone = self._col.find_one(
+            user_query, {"deletion_started_at": 1, "google_sub_id": 1}
+        )
+        tombstone_set: Dict[str, Any] = {
+            "status": "deletion_pending",
+            "updated_at": now_iso,
         }
+        if not (existing_tombstone or {}).get("deletion_started_at"):
+            tombstone_set["deletion_started_at"] = now_iso
+        tombstone_update: Dict[str, Any] = {"$set": tombstone_set}
         if authored_ids:
             tombstone_update["$addToSet"] = {
                 "deletion_authored_comment_ids": {"$each": authored_ids}
@@ -201,9 +220,12 @@ class _MongoUsersRepo:
         tombstone_doc = self._col.find_one(
             user_query, {"deletion_authored_comment_ids": 1, "google_sub_id": 1}
         )
-        google_sub_id = (tombstone_doc or {}).get("google_sub_id")
+        google_sub_id = (tombstone_doc or existing_tombstone or {}).get("google_sub_id")
         if google_sub_id:
+            from api.core.security import revoke_all_csrf_tokens_for_sub
+
             self._db[Collections.CSRF_TOKENS].delete_many({"sub": google_sub_id})
+            revoke_all_csrf_tokens_for_sub(str(google_sub_id), best_effort=True)
         all_authored_ids = sorted(
             set(authored_ids) | set((tombstone_doc or {}).get("deletion_authored_comment_ids") or [])
         )
@@ -296,10 +318,22 @@ class _MongoUsersRepo:
                     "username": None,
                     "avatar_url": None,
                     "author_role": "student",
+                    "reported_by": [],
+                    "report_history": [],
+                    "moderation_reasons": [],
                     "updated_at": now_iso,
                 }
             },
         )
+        if remaining:
+            comments_col.update_many(
+                {
+                    "user_id": "[deleted]",
+                    "_id": {"$in": [d["_id"] for d in remaining]},
+                    "status": {"$in": ["reported", "quarantined"]},
+                },
+                {"$set": {"status": "published"}},
+            )
 
         logs_col.update_many(
             {"moderator_id": user_id},
@@ -562,17 +596,19 @@ class _MongoUsersRepo:
             try:
                 with start_session() as mongo_session:
                     return mongo_session.with_transaction(_run)
-            except (OperationFailure, ConfigurationError) as exc:
-                msg = str(exc).lower()
-                code = getattr(exc, "code", None)
-                if (
-                    isinstance(exc, ConfigurationError)
-                    or code in (20, 263)
-                    or "transaction" in msg
-                    or "replica set" in msg
-                ):
-                    return _run(None)
+            except Exception as exc:
+                if is_transactions_unsupported_error(exc):
+                    raise RuntimeError(
+                        "MongoDB multi-document transactions are required for atomic refresh-token "
+                        "rotation and replay detection. Configure MongoDB as a replica set "
+                        "(e.g., Atlas or single-node --replSet rs0)."
+                    ) from exc
                 raise
+        if settings.is_production:
+            raise RuntimeError(
+                "MongoDB multi-document transactions are required for atomic refresh-token "
+                "rotation and replay detection in production."
+            )
         return _run(None)
 
     def revoke_session(self, refresh_hash: str) -> None:

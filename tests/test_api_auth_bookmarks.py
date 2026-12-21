@@ -727,6 +727,43 @@ def test_expired_or_unknown_refresh_clears_cookies_explicitly(dev_client):
     assert "max-age=0" in set_cookie_hdr
 
 
+def test_missing_refresh_cookie_does_not_emit_cookie_clearing_headers(dev_client):
+    """Missing refresh_token must return 401 without Set-Cookie deletion headers (prevents login race)."""
+    resp = dev_client.post(
+        "/api/auth/refresh",
+        headers={"origin": "http://localhost:5173"},
+    )
+    assert resp.status_code == 401
+    assert resp.headers.get("cache-control") == "no-store"
+    assert resp.headers.get_list("set-cookie") == []
+
+
+def test_concurrent_login_and_unauthenticated_refresh_preserve_login_cookies(dev_client):
+    """In-flight missing-cookie /api/auth/refresh 401 must never clear cookies from a newer login."""
+    from concurrent.futures import ThreadPoolExecutor
+    from api.index import app
+
+    def _do_login():
+        c = TestClient(app)
+        return c.post("/api/auth/google", json={"id_token": "mock:race.25bcs555@sst.scaler.com"})
+
+    def _do_stale_refresh():
+        c = TestClient(app)
+        return c.post("/api/auth/refresh", headers={"origin": "http://localhost:5173"})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_login = pool.submit(_do_login)
+        f_refresh = pool.submit(_do_stale_refresh)
+        login_res = f_login.result()
+        refresh_res = f_refresh.result()
+
+    assert login_res.status_code == 200
+    assert login_res.cookies.get("access_token")
+    assert login_res.cookies.get("refresh_token")
+    assert refresh_res.status_code == 401
+    assert refresh_res.headers.get_list("set-cookie") == []
+
+
 def test_refresh_rate_limit_keyed_by_ip_not_cookie_prefix(dev_client, monkeypatch):
     """Varying refresh_token cookie prefixes must not bypass the refresh rate limiter."""
     captured = []

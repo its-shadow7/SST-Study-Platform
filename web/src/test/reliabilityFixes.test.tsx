@@ -172,7 +172,7 @@ describe('Priority 1 Engineering Reliability Fixes (1C - 1E)', () => {
       return slowPost.promise;
     });
 
-    render(<CommentSection noteId="note-1" />);
+    render(<MemoryRouter><CommentSection noteId="note-1" /></MemoryRouter>);
     expect(await screen.findByText('Existing comment')).toBeTruthy();
 
     // Root comment fails -> input retained, optimistic item rolled back, duplicate blocked
@@ -376,7 +376,7 @@ describe('Priority 1 Engineering Reliability Fixes (1C - 1E)', () => {
         next_cursor: null,
       });
 
-      const { rerender } = render(<CommentSection noteId="lazy-note-1" />);
+      const { rerender } = render(<MemoryRouter><CommentSection noteId="lazy-note-1" /></MemoryRouter>);
       expect(observeSpy).toHaveBeenCalledTimes(1);
       expect(getSpy).not.toHaveBeenCalled();
 
@@ -401,7 +401,7 @@ describe('Priority 1 Engineering Reliability Fixes (1C - 1E)', () => {
       expect(getSpy).toHaveBeenCalledTimes(1);
 
       // Switching noteId resets activation until new section is observed/intersected
-      rerender(<CommentSection noteId="lazy-note-2" />);
+      rerender(<MemoryRouter><CommentSection noteId="lazy-note-2" /></MemoryRouter>);
       expect(getSpy).toHaveBeenCalledTimes(1);
 
       await act(async () => {
@@ -435,7 +435,7 @@ describe('Priority 1 Engineering Reliability Fixes (1C - 1E)', () => {
       username: 'student_one',
     });
 
-    render(<CommentSection noteId="note-race-comm" />);
+    render(<MemoryRouter><CommentSection noteId="note-race-comm" /></MemoryRouter>);
     const input = screen.getByPlaceholderText(/Leave a comment/i) as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: 'Posted before GET finished' } });
     await act(async () => {

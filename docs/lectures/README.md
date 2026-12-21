@@ -15,6 +15,8 @@ Lectures share the repository's pinned Node.js (`>=22`) and Vite toolchain (`web
 - [LECTURE_BRIDGE.md](./LECTURE_BRIDGE.md) — Versioned `MessageChannel` bridge protocol (`v1`) and client API.
 - [ANNOTATIONS.md](./ANNOTATIONS.md) — How text selection, W3C-inspired anchoring, and highlight restoration work.
 - [BUILD_AND_PUBLISH.md](./BUILD_AND_PUBLISH.md) — Validation, deterministic builds, checksums, immutable versioning, and rollback.
+- [DEPLOYMENT.md](./DEPLOYMENT.md) — Production Cloudflare Workers Static Assets setup, limits, security model, and automated release workflow.
+- [CONTENT_QUALITY_CHECKLIST.md](./CONTENT_QUALITY_CHECKLIST.md) — Strict content, accessibility, and interactive quality checklist prior to release.
 - [EXAMPLES.md](./EXAMPLES.md) — Concrete patterns from `basic` and `interactive` starter templates.
 
 ## Quick Start

@@ -10,6 +10,8 @@ interface RightSidebarProps {
   externalActiveSectionId?: string;
   onNavigateSection?: (sectionId: string) => void;
   annotations?: AnnotationItem[];
+  annotationsError?: string | null;
+  onRetryAnnotations?: () => void;
   detachedAnnotationIds?: Set<string>;
   onJumpAnnotation?: (annotation: AnnotationItem) => void;
   onEditAnnotation?: (annotation: AnnotationItem) => void;
@@ -21,6 +23,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   externalActiveSectionId,
   onNavigateSection,
   annotations,
+  annotationsError,
+  onRetryAnnotations,
   detachedAnnotationIds,
   onJumpAnnotation,
   onEditAnnotation,
@@ -137,6 +141,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
           <HighlightsPanel
             annotations={annotations || []}
             detachedIds={detachedAnnotationIds}
+            error={annotationsError}
+            onRetry={onRetryAnnotations}
             onJump={(ann) => onJumpAnnotation?.(ann)}
             onEdit={(ann) => onEditAnnotation?.(ann)}
             onDelete={(id) => onDeleteAnnotation?.(id)}

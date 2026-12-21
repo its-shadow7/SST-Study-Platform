@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from api.core.dependencies import get_current_student
 from api.core.rate_limiter import check_rate_limit
 from api.core.security import validate_csrf
+from api.core.timing import measure_sequential_db
 from api.repositories import RepositoryBundle, get_repositories
 from api.schemas.comment import NotificationItem, NotificationListResponse
 
@@ -18,7 +19,8 @@ def get_user_notifications(
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     """Synchronous handler (threadpool): retrieves latest 20 notifications and unread count."""
-    raw_items, unread_count = repos.notifications.list_for_user(user["user_id"], limit=20)
+    with measure_sequential_db("db_note"):
+        raw_items, unread_count = repos.notifications.list_for_user(user["user_id"], limit=20)
     return NotificationListResponse(
         notifications=[NotificationItem(**n) for n in raw_items],
         unread_count=unread_count,

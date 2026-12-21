@@ -40,13 +40,18 @@ def _get_openai_async_client() -> httpx.AsyncClient:
         return client
 
 
-def _discard_openai_client_for_current_loop() -> None:
+async def _discard_openai_client_for_current_loop() -> None:
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
     with _openai_clients_lock:
-        _openai_async_clients.pop(loop, None)
+        client = _openai_async_clients.pop(loop, None)
+    if client is not None and not client.is_closed:
+        try:
+            await client.aclose()
+        except Exception as exc:
+            logger.warning("Failed to close discarded OpenAI moderation HTTP client: %s", exc)
 
 
 async def close_moderation_clients() -> None:
@@ -238,7 +243,7 @@ class OpenAIModerationProvider:
                 error_code="connection_error",
             )
         except Exception:
-            _discard_openai_client_for_current_loop()
+            await _discard_openai_client_for_current_loop()
             _record_provider_observation(self.name, "unavailable", "unexpected_error")
             return ModerationProviderResult(
                 provider=self.name,

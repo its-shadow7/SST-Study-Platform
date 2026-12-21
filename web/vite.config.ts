@@ -36,17 +36,35 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules/react-syntax-highlighter') || id.includes('node_modules/refractor') || id.includes('node_modules/prismjs')) {
+          const normalized = id.replace(/\\/g, '/');
+          if (
+            normalized.includes('vite/preload-helper') ||
+            normalized.includes('commonjsHelpers') ||
+            normalized.includes('/node_modules/react/') ||
+            normalized.includes('/node_modules/react-dom/') ||
+            normalized.includes('/node_modules/scheduler/') ||
+            normalized.includes('/node_modules/react-router')
+          ) {
+            return 'vendor-react';
+          }
+          if (
+            normalized.includes('/node_modules/react-syntax-highlighter/') ||
+            normalized.includes('/node_modules/refractor/') ||
+            normalized.includes('/node_modules/prismjs/')
+          ) {
             return 'vendor-syntax';
           }
-          if (id.includes('node_modules/katex')) {
+          if (normalized.includes('/node_modules/katex/')) {
             return 'vendor-katex';
           }
-          if (id.includes('node_modules/react-markdown') || id.includes('node_modules/remark-') || id.includes('node_modules/rehype-') || id.includes('node_modules/unified') || id.includes('node_modules/micromark')) {
+          if (
+            normalized.includes('/node_modules/react-markdown/') ||
+            normalized.includes('/node_modules/remark-') ||
+            normalized.includes('/node_modules/rehype-') ||
+            normalized.includes('/node_modules/unified/') ||
+            normalized.includes('/node_modules/micromark')
+          ) {
             return 'vendor-markdown';
-          }
-          if (id.includes('node_modules/react-dom') || id.includes('node_modules/react-router')) {
-            return 'vendor-react';
           }
         }
       }

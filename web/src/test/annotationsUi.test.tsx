@@ -184,6 +184,7 @@ describe('Annotations UI (SelectionToolbar & HighlightsPanel)', () => {
 
     window.dispatchEvent(
       new MessageEvent('message', {
+        origin: 'null',
         source: fakeWin,
         data: {
           type: 'sst:bridge:ready',

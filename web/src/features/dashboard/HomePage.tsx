@@ -6,8 +6,9 @@ import { useAuth } from '@/context/AuthContext';
 import { useBookmarks } from '@/context/BookmarkContext';
 import { fetchAnnotations } from '@/features/annotations/annotationsService';
 import { getRecentLectures } from '@/shared/lib/recentLectures';
-import { Badge, Card, EmptyState } from '@/shared/ui';
+import { Badge, Button, Card, EmptyState, Skeleton } from '@/shared/ui';
 import {
+  AlertTriangle,
   ArrowRight,
   BookOpen,
   Bookmark,
@@ -16,6 +17,7 @@ import {
   Highlighter,
   Library,
   MessageSquare,
+  RotateCcw,
 } from 'lucide-react';
 
 interface HomePageProps {
@@ -248,7 +250,27 @@ export const HomePage: React.FC<HomePageProps> = ({ notes }) => {
           </Link>
         </div>
 
-        {recentHighlights.length > 0 ? (
+        {recentHighlightsQuery.isLoading ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3" aria-busy="true" aria-label="Loading recent highlights">
+            <Skeleton className="h-24 w-full" rounded="lg" />
+            <Skeleton className="h-24 w-full" rounded="lg" />
+          </div>
+        ) : recentHighlightsQuery.isError ? (
+          <Card role="alert" className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs text-rose-700 dark:text-rose-300">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>Could not load your recent highlights.</span>
+            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => void recentHighlightsQuery.refetch()}
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </Button>
+          </Card>
+        ) : recentHighlights.length > 0 ? (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {recentHighlights.map((ann) => {
               const matchedNote = noteById.get(ann.lecture_id);

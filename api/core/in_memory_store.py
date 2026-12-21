@@ -138,14 +138,17 @@ class InMemoryStore:
                 user = self.users[user_id]
                 if user.get("status") == "deletion_pending":
                     raise ValueError("Account deletion is in progress. Please try again shortly.")
+                if user.get("status", "active") != "active":
+                    raise PermissionError("Account is disabled. Please contact an administrator.")
                 user["email"] = email
                 user["display_name"] = display_name
-                user["status"] = "active"
                 user.setdefault("active_term", 1)
                 user.setdefault("bio", None)
                 user["is_special"] = effective_special
-                if effective_special and not user.get("role"):
+                if effective_special:
                     user["role"] = "admin"
+                elif not user.get("role"):
+                    user["role"] = "student"
                 user.setdefault("needs_profile_setup", False)
                 if avatar_url and not user.get("avatar_url"):
                     user["avatar_url"] = avatar_url
@@ -180,6 +183,7 @@ class InMemoryStore:
                 "display_name": display_name,
                 "username": candidate,
                 "role": "admin" if effective_special else "student",
+                "token_version": 0,
                 "active_term": 1,
                 "avatar_url": avatar_url,
                 "bio": None,
@@ -244,13 +248,21 @@ class InMemoryStore:
         with self._user_lock:
             user = self.users.get(user_id)
             tombstoned_ids: set[str] = set()
+            google_sub_id: Optional[str] = None
             if user:
                 user["status"] = "deletion_pending"
-                user["deletion_started_at"] = now_str
+                if not user.get("deletion_started_at"):
+                    user["deletion_started_at"] = now_str
                 user["updated_at"] = now_str
+                google_sub_id = user.get("google_sub_id")
                 existing_ids = set(user.get("deletion_authored_comment_ids") or [])
                 tombstoned_ids = existing_ids | current_authored
                 user["deletion_authored_comment_ids"] = sorted(tombstoned_ids)
+
+        if google_sub_id:
+            from api.core.security import revoke_all_csrf_tokens_for_sub
+
+            revoke_all_csrf_tokens_for_sub(str(google_sub_id), best_effort=True)
 
         with self._session_lock:
             self.sessions = {k: v for k, v in self.sessions.items() if v.get("user_id") != user_id}
@@ -261,12 +273,14 @@ class InMemoryStore:
                 k: v for k, v in self.refresh_token_history.items() if v.get("user_id") != user_id
             }
         self.bookmarks = {k: v for k, v in self.bookmarks.items() if not k.startswith(f"{user_id}:")}
-        self.quiz_attempts = {k: v for k, v in self.quiz_attempts.items() if not k.startswith(f"{user_id}:")}
+        with self._quiz_lock:
+            self.quiz_attempts = {k: v for k, v in self.quiz_attempts.items() if not k.startswith(f"{user_id}:")}
         self.notifications = {k: v for k, v in self.notifications.items() if v.get("user_id") != user_id}
-        self.annotations = {k: v for k, v in self.annotations.items() if v.get("user_id") != user_id}
-        self.annotation_collections = {
-            k: v for k, v in self.annotation_collections.items() if v.get("user_id") != user_id
-        }
+        with self._annotation_lock:
+            self.annotations = {k: v for k, v in self.annotations.items() if v.get("user_id") != user_id}
+            self.annotation_collections = {
+                k: v for k, v in self.annotation_collections.items() if v.get("user_id") != user_id
+            }
 
         # Scrub voter/reporter tracking references from all surviving comments and recompute scores
         with self._comment_lock:
@@ -316,6 +330,11 @@ class InMemoryStore:
                     c["username"] = None
                     c["avatar_url"] = None
                     c["author_role"] = "student"
+                    c["reported_by"] = []
+                    c["report_history"] = []
+                    c["moderation_reasons"] = []
+                    if c.get("status") in ("reported", "quarantined"):
+                        c["status"] = "published"
                     c["updated_at"] = now_str
 
         # Anonymize moderator identity & authored comment snippets in audit logs

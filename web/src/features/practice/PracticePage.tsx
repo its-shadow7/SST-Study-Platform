@@ -51,6 +51,7 @@ export const PracticePage: React.FC<PracticePageProps> = ({ notes }) => {
           <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             type="text"
+            aria-label="Filter quizzes by lecture or term"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter quizzes by lecture or term..."
@@ -63,6 +64,7 @@ export const PracticePage: React.FC<PracticePageProps> = ({ notes }) => {
             <button
               key={subj}
               type="button"
+              aria-pressed={subjectFilter === subj}
               onClick={() => setSubjectFilter(subj)}
               className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors border ${
                 subjectFilter === subj

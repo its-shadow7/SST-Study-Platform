@@ -213,6 +213,11 @@ class S3CompatibleStorage:
             raise RuntimeError(f"S3 HEAD {key} failed with status {resp.status_code}")
         return True
 
+    def delete_object(self, key: str) -> None:
+        resp = self._request("DELETE", key=key)
+        if resp.status_code not in (200, 204, 404):
+            raise RuntimeError(f"S3 DELETE {key} failed with status {resp.status_code}")
+
     def list_prefix(self, prefix: str) -> List[str]:
         clean_prefix = sanitize_storage_key(prefix.rstrip("/")) if prefix.strip("/") else ""
         query_prefix = f"{clean_prefix}/" if clean_prefix else ""

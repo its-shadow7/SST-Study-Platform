@@ -10,6 +10,7 @@ import {
   subscribeAuthSync,
 } from '../services/apiClient';
 import { buildAuthCacheScope, setNotesCacheScope } from '../services/notesService';
+import { clearUserProfileCache } from '../services/userService';
 import { clearPrivateQueryCache } from '../app/providers/QueryProvider';
 
 interface AuthContextType {
@@ -45,6 +46,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     setNotesCacheScope(scope);
     if (lastScopeRef.current !== null && lastScopeRef.current !== scope) {
       clearPrivateQueryCache();
+      clearUserProfileCache();
     }
     lastScopeRef.current = scope;
     setUser(nextUser);
@@ -163,6 +165,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const deleteAccount = async () => {
+    const prevUserId = user?.user_id;
     try {
       // See logout: make the account-deletion action resilient to a missing
       // session-scoped CSRF token without weakening the backend CSRF check.
@@ -180,6 +183,14 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       throw err;
     }
 
+    if (prevUserId) {
+      try {
+        window.localStorage.removeItem(`sst_recent_lectures_${prevUserId}`);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    clearUserProfileCache();
     publishAuthSync({ type: 'logged-out' });
   };
 
@@ -209,6 +220,10 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const updatedUser = await api.patch<User>('/api/users/me', updates);
     if (getAuthEpoch() !== startEpoch) {
       return updatedUser;
+    }
+    clearUserProfileCache(updatedUser.username);
+    if (user?.username && user.username !== updatedUser.username) {
+      clearUserProfileCache(user.username);
     }
     const csrf = getCsrfToken();
     if (csrf) {

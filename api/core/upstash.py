@@ -39,13 +39,18 @@ def _get_async_client() -> httpx.AsyncClient:
         return client
 
 
-def _discard_async_client_for_current_loop() -> None:
+async def _discard_async_client_for_current_loop() -> None:
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
     with _async_clients_lock:
-        _async_clients.pop(loop, None)
+        client = _async_clients.pop(loop, None)
+    if client is not None and not client.is_closed:
+        try:
+            await client.aclose()
+        except Exception as exc:
+            logger.warning("Failed to close discarded async Upstash HTTP client: %s", exc)
 
 
 async def close_upstash_clients() -> None:
@@ -162,7 +167,7 @@ async def _post_upstash_async(path_suffix: str, payload: Any, parser, timeout: f
     except HTTPException:
         raise
     except Exception as exc:
-        _discard_async_client_for_current_loop()
+        await _discard_async_client_for_current_loop()
         logger.error("Upstash Redis request error: %s", exc)
         raise HTTPException(
             status_code=503,

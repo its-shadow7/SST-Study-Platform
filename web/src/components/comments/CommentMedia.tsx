@@ -1,6 +1,9 @@
 import React, { useState } from 'react';
 import { SyntaxHighlighter, vscDarkPlus } from '../prismConfig';
 import { Copy, Check } from 'lucide-react';
+import { isSafeHttpsUrl } from '@/shared/lib/url';
+
+export { isSafeHttpsUrl };
 
 export const CommentCodeBlock: React.FC<{ language: string; value: string }> = ({
   language,
@@ -62,18 +65,6 @@ export const CommentCodeBlock: React.FC<{ language: string; value: string }> = (
     </div>
   );
 };
-
-export function isSafeHttpsUrl(url?: string | null): url is string {
-  if (!url) return false;
-  const trimmed = url.trim();
-  if (!trimmed) return false;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === 'https:' && !parsed.username && !parsed.password;
-  } catch {
-    return false;
-  }
-}
 
 export const CommentAvatar: React.FC<{ avatarUrl?: string | null; name?: string | null }> = ({
   avatarUrl,

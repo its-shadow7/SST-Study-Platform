@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { formatDistanceToNow } from 'date-fns';
 import {
@@ -12,10 +12,11 @@ import {
   Settings as SettingsIcon,
   BookOpen,
   Target,
+  RotateCcw,
 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { RoleBadge } from '@/components/RoleBadge';
-import { isSafeHttpsUrl } from '@/components/comments/CommentMedia';
+import { isSafeHttpsUrl } from '@/shared/lib/url';
 import { PublicUserProfile } from '@/types/note';
 import { fetchPublicUserProfile } from '@/services/userService';
 
@@ -27,22 +28,35 @@ export const ProfilePage: React.FC = () => {
   const [profile, setProfile] = useState<PublicUserProfile | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [isNotFound, setIsNotFound] = useState<boolean>(false);
+  const activeReqIdRef = useRef<number>(0);
+
+  const loadProfile = (targetUsername: string) => {
+    const reqId = ++activeReqIdRef.current;
+    setLoading(true);
+    setError(null);
+    setIsNotFound(false);
+    fetchPublicUserProfile(targetUsername)
+      .then((data) => {
+        if (activeReqIdRef.current !== reqId) return;
+        setProfile(data);
+        setLoading(false);
+      })
+      .catch((err: any) => {
+        if (activeReqIdRef.current !== reqId) return;
+        setProfile(null);
+        setIsNotFound(err?.status === 404);
+        setError(err?.message || 'Could not load student profile.');
+        setLoading(false);
+      });
+  };
 
   useEffect(() => {
     if (!username) return;
-    const fetchProfile = async () => {
-      try {
-        setLoading(true);
-        setError(null);
-        const data = await fetchPublicUserProfile(username);
-        setProfile(data);
-      } catch (err: any) {
-        setError(err.message || 'Could not load student profile.');
-      } finally {
-        setLoading(false);
-      }
+    loadProfile(username);
+    return () => {
+      activeReqIdRef.current += 1;
     };
-    void fetchProfile();
   }, [username]);
 
   const isOwnProfile =
@@ -71,16 +85,30 @@ export const ProfilePage: React.FC = () => {
           <div className="w-12 h-12 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-500 dark:text-rose-400 flex items-center justify-center mx-auto">
             <GraduationCap className="w-6 h-6" />
           </div>
-          <h2 className="text-lg font-bold text-zinc-900 dark:text-zinc-100">Student Profile Not Found</h2>
+          <h2 className="text-lg font-bold text-zinc-900 dark:text-zinc-100">
+            {isNotFound ? 'Student Profile Not Found' : 'Unable to Load Student Profile'}
+          </h2>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 max-w-sm mx-auto">
             {error || `No user registered with username @${username}.`}
           </p>
-          <Link
-            to="/terms"
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 text-xs font-semibold text-white hover:bg-blue-500 transition-colors shadow-sm"
-          >
-            <span>Explore Curriculum</span>
-          </Link>
+          <div className="flex items-center justify-center gap-2">
+            {!isNotFound && username && (
+              <button
+                type="button"
+                onClick={() => loadProfile(username)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 text-xs font-semibold text-white hover:bg-blue-500 transition-colors shadow-sm"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Retry</span>
+              </button>
+            )}
+            <Link
+              to="/terms"
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-zinc-200 dark:border-white/10 bg-white dark:bg-white/5 text-xs font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/10 transition-colors shadow-sm"
+            >
+              <span>Explore Curriculum</span>
+            </Link>
+          </div>
         </div>
       ) : (
         <div className="space-y-6">

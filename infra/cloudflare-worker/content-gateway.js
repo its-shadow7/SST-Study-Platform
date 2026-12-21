@@ -202,6 +202,9 @@ export default {
           'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
           'Access-Control-Allow-Headers': 'Content-Type',
           'Cross-Origin-Resource-Policy': 'cross-origin',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
         },
       });
     }
@@ -248,7 +251,7 @@ export default {
 
     const prefixUrl = `${url.origin}/c/${token}/lectures/${noteId}/versions/${version}/`;
     const maxAge = Math.max(0, Math.min(300, Math.floor(exp - nowSec)));
-    const csp = [
+    const cspParts = [
       `default-src ${prefixUrl}`,
       `script-src ${prefixUrl}`,
       `style-src ${prefixUrl} 'unsafe-inline'`,
@@ -256,10 +259,17 @@ export default {
       `font-src ${prefixUrl} data:`,
       `connect-src 'none'`,
       `object-src 'none'`,
-      `base-uri 'self'`,
+      `frame-src 'none'`,
+      `base-uri 'none'`,
       `form-action 'none'`,
       `frame-ancestors ${appOrigin}`,
-    ].join('; ');
+    ];
+    if (ext === 'html') {
+      cspParts.push('sandbox allow-scripts');
+    } else if (ext === 'svg') {
+      cspParts.push('sandbox');
+    }
+    const csp = cspParts.join('; ');
 
     const responseHeaders = {
       'Content-Type': contentType,

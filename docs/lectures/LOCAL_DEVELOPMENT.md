@@ -33,11 +33,14 @@ Start the Vite dev server for one lecture on `http://127.0.0.1:4173`:
 npm run lecture:dev -- --id cn-t5-l99
 ```
 
-To test inside the full SST Reader with FastAPI + React + content-origin gateway:
+To test inside the full SST Reader with FastAPI (`:8000`) + isolated content gateway (`:8001`) + React/Vite (`:5173`):
 
 ```bash
-npm run dev:api
-npm run dev:web
+# In .env (development only):
+# CONTENT_ORIGIN=http://127.0.0.1:8001
+# CONTENT_CAPABILITY_SECRET=<at-least-32-char-random-secret>
+# AUTO_LOAD_LOCAL_HTML_LECTURES=true
+npm run dev
 ```
 
 ## 4. Testing Light & Dark Themes and Responsive Layouts

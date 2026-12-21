@@ -124,8 +124,8 @@ describe('Production Readiness Step 4 & Step 5 Regression Suite', () => {
     expect(term1Btn.tagName).toBe('BUTTON');
     expect(term1Btn.getAttribute('type')).toBe('button');
 
-    // Locked term 6 must NOT be an interactive button
-    expect(screen.queryByRole('button', { name: /Term 6/i })).toBeNull();
+    // Locked term 6 is rendered as an aria-disabled button for keyboard accessibility
+    expect(screen.getByRole('button', { name: /Term 6/i }).getAttribute('aria-disabled')).toBe('true');
 
     fireEvent.click(term1Btn);
     const locEl = await screen.findByTestId('loc');
@@ -507,6 +507,7 @@ describe('Production Readiness Step 4 & Step 5 Regression Suite', () => {
     await act(async () => {
       window.dispatchEvent(
         new MessageEvent('message', {
+          origin: 'null',
           source: fakeWin,
           data: { type: 'sst:bridge:ready', protocolVersion: BRIDGE_PROTOCOL_VERSION },
         })

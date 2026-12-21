@@ -152,6 +152,12 @@ class _InMemoryNotesRepo:
         include_drafts: bool = False,
         legacy_published_only: bool = False,
     ) -> List[dict]:
+        if legacy_published_only:
+            return [
+                dict(n)
+                for n in self._store.notes.values()
+                if n.get("status") == "published"
+            ]
         return self._store.list_notes(
             max_allowed_term=max_allowed_term,
             include_drafts=include_drafts,
@@ -187,6 +193,19 @@ class _InMemoryNotesRepo:
             if field in doc:
                 quiz_doc[field] = doc[field]
         return quiz_doc
+
+    def get_content_session_meta(self, note_id: str) -> Optional[dict]:
+        doc = self._store.get_note(note_id)
+        if not doc:
+            return None
+        meta: Dict[str, Any] = {
+            "note_id": doc.get("note_id", note_id),
+            "approval_status": doc.get("approval_status", "approved"),
+        }
+        for field in ("term", "term_number", "content_format", "html_package"):
+            if field in doc:
+                meta[field] = doc[field]
+        return meta
 
     def exists(self, note_id: str) -> bool:
         return self._store.get_note(note_id) is not None

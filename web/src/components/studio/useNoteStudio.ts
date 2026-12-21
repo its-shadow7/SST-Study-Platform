@@ -170,17 +170,21 @@ export function useNoteStudio(noteId?: string) {
     }
   };
 
-  const copyJsonToClipboard = () => {
-    navigator.clipboard.writeText(rawJsonText);
-    setCopiedJson(true);
-    toast.success('Note JSON copied to clipboard.');
-    if (copiedTimerRef.current !== null) {
-      window.clearTimeout(copiedTimerRef.current);
+  const copyJsonToClipboard = async () => {
+    try {
+      await navigator.clipboard.writeText(rawJsonText);
+      setCopiedJson(true);
+      toast.success('Note JSON copied to clipboard.');
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedJson(false);
+        copiedTimerRef.current = null;
+      }, 2000);
+    } catch {
+      toast.error('Unable to copy JSON to clipboard. Check browser permissions.');
     }
-    copiedTimerRef.current = window.setTimeout(() => {
-      setCopiedJson(false);
-      copiedTimerRef.current = null;
-    }, 2000);
   };
 
   const addSection = () => {

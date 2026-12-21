@@ -261,6 +261,7 @@ jobs:
   ci-gate:
     name: CI Required Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     if: always()
     needs:
       - backend-test

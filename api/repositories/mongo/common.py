@@ -1,8 +1,44 @@
 """Shared MongoDB query and aggregation helpers for repository adapters."""
 from typing import Any, Dict, List
 from bson import ObjectId
+from pymongo.errors import ConfigurationError, OperationFailure, WriteError
 
 from api.repositories.collections import Collections
+
+
+_TX_UNSUPPORTED_CONFIG_PHRASES = (
+    "sessions are not supported",
+    "transactions are not supported",
+)
+_TX_UNSUPPORTED_OPERATION_PHRASES = (
+    "transaction numbers are only allowed on a replica set",
+    "transactions are not supported",
+)
+
+
+def is_transactions_unsupported_error(exc: Exception) -> bool:
+    """
+    Returns True ONLY when MongoDB genuinely cannot run multi-document transactions
+    (standalone server / deployment without sessions or transactions). Never classifies
+    arbitrary ConfigurationError, unrelated code-20 IllegalOperation, WriteConflict,
+    TransientTransactionError, timeouts, WriteError/DuplicateKeyError, or unknown errors.
+    """
+    has_label = getattr(exc, "has_error_label", None)
+    if callable(has_label) and (
+        has_label("TransientTransactionError")
+        or has_label("UnknownTransactionCommitResult")
+    ):
+        return False
+    if isinstance(exc, WriteError):
+        return False
+    msg = str(exc).lower()
+    if isinstance(exc, ConfigurationError):
+        return any(phrase in msg for phrase in _TX_UNSUPPORTED_CONFIG_PHRASES)
+    if isinstance(exc, OperationFailure):
+        if getattr(exc, "code", None) != 20:
+            return False
+        return any(phrase in msg for phrase in _TX_UNSUPPORTED_OPERATION_PHRASES)
+    return False
 
 
 def _id_query(raw_id: str) -> Dict[str, Any]:

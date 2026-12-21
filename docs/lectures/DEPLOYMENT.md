@@ -78,7 +78,7 @@ flowchart LR
 
    > **No `LECTURE_S3_*` variables are required.** Production startup (`validate_production_invariants()`) fails closed if `LECTURE_STORAGE_BACKEND=local`, if `CONTENT_CAPABILITY_SECRET` is under 32 characters, or if `CONTENT_ORIGIN` is not a separate `https://` origin from `APP_ORIGIN`.
    >
-   > **Custom Worker Domain CSP Reminder:** `vercel.json` allows `https://*.workers.dev` in `Content-Security-Policy` `frame-src`. If `CONTENT_ORIGIN` uses a custom domain/subdomain, add that exact `https://` origin to `frame-src` in `vercel.json` before deploying.
+   > **Custom Worker Domain CSP Reminder:** `vercel.json` allows `https://*.workers.dev` in `Content-Security-Policy` `frame-src`. If `CONTENT_ORIGIN` uses a custom domain/subdomain, pin that exact `https://` origin in `frame-src` in `vercel.json` (replacing or scoping the wildcard) before deploying.
 
 ---
 
@@ -132,7 +132,7 @@ flowchart LR
 1. **Authorization on every request (`run_worker_first = true`):**
    `wrangler.toml` sets `run_worker_first = true`, `html_handling = "none"`, and `not_found_handling = "none"`. Every request — including direct `/lectures/...` asset URLs — executes [`content-gateway.js`](../../infra/cloudflare-worker/content-gateway.js) first.
 2. **Strict validation before `env.ASSETS.fetch`:**
-   The Worker parses `/c/{token}/lectures/{note_id}/versions/{version}/{asset_path}`, rejects unsafe/traversal segments (`%`, `\`, `..`, `_headers`, `_redirects`, `_worker.js`, `.assetsignore`), validates `APP_ORIGIN` with `new URL(...)`, fails closed (`500`) if `CONTENT_CAPABILITY_SECRET` is `< 32` chars or `APP_ORIGIN` is invalid, and enforces strict payload types in `verifyCapabilityWithDetails` (`typeof payload.n === 'string'`, `Number.isInteger(payload.v)`, `typeof payload.exp === 'number' && Number.isFinite(payload.exp)`, `exp >= nowSec`) before calling `env.ASSETS.fetch`. On `HEAD` requests, `assetResponse.body?.cancel()` is called cleanly.
+   The Worker parses `/c/{token}/lectures/{note_id}/versions/{version}/{asset_path}`, rejects unsafe/traversal segments (`%`, `\`, `..`, `_headers`, `_redirects`, `_worker.js`, `.assetsignore`), validates `APP_ORIGIN` with `new URL(...)`, fails closed (`500`) if `CONTENT_CAPABILITY_SECRET` is `< 32` chars or `APP_ORIGIN` is invalid, and enforces strict payload types in `verifyCapabilityWithDetails` (`typeof payload.n === 'string'`, `Number.isInteger(payload.v)`, `Number.isInteger(payload.exp)`, `exp >= nowSec`) before calling `env.ASSETS.fetch`. On `HEAD` requests, `assetResponse.body?.cancel()` is called cleanly.
 3. **No asset-cache bypass & error hardening:**
    The Worker never uses the Cloudflare Cache API and caps `Cache-Control` on `200` responses to `private, max-age=${Math.max(0, Math.min(300, exp - nowSec))}`. All error responses (`403`, `404`, `405`, `500`) emit `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer` (plus `Allow: GET, HEAD, OPTIONS` on `405`).
 4. **Browser isolation & Lecture Bridge:**
@@ -156,7 +156,7 @@ flowchart LR
 
 ## 9. Optional Future Provider: S3 / R2
 
-The hardened S3-compatible adapter (`api/storage/s3.py`) remains available if you ever outgrow Workers Static Assets limits. `S3CompatibleStorage` signs path-style AWS SigV4 requests via a pooled `requests.Session` (`pool_connections=10`, `pool_maxsize=20`, `Retry(total=3, backoff_factor=0.2)` on `GET`/`HEAD`/`PUT`), split connect/read timeouts, `allow_redirects=False`, and `ListObjectsV2` continuation-token cycle protection. To switch later, set `LECTURE_STORAGE_BACKEND=s3` along with `LECTURE_S3_ENDPOINT`, `LECTURE_S3_BUCKET`, `LECTURE_S3_ACCESS_KEY_ID`, and `LECTURE_S3_SECRET_ACCESS_KEY`.
+The hardened S3-compatible adapter (`api/storage/s3.py`) remains available if you ever outgrow Workers Static Assets limits. `S3CompatibleStorage` signs path-style AWS SigV4 requests via a pooled `requests.Session` (`pool_connections=10`, `pool_maxsize=20`) with explicit per-attempt re-signed retries on `GET`/`HEAD` (for transient `429`/`5xx` and connection errors), split connect/read timeouts, `allow_redirects=False`, and `ListObjectsV2` continuation-token cycle protection. To switch later, set `LECTURE_STORAGE_BACKEND=s3` along with `LECTURE_S3_ENDPOINT`, `LECTURE_S3_BUCKET`, `LECTURE_S3_ACCESS_KEY_ID`, and `LECTURE_S3_SECRET_ACCESS_KEY`.
 
 ---
 
@@ -169,7 +169,7 @@ The hardened S3-compatible adapter (`api/storage/s3.py`) remains available if yo
 
 ## 11. Protected Automated Release Workflow (GitHub Actions)
 
-For automated, auditable production releases from a private lecture content repository without ever committing private lecture sources to the public repo, use [`.github/workflows/lecture-release.yml`](../../.github/workflows/lecture-release.yml) (`workflow_dispatch`, `environment: production`, `concurrency: lecture-release-production`).
+For automated, auditable production releases from a private lecture content repository without ever committing private lecture sources to the public repo, use [`.github/workflows/lecture-release.yml`](../../.github/workflows/lecture-release.yml) (`workflow_dispatch`, currently `environment: production`, `concurrency: lecture-release-production`). *(Recommended: move `lecture-release.yml` to a dedicated `production-release` environment with Required Reviewers enabled so unattended `production-smoke.yml` and `recover-pending-deletions.yml` runs on `production` are never paused awaiting manual approval.)*
 
 ### Required `production` Environment Secrets
 - `PRIVATE_LECTURES_REPO` (`owner/repo` holding `lectures/` and `published/`)

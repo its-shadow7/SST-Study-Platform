@@ -3,7 +3,9 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
+import 'katex/dist/katex.min.css';
 import { SyntaxHighlighter, vscDarkPlus } from './prismConfig';
+import { isSafeMarkdownHref } from '@/shared/lib/url';
 import { Check, Copy } from 'lucide-react';
 
 interface MarkdownViewerProps {
@@ -200,8 +202,9 @@ export const MarkdownViewer: React.FC<MarkdownViewerProps> = ({ content, isCompa
             </td>
           ),
           a: ({ href, children, ...props }) => {
-            const isUnsafe = Boolean(href && /^(javascript|data|vbscript|file):/i.test(href.trim()));
-            const safeHref = isUnsafe ? '#' : href;
+            const isSafe = isSafeMarkdownHref(href);
+            const isUnsafe = Boolean(href && !isSafe);
+            const safeHref = isSafe ? href?.trim() : '#';
             const isExternal = Boolean(safeHref && (safeHref.startsWith('http://') || safeHref.startsWith('https://')));
             return (
               <a

@@ -57,6 +57,10 @@ def upstash_redis_bridge():
                     res = client.get(cmd[1])
                 elif op == "DEL":
                     res = int(client.delete(cmd[1]))
+                elif op == "INCR":
+                    res = int(client.incr(cmd[1]))
+                elif op == "EXPIRE":
+                    res = int(client.expire(cmd[1], int(cmd[2])))
                 elif op == "EVAL":
                     script = cmd[1]
                     numkeys = int(cmd[2])
@@ -173,6 +177,41 @@ def test_redis_csrf_token_binding_and_invalidation(upstash_redis_bridge):
 
         security.invalidate_csrf_token(csrf_tok)
         assert client.get(redis_key) is None
+
+        # Bulk epoch revocation invalidates all prior tokens for the same sub
+        tok_a = security.generate_csrf_token(sub="redis_epoch_sub")
+        tok_b = security.generate_csrf_token(sub="redis_epoch_sub")
+        try:
+            security.revoke_all_csrf_tokens_for_sub("redis_epoch_sub")
+            for old_tok in (tok_a, tok_b):
+                old_req = Request(
+                    {
+                        "type": "http",
+                        "method": "POST",
+                        "path": "/api/bookmarks/test",
+                        "headers": [(b"x-csrf-token", old_tok.encode("ascii"))],
+                    }
+                )
+                with pytest.raises(HTTPException) as rev_exc:
+                    security.validate_csrf(old_req, expected_sub="redis_epoch_sub")
+                assert rev_exc.value.status_code == 403
+
+            # Newly minted token after epoch bump succeeds
+            tok_c = security.generate_csrf_token(sub="redis_epoch_sub")
+            try:
+                new_req = Request(
+                    {
+                        "type": "http",
+                        "method": "POST",
+                        "path": "/api/bookmarks/test",
+                        "headers": [(b"x-csrf-token", tok_c.encode("ascii"))],
+                    }
+                )
+                security.validate_csrf(new_req, expected_sub="redis_epoch_sub")
+            finally:
+                client.delete(f"csrf:{tok_c}")
+        finally:
+            client.delete(f"csrf:{tok_a}", f"csrf:{tok_b}", "csrf_epoch:redis_epoch_sub")
     finally:
         client.delete(redis_key)
 

@@ -1,5 +1,6 @@
-import React, { useEffect } from 'react';
+import React, { useRef } from 'react';
 import { Loader2, Trash2 } from 'lucide-react';
+import { useDialogFocusTrap } from '@/shared/hooks/useDialogFocusTrap';
 
 interface DeleteCommentModalProps {
   isOpen: boolean;
@@ -14,15 +15,14 @@ export const DeleteCommentModal: React.FC<DeleteCommentModalProps> = ({
   onCancel,
   onConfirm,
 }) => {
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isOpen && !isDeleting) {
-        onCancel();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, isDeleting, onCancel]);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useDialogFocusTrap({
+    isOpen,
+    onClose: onCancel,
+    disabled: isDeleting,
+    containerRef: dialogRef,
+  });
 
   if (!isOpen) return null;
 
@@ -38,7 +38,10 @@ export const DeleteCommentModal: React.FC<DeleteCommentModalProps> = ({
         }
       }}
     >
-      <div className="relative w-full max-w-sm overflow-hidden rounded-2xl border border-zinc-200 dark:border-zinc-700/60 bg-white dark:bg-zinc-900 shadow-2xl p-6 text-zinc-900 dark:text-zinc-100 space-y-4 animate-in zoom-in-95 duration-200">
+      <div
+        ref={dialogRef}
+        className="relative w-full max-w-sm overflow-hidden rounded-2xl border border-zinc-200 dark:border-zinc-700/60 bg-white dark:bg-zinc-900 shadow-2xl p-6 text-zinc-900 dark:text-zinc-100 space-y-4 animate-in zoom-in-95 duration-200"
+      >
         <div className="flex items-start gap-3.5">
           <div className="w-10 h-10 rounded-xl bg-rose-500/10 border border-rose-500/20 flex items-center justify-center text-rose-500 dark:text-rose-400 shrink-0">
             <Trash2 className="w-5 h-5" />

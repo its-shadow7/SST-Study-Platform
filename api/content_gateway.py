@@ -146,18 +146,25 @@ def serve_lecture_asset(
     content_origin = _canonical_origin(settings.CONTENT_ORIGIN or "http://127.0.0.1:8001", "CONTENT_ORIGIN")
     app_origin = _canonical_origin(settings.APP_ORIGIN or "http://localhost:5173", "APP_ORIGIN")
     prefix_url = f"{content_origin}/c/{token}/lectures/{clean_id}/versions/{version}/"
-    csp = (
-        f"default-src {prefix_url}; "
-        f"script-src {prefix_url}; "
-        f"style-src {prefix_url} 'unsafe-inline'; "
-        f"img-src {prefix_url} data: blob:; "
-        f"font-src {prefix_url} data:; "
-        f"connect-src 'none'; "
-        f"object-src 'none'; "
-        f"base-uri 'self'; "
-        f"form-action 'none'; "
-        f"frame-ancestors {app_origin};"
-    )
+    ext = Path(rel_asset).suffix.lower()
+    csp_parts = [
+        f"default-src {prefix_url}",
+        f"script-src {prefix_url}",
+        f"style-src {prefix_url} 'unsafe-inline'",
+        f"img-src {prefix_url} data: blob:",
+        f"font-src {prefix_url} data:",
+        "connect-src 'none'",
+        "object-src 'none'",
+        "frame-src 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        f"frame-ancestors {app_origin}",
+    ]
+    if ext == ".html":
+        csp_parts.append("sandbox allow-scripts")
+    elif ext == ".svg":
+        csp_parts.append("sandbox")
+    csp = "; ".join(csp_parts) + ";"
     remaining_ttl = max(0, (cap_exp or 0) - int(time.time()))
     cache_max_age = min(300, remaining_ttl)
     headers = {

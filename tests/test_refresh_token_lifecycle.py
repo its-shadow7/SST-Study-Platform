@@ -432,8 +432,8 @@ def test_p11_refresh_token_lifecycle_all_scenarios(backend_kind: str):
         assert db[Collections.CSRF_TOKENS].find_one({"sub": user["google_sub_id"]}) is None
 
 
-def test_mongo_transaction_usage_and_standalone_code20_fallback():
-    """Verifies _MongoUsersRepo uses transactions and falls back ONLY on code 20 / missing start_session."""
+def test_mongo_transaction_usage_and_standalone_fails_closed():
+    """Verifies _MongoUsersRepo uses transactions and fails closed on standalone code-20 errors."""
     now = datetime.now(timezone.utc)
 
     # 1. Uses start_session + with_transaction when supported
@@ -443,7 +443,7 @@ def test_mongo_transaction_usage_and_standalone_code20_fallback():
     assert repos.users.consume_refresh_session("tx_0", "tx_1", now + timedelta(days=7))[0] == "rotated"
     assert tx_db.client.start_session_calls == 1
 
-    # 2. Falls back cleanly on OperationFailure code 20 (standalone MongoDB)
+    # 2. Fails closed on OperationFailure code 20 (standalone MongoDB) without mutating sessions
     class _StandaloneSession:
         def __enter__(self):
             return self
@@ -455,8 +455,10 @@ def test_mongo_transaction_usage_and_standalone_code20_fallback():
             raise OperationFailure("Transaction numbers are only allowed on a replica set member", code=20)
 
     tx_db.client.start_session = lambda: _StandaloneSession()
-    assert repos.users.consume_refresh_session("tx_1", "tx_2", now + timedelta(days=7))[0] == "rotated"
-    assert repos.users.get_active_session("tx_2") is not None
+    with pytest.raises(RuntimeError, match="replica set"):
+        repos.users.consume_refresh_session("tx_1", "tx_2", now + timedelta(days=7))
+    assert repos.users.get_active_session("tx_1") is not None
+    assert repos.users.get_active_session("tx_2") is None
 
     # 3. Does NOT swallow non-code-20 OperationFailure
     class _HardFailureSession:
@@ -471,9 +473,9 @@ def test_mongo_transaction_usage_and_standalone_code20_fallback():
 
     tx_db.client.start_session = lambda: _HardFailureSession()
     with pytest.raises(OperationFailure):
-        repos.users.consume_refresh_session("tx_2", "tx_3", now + timedelta(days=7))
+        repos.users.consume_refresh_session("tx_1", "tx_2", now + timedelta(days=7))
 
-    # 4. Works gracefully when fake DB has no start_session
+    # 4. Works gracefully when non-production fake DB has no start_session
     no_tx_db = _FakeMongoDB(with_client=False)
     no_tx_repos = build_mongo_repositories(no_tx_db)
     no_tx_repos.users.create_session("u_notx", "nt_0", now + timedelta(days=7))

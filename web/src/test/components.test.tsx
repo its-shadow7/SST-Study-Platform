@@ -22,6 +22,7 @@ vi.mock('sonner', () => ({
 vi.mock('@/services/notesService', () => ({
   fetchNotesIndex: vi.fn().mockResolvedValue([]),
   fetchNoteById: vi.fn().mockResolvedValue(null),
+  subscribeNotesCacheInvalidation: vi.fn(() => () => {}),
 }));
 
 // Mock AuthContext
@@ -197,7 +198,7 @@ describe('Frontend Component Acceptance Suite', () => {
     expect(drawer.getAttribute('aria-modal')).toBe('true');
 
     // Press Escape to close drawer
-    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.keyDown(document, { key: 'Escape' });
     expect(handleCloseMobile).toHaveBeenCalled();
 
     // Test MobileTableOfContents
@@ -272,7 +273,7 @@ describe('Frontend Component Acceptance Suite', () => {
 
     const postSpy = vi.spyOn(api, 'post').mockRejectedValue(new Error('Rate limit exceeded: max 3 per minute'));
 
-    render(<CommentSection noteId="cn-lecture-01-introduction" />);
+    render(<BrowserRouter><CommentSection noteId="cn-lecture-01-introduction" /></BrowserRouter>);
 
     // Wait for initial comments to load
     await waitFor(() => {
@@ -329,7 +330,7 @@ describe('Frontend Component Acceptance Suite', () => {
       user_vote: 'upvote',
     });
 
-    render(<CommentSection noteId="cn-lecture-01-introduction" />);
+    render(<BrowserRouter><CommentSection noteId="cn-lecture-01-introduction" /></BrowserRouter>);
 
     await waitFor(() => {
       expect(screen.getByText('5')).toBeDefined();
@@ -453,7 +454,7 @@ describe('Frontend Component Acceptance Suite', () => {
       total: 1,
     });
 
-    const { container } = render(<CommentSection noteId="cn-lecture-01-introduction" />);
+    const { container } = render(<BrowserRouter><CommentSection noteId="cn-lecture-01-introduction" /></BrowserRouter>);
 
     await waitFor(() => {
       expect(screen.getByText(/@student_cpp/)).toBeDefined();
@@ -542,7 +543,7 @@ describe('Frontend Component Acceptance Suite', () => {
         has_more: false,
       });
 
-    render(<CommentSection noteId="cn-lecture-01-introduction" />);
+    render(<BrowserRouter><CommentSection noteId="cn-lecture-01-introduction" /></BrowserRouter>);
 
     await waitFor(() => {
       expect(screen.getByText('First page comment')).toBeDefined();

@@ -1879,6 +1879,88 @@ def test_mongo_refresh_token_family_quiz_revision_and_encrypted_backup_restore(m
     assert mongo_db[Collections.REFRESH_TOKEN_HISTORY].count_documents({"user_id": uid}) == 0
 
 
+def test_mongo_encrypted_backup_verify_staged_restore_and_reconciliation(mongo_db, tmp_path):
+    """Full real-MongoDB encrypted backup -> verify -> staged restore -> reconciliation drill."""
+    import base64
+    import os
+    from scripts.backup_restore import backup_database, restore_database, verify_backup
+
+    repos = build_mongo_repositories(mongo_db)
+    now = datetime.now(timezone.utc)
+    u = repos.users.upsert_on_login(
+        sub=f"bkp_rec_{uuid.uuid4().hex[:8]}",
+        email="bkprec.25bcs200@sst.scaler.com",
+        display_name="Backup Rec User",
+        avatar_url=None,
+        batch_info={"batch_year": 2025, "year_of_study": 2, "max_allowed_term": 8},
+        is_special=False,
+    )
+    uid = u["user_id"]
+    note_id = f"bkp-note-{uuid.uuid4().hex[:6]}"
+    repos.notes.create(
+        {
+            "schema_version": 1,
+            "note_id": note_id,
+            "term": "Term 1",
+            "term_number": 1,
+            "subject_code": "CS",
+            "topic_title": "Backup Restore Note",
+            "summary": "Encrypted restore verification",
+            "sections": [],
+            "approval_status": "approved",
+            "last_updated": now.isoformat(),
+        }
+    )
+    comment = repos.comments.create(note_id, uid, "Drift score test", None, "published", [])
+    mongo_db[Collections.COMMENTS].update_one(
+        {"_id": comment["_id"]}, {"$set": {"upvoted_by": [uid], "downvoted_by": [], "score": 99}}
+    )
+    mongo_db[Collections.ANNOTATION_QUOTAS].update_one(
+        {"_id": f"user:{uid}"},
+        {"$set": {"kind": "user", "user_id": uid, "annotations_count": 42, "collections_count": 7}},
+        upsert=True,
+    )
+    mongo_db[Collections.SESSIONS].insert_one(
+        {
+            "user_id": "deleted_ghost_user",
+            "refresh_token_hash": f"orphan_{uuid.uuid4().hex}",
+            "expires_at": now + timedelta(days=5),
+            "absolute_expires_at": now + timedelta(days=30),
+        }
+    )
+
+    enc_key = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode("ascii")
+    bkp_dir = tmp_path / "full_mongo_enc_bkp"
+    backup_database(mongo_db, bkp_dir, encryption_key=enc_key)
+    verified = verify_backup(bkp_dir, encryption_key=enc_key)
+    assert verified["verified"] is True
+
+    restore_db_name = f"sst_ci_full_restore_{uuid.uuid4().hex[:8]}"
+    restore_db = mongo_db.client[restore_db_name]
+    try:
+        res = restore_database(
+            restore_db,
+            bkp_dir,
+            confirm=True,
+            expected_db_name=restore_db_name,
+            encryption_key=enc_key,
+            ensure_indexes=True,
+            reconcile=True,
+        )
+        assert res["staged_atomic"] is True
+        assert res["indexes_applied"] is True
+        rec = res["reconciliation"]
+        assert rec["comment_scores_reconciled"] >= 1
+        assert rec["annotation_quotas_reconciled"] >= 1
+        assert rec["orphan_sessions_removed"] >= 1
+        assert restore_db[Collections.COMMENTS].find_one({"_id": comment["_id"]})["score"] == 1
+        assert restore_db[Collections.ANNOTATION_QUOTAS].find_one({"_id": f"user:{uid}"})["annotations_count"] == 0
+        assert restore_db[Collections.NOTES].find_one({"note_id": note_id}) is not None
+        assert "note_id_1" in restore_db[Collections.NOTES].index_information()
+    finally:
+        mongo_db.client.drop_database(restore_db_name)
+
+
 
 
 

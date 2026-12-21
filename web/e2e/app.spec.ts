@@ -1,8 +1,17 @@
 import { test, expect, Page } from '@playwright/test';
 
 async function devLogin(page: Page, email: string): Promise<{ csrf_token: string; user: any }> {
+  await page.context().clearCookies();
+  if (page.url().startsWith('http')) {
+    await page.evaluate(() => {
+      sessionStorage.clear();
+      localStorage.removeItem('sst_auth_last_refresh');
+    });
+  }
   await page.goto('/login');
   return page.evaluate(async (userEmail) => {
+    sessionStorage.clear();
+    localStorage.removeItem('sst_auth_last_refresh');
     const res = await fetch('/api/auth/google', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -366,19 +375,185 @@ test.describe('SST Study Platform Browser E2E', () => {
 
     await page.goto('/login');
     const stubBtn = page.getByTestId('stub-gis-btn');
-    if (await stubBtn.count()) {
-      await stubBtn.click();
-      await expect.poll(() => authRequestBody).not.toBeNull();
-      expect(authRequestBody?.id_token).toBe('stub-jwt-token');
-      expect(authRequestBody?.nonce).toBe(issuedNonce);
-    } else {
-      const nonceRes = await page.evaluate(async () => {
-        const r = await fetch('/api/auth/nonce');
-        return { ok: r.ok, body: await r.json() };
-      });
-      expect(nonceRes.ok).toBe(true);
-      expect(typeof nonceRes.body.nonce).toBe('string');
-      expect(nonceRes.body.nonce.length).toBeGreaterThan(16);
+    await expect(stubBtn).toBeVisible({ timeout: 15_000 });
+    await stubBtn.click();
+    await expect.poll(() => authRequestBody).not.toBeNull();
+    expect(authRequestBody?.id_token).toBe('stub-jwt-token');
+    expect(authRequestBody?.nonce).toBe(issuedNonce);
+    expect(typeof issuedNonce).toBe('string');
+    expect(issuedNonce.length).toBeGreaterThan(16);
+  });
+
+  test('10. Bookmarks persistence, Ctrl+K search navigation, and lecture pagination', async ({ page }) => {
+    await devLogin(page, `e2e.nav.${Date.now()}.25bcs110@sst.scaler.com`);
+    await page.goto('/term/term-5/cn/cn-t5-l01');
+    await expect(page.getByRole('heading', { level: 1 })).toBeVisible({ timeout: 15_000 });
+
+    const bookmarkBtn = page.getByRole('button', { name: /Bookmark Note/i });
+    await expect(bookmarkBtn).toBeVisible({ timeout: 10_000 });
+    const putPromise = page.waitForResponse(
+      (resp) => resp.url().includes('/api/bookmarks/cn-t5-l01') && resp.request().method() === 'PUT'
+    );
+    await bookmarkBtn.click();
+    expect((await putPromise).status()).toBe(201);
+    await expect(page.getByRole('button', { name: /Bookmarked/i })).toBeVisible();
+
+    await page.reload();
+    await expect(page.getByRole('button', { name: /Bookmarked/i })).toBeVisible({ timeout: 15_000 });
+
+    // Pagination Next navigates to sibling lecture
+    const pagination = page.getByRole('navigation', { name: 'Lecture pagination' });
+    await pagination.getByRole('button', { name: /Next/i }).click();
+    await expect(page).toHaveURL(/cn-t5-l02/, { timeout: 10_000 });
+
+    // Ctrl+K search modal navigates to Term 3 lecture
+    await page.keyboard.press('Control+k');
+    const searchDialog = page.getByRole('dialog', { name: 'Search study notes' });
+    await expect(searchDialog).toBeVisible({ timeout: 10_000 });
+    const searchInput = searchDialog.getByRole('textbox', { name: 'Search study notes, subjects, or tags' });
+    await searchInput.fill('Introduction to Computer Networks & Network Core');
+    await searchDialog.getByRole('option', { name: /Introduction to Computer Networks & Network Core/i }).click();
+    await expect(page).toHaveURL(/cn-lecture-01-introduction/, { timeout: 10_000 });
+  });
+
+  test('11. ReportModal -> Moderator resolve -> Audit History, and student staff-route redirect', async ({
+    page,
+    request,
+  }) => {
+    const studentEmail = `e2e.rep.${Date.now()}.26bcs111@sst.scaler.com`;
+    const authorRes = await request.post('/api/auth/google', {
+      data: { id_token: `mock:e2e.author.${Date.now()}.26bcs112@sst.scaler.com` },
+    });
+    const authorJson = await authorRes.json();
+    const commentText = `E2E report-modal target ${Date.now()}`;
+    const createdComment = await (
+      await request.post('/api/notes/cn-lecture-01-introduction/comments', {
+        headers: { 'x-csrf-token': authorJson.csrf_token },
+        data: { content: commentText },
+      })
+    ).json();
+
+    // Student signs in, gets redirected from /moderation and /studio, and reports comment via UI
+    await devLogin(page, studentEmail);
+    await page.goto('/moderation');
+    await expect(page).toHaveURL(/\/terms/, { timeout: 10_000 });
+    await page.goto('/studio');
+    await expect(page).toHaveURL(/\/terms/, { timeout: 10_000 });
+
+    await page.goto('/term/term-3/cn/cn-lecture-01-introduction');
+    await page.getByRole('button', { name: 'Load discussion' }).click();
+    const card = page.locator(`#comment-${createdComment.id}`);
+    await expect(card).toBeVisible({ timeout: 15_000 });
+    await card.getByRole('button', { name: 'Report comment' }).click();
+    const reportDialog = page.getByRole('dialog');
+    await expect(reportDialog).toBeVisible({ timeout: 5_000 });
+    const reportRespPromise = page.waitForResponse(
+      (resp) => resp.url().includes(`/api/comments/${createdComment.id}/report`) && resp.request().method() === 'POST'
+    );
+    await reportDialog.getByRole('button', { name: /Submit Report/i }).click();
+    expect((await reportRespPromise).status()).toBe(200);
+
+    // Moderator approves comment and checks Audit History tab
+    await devLogin(page, 'special-admin@example.invalid');
+    await page.goto('/moderation');
+    const skipBtn = page.getByRole('button', { name: /Skip for now/i });
+    if (await skipBtn.isVisible({ timeout: 1_500 }).catch(() => false)) {
+      await skipBtn.click();
     }
+    const queueCard = page
+      .locator('div.rounded-2xl')
+      .filter({ hasText: commentText })
+      .filter({ has: page.getByRole('button', { name: /Approve & Publish/i }) })
+      .last();
+    await expect(queueCard).toBeVisible({ timeout: 15_000 });
+    await queueCard.getByRole('button', { name: /Approve & Publish/i }).click();
+    await expect(queueCard).toBeHidden({ timeout: 10_000 });
+
+    await page.getByRole('tab', { name: /Audit History/i }).click();
+    await expect(page.getByText(/APPROVED/i).first()).toBeVisible({ timeout: 10_000 });
+  });
+
+  test('12. Account deletion via Settings modal invalidates session', async ({ page }) => {
+    const email = `e2e.del.${Date.now()}.26bcs113@sst.scaler.com`;
+    await devLogin(page, email);
+    await page.goto('/settings');
+    await expect(page.getByText(email)).toBeVisible({ timeout: 15_000 });
+
+    await page.getByRole('button', { name: 'Delete Account' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible({ timeout: 5_000 });
+    const delPromise = page.waitForResponse(
+      (resp) => resp.url().endsWith('/api/users/me') && resp.request().method() === 'DELETE'
+    );
+    await dialog.getByRole('button', { name: /Yes, Delete My Account/i }).click();
+    expect((await delPromise).status()).toBe(204);
+    await expect(page).toHaveURL(/\/login/, { timeout: 15_000 });
+
+    const meStatus = await page.evaluate(async () => (await fetch('/api/users/me')).status);
+    expect(meStatus).toBe(401);
+  });
+
+  test('13. Note Studio create, publish, live catalogue refresh, and delete', async ({ page }) => {
+    const uniqueNoteId = `e2e-studio-${Date.now()}`;
+    const uniqueTitle = `E2E Studio Lecture ${Date.now()}`;
+    await devLogin(page, 'special-admin@example.invalid');
+    await page.goto('/studio');
+    const skipBtn = page.getByRole('button', { name: /Skip for now/i });
+    if (await skipBtn.isVisible({ timeout: 1_500 }).catch(() => false)) {
+      await skipBtn.click();
+    }
+
+    await page.getByLabel('Note ID *').fill(uniqueNoteId);
+    await page.getByLabel('Topic Title *').fill(uniqueTitle);
+    await page.getByLabel('Summary / Abstract').fill('E2E Studio Summary');
+    const savePromise = page.waitForResponse(
+      (resp) => resp.url().includes(`/api/notes/${uniqueNoteId}`) && resp.request().method() === 'PUT'
+    );
+    await page.getByRole('button', { name: 'Publish', exact: true }).click();
+    expect((await savePromise).status()).toBe(200);
+
+    // Navigate to /courses without full page reload -> live cache invalidation shows new lecture
+    await page.getByRole('link', { name: 'Courses' }).first().click();
+    await expect(page).toHaveURL(/\/courses/, { timeout: 10_000 });
+    const coursesResp = await page.evaluate(async () => {
+      const r = await fetch('/api/notes');
+      return r.json();
+    });
+    expect(coursesResp.some((n: any) => n.note_id === uniqueNoteId)).toBe(true);
+
+    // Clean up via Studio delete modal
+    await page.goto(`/studio/${uniqueNoteId}`);
+    await page.getByRole('button', { name: 'Delete Note' }).click();
+    const delDialog = page.getByRole('dialog');
+    await expect(delDialog).toBeVisible({ timeout: 5_000 });
+    const delPromise = page.waitForResponse(
+      (resp) => resp.url().includes(`/api/notes/${uniqueNoteId}`) && resp.request().method() === 'DELETE'
+    );
+    await delDialog.getByRole('button', { name: 'Delete Note' }).click();
+    expect((await delPromise).status()).toBe(204);
+  });
+
+  test('14. Isolated HTML lecture loads in sandboxed iframe from content gateway', async ({
+    page,
+  }) => {
+    await devLogin(page, `e2e.html.${Date.now()}.26bcs114@sst.scaler.com`);
+    const contentSessionPromise = page.waitForResponse(
+      (resp) =>
+        resp.url().includes('/api/notes/e2e-isolated-html/content-session') &&
+        resp.request().method() === 'POST'
+    );
+    await page.goto('/term/term-1/cn/e2e-isolated-html');
+    expect((await contentSessionPromise).status()).toBe(200);
+
+    const iframe = page.locator('iframe[title="E2E Isolated HTML Lecture"]');
+    await expect(iframe).toBeVisible({ timeout: 15_000 });
+    expect(await iframe.getAttribute('sandbox')).toBe('allow-scripts');
+    const src = await iframe.getAttribute('src');
+    expect(src).toContain('127.0.0.1:8101/c/');
+
+    const frame = page.frameLocator('iframe[title="E2E Isolated HTML Lecture"]');
+    await expect(frame.getByText('Isolated content rendered.')).toBeVisible({ timeout: 15_000 });
+    await expect(iframe).toHaveCSS('height', '640px', { timeout: 10_000 });
+    await expect(page.getByRole('button', { name: 'Sandboxed HTML OK' })).toBeVisible({ timeout: 10_000 });
   });
 });

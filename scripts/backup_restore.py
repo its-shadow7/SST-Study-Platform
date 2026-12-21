@@ -4,11 +4,13 @@ from __future__ import annotations
 import argparse
 import base64
 from datetime import datetime, timezone
+import errno
 import hashlib
 import hmac
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import sys
 import tempfile
@@ -292,119 +294,165 @@ def backup_database(
 
     if output_dir.is_symlink():
         raise ValueError(f"Symlink rejected for backup output directory: {output_dir}")
-    output_dir.mkdir(parents=True, exist_ok=True)
+
+    target_dir = (
+        output_dir
+        if (output_dir.name and output_dir.name not in (".", ".."))
+        else output_dir.resolve()
+    )
+    if target_dir.exists() or target_dir.is_symlink():
+        raise FileExistsError(
+            f"Refusing to overwrite existing backup destination: {target_dir}. "
+            "Published backup directories are immutable; specify a new destination path."
+        )
+    parent_dir = target_dir.parent
+    parent_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = parent_dir / f".{target_dir.name}.tmp-{uuid.uuid4().hex}"
+    staging_dir.mkdir(mode=0o700)
     if os.name != "nt":
-        os.chmod(output_dir, 0o700)
+        os.chmod(staging_dir, 0o700)
 
     target_collections = list(DEFAULT_COLLECTIONS if collections is None else collections)
     if exclude_sessions:
         target_collections = [c for c in target_collections if c not in _SESSION_COLLECTIONS]
+    allow_unlisted = any(c not in _ALLOWED_COLLECTIONS for c in target_collections)
 
     files_manifest: Dict[str, dict] = {}
+    manifest: Dict[str, Any] = {}
 
-    if material is None:
-        for col_name in target_collections:
-            col = db[col_name]
-            docs = list(col.find({}))
-            out_file = output_dir / f"{col_name}.json"
-            raw_bytes = json_util.dumps(docs, indent=2).encode("utf-8")
-            _atomic_write_bytes(out_file, raw_bytes)
-            index_meta: List[str] = []
-            if hasattr(col, "index_information"):
-                try:
-                    index_meta = sorted(col.index_information().keys())
-                except Exception:
-                    index_meta = []
-            files_manifest[col_name] = {
-                "filename": out_file.name,
-                "count": len(docs),
-                "sha256": _sha256_bytes(raw_bytes),
-                "indexes": index_meta,
+    try:
+        if material is None:
+            for col_name in target_collections:
+                col = db[col_name]
+                docs = list(col.find({}))
+                out_file = staging_dir / f"{col_name}.json"
+                raw_bytes = json_util.dumps(docs, indent=2).encode("utf-8")
+                _atomic_write_bytes(out_file, raw_bytes)
+                index_meta: List[str] = []
+                if hasattr(col, "index_information"):
+                    try:
+                        index_meta = sorted(col.index_information().keys())
+                    except Exception:
+                        index_meta = []
+                files_manifest[col_name] = {
+                    "filename": out_file.name,
+                    "count": len(docs),
+                    "sha256": _sha256_bytes(raw_bytes),
+                    "indexes": index_meta,
+                }
+
+            manifest = {
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "format": FORMAT_PLAINTEXT_V1,
+                "source_db": getattr(db, "name", None),
+                "collections": files_manifest,
             }
+            _atomic_write_bytes(
+                staging_dir / "manifest.json",
+                json.dumps(manifest, indent=2).encode("utf-8"),
+            )
+        else:
+            mode, secret = material
+            backup_id = uuid.uuid4().hex
+            backup_salt = os.urandom(16)
+            kdf_meta: Dict[str, Any] = {"salt_b64": _b64url_encode(backup_salt)}
+            if mode == "passphrase":
+                kdf_salt = os.urandom(16)
+                kdf_meta = {
+                    "algorithm": "scrypt",
+                    "salt_b64": _b64url_encode(kdf_salt),
+                    "n": _SCRYPT_N,
+                    "r": _SCRYPT_R,
+                    "p": _SCRYPT_P,
+                    "hkdf_salt_b64": _b64url_encode(backup_salt),
+                }
+            else:
+                kdf_meta["algorithm"] = "raw_key_32b"
 
-        manifest = {
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "format": FORMAT_PLAINTEXT_V1,
-            "source_db": getattr(db, "name", None),
-            "collections": files_manifest,
-        }
-        _atomic_write_bytes(
-            output_dir / "manifest.json",
-            json.dumps(manifest, indent=2).encode("utf-8"),
-        )
-        return manifest
+            master_key = _derive_master_key(mode, secret, kdf_meta)
+            hmac_key = _hkdf_subkey(master_key, backup_salt, b"sst-backup-v2-manifest-hmac")
 
-    mode, secret = material
-    backup_id = uuid.uuid4().hex
-    backup_salt = os.urandom(16)
-    kdf_meta: Dict[str, Any] = {"salt_b64": _b64url_encode(backup_salt)}
-    if mode == "passphrase":
-        kdf_salt = os.urandom(16)
-        kdf_meta = {
-            "algorithm": "scrypt",
-            "salt_b64": _b64url_encode(kdf_salt),
-            "n": _SCRYPT_N,
-            "r": _SCRYPT_R,
-            "p": _SCRYPT_P,
-            "hkdf_salt_b64": _b64url_encode(backup_salt),
-        }
-    else:
-        kdf_meta["algorithm"] = "raw_key_32b"
+            for col_name in target_collections:
+                col = db[col_name]
+                docs = list(col.find({}))
+                plaintext_bytes = json_util.dumps(docs, indent=2).encode("utf-8")
+                plaintext_sha = _sha256_bytes(plaintext_bytes)
+                nonce = os.urandom(12)
+                aad = _collection_aad(
+                    backup_id=backup_id,
+                    col_name=col_name,
+                    count=len(docs),
+                    plaintext_sha256=plaintext_sha,
+                )
+                col_key = _hkdf_subkey(
+                    master_key,
+                    backup_salt,
+                    f"sst-backup-v2-col:{col_name}".encode("utf-8"),
+                )
+                ciphertext = AESGCM(col_key).encrypt(nonce, plaintext_bytes, aad)
+                envelope = _ENC_FILE_MAGIC + nonce + ciphertext
+                out_file = staging_dir / f"{col_name}.json.enc"
+                _atomic_write_bytes(out_file, envelope)
 
-    master_key = _derive_master_key(mode, secret, kdf_meta)
-    hmac_key = _hkdf_subkey(master_key, backup_salt, b"sst-backup-v2-manifest-hmac")
-
-    for col_name in target_collections:
-        col = db[col_name]
-        docs = list(col.find({}))
-        plaintext_bytes = json_util.dumps(docs, indent=2).encode("utf-8")
-        plaintext_sha = _sha256_bytes(plaintext_bytes)
-        nonce = os.urandom(12)
-        aad = _collection_aad(
-            backup_id=backup_id,
-            col_name=col_name,
-            count=len(docs),
-            plaintext_sha256=plaintext_sha,
-        )
-        col_key = _hkdf_subkey(
-            master_key,
-            backup_salt,
-            f"sst-backup-v2-col:{col_name}".encode("utf-8"),
-        )
-        ciphertext = AESGCM(col_key).encrypt(nonce, plaintext_bytes, aad)
-        envelope = _ENC_FILE_MAGIC + nonce + ciphertext
-        out_file = output_dir / f"{col_name}.json.enc"
-        _atomic_write_bytes(out_file, envelope)
-
-        index_meta = []
-        if hasattr(col, "index_information"):
-            try:
-                index_meta = sorted(col.index_information().keys())
-            except Exception:
                 index_meta = []
-        files_manifest[col_name] = {
-            "filename": out_file.name,
-            "count": len(docs),
-            "nonce_b64": _b64url_encode(nonce),
-            "plaintext_sha256": plaintext_sha,
-            "ciphertext_sha256": _sha256_bytes(envelope),
-            "indexes": index_meta,
-        }
+                if hasattr(col, "index_information"):
+                    try:
+                        index_meta = sorted(col.index_information().keys())
+                    except Exception:
+                        index_meta = []
+                files_manifest[col_name] = {
+                    "filename": out_file.name,
+                    "count": len(docs),
+                    "nonce_b64": _b64url_encode(nonce),
+                    "plaintext_sha256": plaintext_sha,
+                    "ciphertext_sha256": _sha256_bytes(envelope),
+                    "indexes": index_meta,
+                }
 
-    manifest_body: Dict[str, Any] = {
-        "backup_id": backup_id,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "format": FORMAT_ENCRYPTED_V2,
-        "source_db": getattr(db, "name", None),
-        "kdf": kdf_meta,
-        "collections": files_manifest,
-    }
-    manifest_hmac = _compute_manifest_hmac(manifest_body, hmac_key)
-    manifest = {**manifest_body, "manifest_hmac": manifest_hmac}
-    _atomic_write_bytes(
-        output_dir / "manifest.json",
-        json.dumps(manifest, indent=2).encode("utf-8"),
-    )
+            manifest_body: Dict[str, Any] = {
+                "backup_id": backup_id,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "format": FORMAT_ENCRYPTED_V2,
+                "source_db": getattr(db, "name", None),
+                "kdf": kdf_meta,
+                "collections": files_manifest,
+            }
+            manifest_hmac = _compute_manifest_hmac(manifest_body, hmac_key)
+            manifest = {**manifest_body, "manifest_hmac": manifest_hmac}
+            _atomic_write_bytes(
+                staging_dir / "manifest.json",
+                json.dumps(manifest, indent=2).encode("utf-8"),
+            )
+
+        # Cryptographically verify every exported collection and manifest before publishing.
+        _, verified_payloads = _verify_and_load_backup(
+            staging_dir,
+            encryption_key=encryption_key,
+            passphrase=passphrase,
+            key_file=key_file,
+            allow_unlisted_collections=allow_unlisted,
+        )
+        del verified_payloads
+
+        # Publish completed backup via a single same-filesystem rename into a non-existent path.
+        if target_dir.exists() or target_dir.is_symlink():
+            raise FileExistsError(
+                f"Refusing to overwrite existing backup destination: {target_dir}. "
+                "Published backup directories are immutable; specify a new destination path."
+            )
+        try:
+            os.rename(staging_dir, target_dir)
+        except OSError as exc:
+            if isinstance(exc, FileExistsError) or exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                raise FileExistsError(
+                    f"Refusing to overwrite existing backup destination: {target_dir}. "
+                    "Published backup directories are immutable; specify a new destination path."
+                ) from exc
+            raise
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
     return manifest
 
 
@@ -876,7 +924,15 @@ def restore_database(
 
             if ensure_indexes:
                 ensure_mongo_indexes(_StagingDbProxy(db, staged_names))
+        except Exception:
+            for stage_name in staged_names.values():
+                try:
+                    db.drop_collection(stage_name)
+                except Exception:
+                    pass
+            raise
 
+        try:
             for col_name, stage_name in staged_names.items():
                 db.client.admin.command(
                     "renameCollection",
@@ -887,15 +943,32 @@ def restore_database(
                 restored[col_name] = len(parsed_collections[col_name])
             used_staged_atomic = True
         except Exception as exc:
-            # Clean up staging collections; if atomic rename unsupported (e.g., restricted tier), fall back
-            for stage_name in staged_names.values():
-                try:
-                    db.drop_collection(stage_name)
-                except Exception:
-                    pass
-            if restored:
+            err_msg = str(exc).lower()
+            err_code = getattr(exc, "code", None)
+            is_rename_unsupported = (
+                err_code in (13, 59)
+                or (
+                    err_code == 8000
+                    and any(
+                        phrase in err_msg
+                        for phrase in (
+                            "renamecollection",
+                            "not allowed",
+                            "not authorized",
+                            "unauthorized",
+                            "not supported",
+                        )
+                    )
+                )
+                or any(
+                    phrase in err_msg
+                    for phrase in ("not authorized", "command not found", "renamecollection")
+                )
+            )
+            if restored or non_empty or not is_rename_unsupported:
                 raise RuntimeError(
-                    f"Partial staged restore failure after {list(restored.keys())}: {exc}"
+                    f"Staged restore failed (refusing unsafe fallback on live data; "
+                    f"swapped={list(restored.keys())}): {exc}"
                 ) from exc
             used_staged_atomic = False
         finally:
@@ -942,6 +1015,197 @@ def restore_database(
     }
 
 
+def prune_backups(
+    backups_root: Path,
+    *,
+    keep_days: int = 30,
+    min_keep: int = 7,
+    confirm: bool = False,
+    now_utc: Optional[datetime] = None,
+    encryption_key: Optional[str | bytes] = None,
+    passphrase: Optional[str] = None,
+    key_file: Optional[Path] = None,
+) -> dict:
+    """
+    Prunes cryptographically verified backup subdirectories older than `keep_days`,
+    while always retaining at least `min_keep` newest verified backups.
+    Performs full HMAC/AES-GCM/checksum verification in memory (no temp plaintext files).
+    Fails closed without deleting anything if encrypted backups exist and no key is available.
+    Corrupt, truncated, tampered, or interrupted directories are skipped and never counted
+    toward `min_keep` or deleted.
+    """
+    from datetime import timedelta
+
+    if keep_days < 1 or min_keep < 1:
+        raise ValueError("keep_days and min_keep must both be >= 1.")
+    if not backups_root.exists():
+        return {"dry_run": not confirm, "found": 0, "kept": [], "pruned": [], "skipped_invalid": []}
+
+    cutoff = (_as_utc(now_utc) or datetime.now(timezone.utc)) - timedelta(days=keep_days)
+    candidates: List[Tuple[Path, Path, dict]] = []
+    skipped_invalid: List[str] = []
+    has_encrypted_candidate = False
+
+    for child in backups_root.iterdir():
+        if child.is_symlink() or not child.is_dir() or child.name.startswith("."):
+            continue
+        manifest_path = child / "manifest.json"
+        if manifest_path.is_symlink():
+            skipped_invalid.append(child.name)
+            continue
+        if not manifest_path.is_file():
+            has_artifacts = any(
+                p.is_file() and (p.name.endswith(".json.enc") or p.name.endswith(".json"))
+                for p in child.iterdir()
+            )
+            if has_artifacts:
+                skipped_invalid.append(child.name)
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            skipped_invalid.append(child.name)
+            continue
+        if not isinstance(manifest, dict):
+            skipped_invalid.append(child.name)
+            continue
+        if manifest.get("format") == FORMAT_ENCRYPTED_V2:
+            has_encrypted_candidate = True
+        candidates.append((child, manifest_path, manifest))
+
+    if has_encrypted_candidate:
+        material = _resolve_encryption_material(encryption_key, passphrase, key_file)
+        if material is None:
+            raise ValueError(
+                "Encryption key or passphrase is required to verify encrypted backups "
+                "before pruning; refusing to prune."
+            )
+
+    entries: List[Tuple[datetime, Path]] = []
+    is_prod = _is_production_runtime()
+    for child, manifest_path, manifest in candidates:
+        if is_prod and manifest.get("format") != FORMAT_ENCRYPTED_V2:
+            skipped_invalid.append(child.name)
+            continue
+        try:
+            verified_manifest, parsed_collections = _verify_and_load_backup(
+                child,
+                encryption_key=encryption_key,
+                passphrase=passphrase,
+                key_file=key_file,
+            )
+            del parsed_collections
+        except (ValueError, FileNotFoundError, json.JSONDecodeError, OSError):
+            skipped_invalid.append(child.name)
+            continue
+        created = _as_utc(verified_manifest.get("created_at"))
+        if created is None:
+            created = datetime.fromtimestamp(manifest_path.stat().st_mtime, tz=timezone.utc)
+        entries.append((created, child))
+
+    entries.sort(key=lambda item: (item[0], item[1].name), reverse=True)
+    kept: List[str] = []
+    pruned: List[str] = []
+    for idx, (created, path) in enumerate(entries):
+        if idx < min_keep or created >= cutoff:
+            kept.append(path.name)
+            continue
+        pruned.append(path.name)
+        if confirm:
+            shutil.rmtree(path)
+
+    return {
+        "dry_run": not confirm,
+        "found": len(entries),
+        "kept": kept,
+        "pruned": pruned,
+        "skipped_invalid": sorted(skipped_invalid),
+    }
+
+
+def upload_backup_to_s3(
+    backup_dir: Path,
+    *,
+    prefix: Optional[str] = None,
+    storage=None,
+) -> dict:
+    """
+    Uploads an encrypted Format v2 backup bundle (`manifest.json` + `.json.enc` files)
+    to private S3/R2-compatible object storage using `S3CompatibleStorage`.
+    Strictly refuses plaintext (`bson_extended_json_v1`) backups.
+    """
+    manifest_path = backup_dir / "manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing manifest.json in {backup_dir}")
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
+    if manifest.get("format") != FORMAT_ENCRYPTED_V2:
+        raise ValueError("Refusing to upload unencrypted backup: only bson_extended_json_enc_v2 is allowed off-site.")
+
+    if storage is None:
+        from urllib.parse import urlparse
+        from api.storage.s3 import S3CompatibleStorage
+
+        endpoint = os.getenv("BACKUP_S3_ENDPOINT", "").strip()
+        bucket = os.getenv("BACKUP_S3_BUCKET", "").strip()
+        access_key = os.getenv("BACKUP_S3_ACCESS_KEY_ID", "").strip()
+        secret_key = os.getenv("BACKUP_S3_SECRET_ACCESS_KEY", "").strip()
+        region = os.getenv("BACKUP_S3_REGION", "auto").strip() or "auto"
+        if not endpoint or not bucket or not access_key or not secret_key:
+            raise ValueError(
+                "BACKUP_S3_ENDPOINT, BACKUP_S3_BUCKET, BACKUP_S3_ACCESS_KEY_ID, and "
+                "BACKUP_S3_SECRET_ACCESS_KEY are required for off-site backup upload."
+            )
+        parsed_ep = urlparse(endpoint)
+        if _is_production_runtime() and (parsed_ep.scheme != "https" or not parsed_ep.hostname):
+            raise ValueError("BACKUP_S3_ENDPOINT must be a valid https:// URL in production.")
+        storage = S3CompatibleStorage(
+            endpoint_url=endpoint,
+            bucket=bucket,
+            access_key_id=access_key,
+            secret_access_key=secret_key,
+            region=region,
+        )
+
+    backup_id = str(manifest.get("backup_id") or uuid.uuid4().hex)
+    created_tag = (
+        str(manifest.get("created_at") or datetime.now(timezone.utc).isoformat())
+        .replace(":", "-")
+        .replace("+", "_")
+    )
+    env_prefix = os.getenv("BACKUP_S3_PREFIX", "").strip().strip("/")
+    base_prefix = env_prefix or "db-backups"
+    target_prefix = (prefix or f"{base_prefix}/{created_tag}-{backup_id[:8]}").strip("/")
+    uploaded_keys: List[str] = []
+
+    try:
+        for col_name, entry in (manifest.get("collections") or {}).items():
+            filename = str(entry.get("filename") or "")
+            if not filename.endswith(".enc"):
+                raise ValueError(f"Refusing to upload non-encrypted collection file for {col_name}: {filename}")
+            target = _resolve_contained_backup_file(backup_dir, filename)
+            key = f"{target_prefix}/{filename}"
+            storage.put_object(key, target.read_bytes(), content_type="application/octet-stream")
+            uploaded_keys.append(key)
+
+        manifest_key = f"{target_prefix}/manifest.json"
+        storage.put_object(manifest_key, manifest_bytes, content_type="application/json")
+        uploaded_keys.append(manifest_key)
+    except Exception:
+        if hasattr(storage, "delete_object"):
+            for uploaded_key in reversed(uploaded_keys):
+                try:
+                    storage.delete_object(uploaded_key)
+                except Exception:
+                    pass
+        raise
+    return {
+        "prefix": target_prefix,
+        "uploaded_count": len(uploaded_keys),
+        "keys": uploaded_keys,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SST Study Platform Encrypted MongoDB Backup & Restore CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -959,10 +1223,22 @@ def main() -> int:
         action="store_true",
         help="Exclude sessions and refresh_token_history collections",
     )
+    p_backup.add_argument(
+        "--upload-s3",
+        action="store_true",
+        help="Upload encrypted v2 backup bundle to private BACKUP_S3_* storage after verification",
+    )
 
     p_verify = sub.add_parser("verify", help="Verify backup manifest, encryption, and counts")
     p_verify.add_argument("--dir", required=True, help="Backup directory")
     p_verify.add_argument("--key-file", type=Path, default=None, help="Path to 0o600 32-byte key file")
+
+    p_prune = sub.add_parser("prune", help="Prune old local backup directories while keeping minimum retention")
+    p_prune.add_argument("--dir", required=True, help="Parent directory containing timestamped backup dirs")
+    p_prune.add_argument("--keep-days", type=int, default=30, help="Delete backups older than N days (default: 30)")
+    p_prune.add_argument("--min-keep", type=int, default=7, help="Always retain at least N newest verified backups (default: 7)")
+    p_prune.add_argument("--key-file", type=Path, default=None, help="Path to 0o600 32-byte key file for verifying encrypted backups")
+    p_prune.add_argument("--confirm", action="store_true", help="Actually delete pruned directories (omit for dry-run)")
 
     p_restore = sub.add_parser("restore", help="Verify, decrypt, and restore collections")
     p_restore.add_argument("--dir", required=True, help="Backup directory")
@@ -997,6 +1273,17 @@ def main() -> int:
         print(json.dumps(result, indent=2))
         return 0
 
+    if args.command == "prune":
+        result = prune_backups(
+            Path(args.dir),
+            keep_days=args.keep_days,
+            min_keep=args.min_keep,
+            confirm=args.confirm,
+            key_file=args.key_file,
+        )
+        print(json.dumps(result, indent=2))
+        return 0
+
     from api.core.database import get_mongo_db
 
     db = get_mongo_db()
@@ -1004,23 +1291,26 @@ def main() -> int:
         raise RuntimeError("MONGODB_URI is not configured; cannot access MongoDB.")
 
     if args.command == "backup":
+        out_dir = Path(args.out)
         manifest = backup_database(
             db,
-            Path(args.out),
+            out_dir,
             key_file=args.key_file,
             allow_plaintext=args.allow_plaintext,
             exclude_sessions=args.exclude_sessions,
         )
-        print(
-            json.dumps(
-                {
-                    "status": "ok",
-                    "format": manifest["format"],
-                    "collections": manifest["collections"],
-                },
-                indent=2,
-            )
-        )
+        upload_summary = None
+        if args.upload_s3:
+            verify_backup(out_dir, key_file=args.key_file)
+            upload_summary = upload_backup_to_s3(out_dir)
+        output_payload: Dict[str, Any] = {
+            "status": "ok",
+            "format": manifest["format"],
+            "collections": manifest["collections"],
+        }
+        if upload_summary is not None:
+            output_payload["upload"] = upload_summary
+        print(json.dumps(output_payload, indent=2))
         return 0
 
     if args.command == "restore":

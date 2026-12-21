@@ -1,9 +1,10 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { NoteIndexItem } from '@/types/note';
 import { useBookmarks } from '@/context/BookmarkContext';
 import { useAuth } from '@/context/AuthContext';
 import { useCurriculumConfig } from '@/services/curriculumService';
+import { useDialogFocusTrap } from '@/shared/hooks/useDialogFocusTrap';
 import {
   ChevronDown,
   ChevronRight,
@@ -50,6 +51,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const maxAllowedTerm = isPrivileged ? totalTerms : (user?.max_allowed_term ?? totalTerms);
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedSubjects, setExpandedSubjects] = useState<Record<string, boolean>>({});
+  const mobileDrawerRef = useRef<HTMLDivElement | null>(null);
 
   // Auto-expand current active subject
   useEffect(() => {
@@ -58,17 +60,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   }, [activeSubjectCode]);
 
-  // Handle Escape key to close mobile drawer
-  useEffect(() => {
-    if (!isMobileOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onCloseMobile();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isMobileOpen, onCloseMobile]);
+  useDialogFocusTrap({
+    isOpen: isMobileOpen,
+    onClose: onCloseMobile,
+    containerRef: mobileDrawerRef,
+  });
 
   // Filter notes by current term and search input
   const termNotes = useMemo(() => {
@@ -124,6 +120,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </label>
           <div className="flex items-center gap-1">
             <button
+              type="button"
               onClick={onToggleZenMode}
               title={isZenMode ? 'Expand sidebar (Alt+Shift+F)' : 'Focus mode: collapse sidebar (Alt+Shift+F)'}
               aria-label={isZenMode ? 'Expand navigation sidebar (Alt+Shift+F)' : 'Focus mode: collapse sidebar (Alt+Shift+F)'}
@@ -133,6 +130,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </button>
             {isMobileOpen && (
               <button
+                type="button"
                 onClick={onCloseMobile}
                 aria-label="Close course navigation drawer"
                 className="p-1.5 rounded-md text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/5 transition-colors lg:hidden"
@@ -174,6 +172,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
+            aria-label="Filter notes in current term"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder={`Filter ${currentTerm} notes...`}
@@ -181,6 +180,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
           />
           {searchQuery && (
             <button
+              type="button"
+              aria-label="Clear note filter"
               onClick={() => setSearchQuery('')}
               className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 text-xs"
             >
@@ -207,6 +208,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <div key={code} className="mb-2">
                 {/* Subject Header Accordion Toggle */}
                 <button
+                  type="button"
+                  aria-expanded={isExpanded}
                   onClick={() => toggleSubject(code)}
                   className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md hover:bg-zinc-100 dark:hover:bg-white/[0.04] text-xs font-semibold uppercase tracking-wider text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 transition-colors"
                 >
@@ -233,6 +236,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
                       return (
                         <button
+                          type="button"
                           key={note.note_id}
                           onClick={() => handleSelectNote(note)}
                           className={`w-full group flex items-center justify-between text-left px-2.5 py-2 rounded-md text-xs transition-all ${isActive
@@ -297,7 +301,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             className="fixed inset-0 bg-black/80 backdrop-blur-sm transition-opacity"
           />
           {/* Drawer panel */}
-          <div className="fixed inset-y-0 left-0 w-80 max-w-[85vw] shadow-2xl z-50">
+          <div ref={mobileDrawerRef} className="fixed inset-y-0 left-0 w-80 max-w-[85vw] shadow-2xl z-50">
             {sidebarContent}
           </div>
         </div>

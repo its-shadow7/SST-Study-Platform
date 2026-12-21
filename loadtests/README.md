@@ -8,11 +8,13 @@ By default, `loadtests/load_test.py` calls `GET /api/health/ready` and **refuses
 
 ## Quick Run (No Extra Dependencies)
 
-Uses Python `asyncio` + `httpx` with a single shared pooled `AsyncClient` and separate warm-up (`--warmup`) and measurement (`--duration`) windows:
+Uses Python `asyncio` + `httpx` with a single shared pooled `AsyncClient`, separate warm-up (`--warmup`) and measurement (`--duration`) windows, and exits `1` if `errors_5xx_or_net > --max-5xx` (default `0`):
 
 ```bash
-python loadtests/load_test.py --base-url http://127.0.0.1:8019 --origin http://127.0.0.1:8019 --users 10 50 100 250 --write-users 10 --warmup 2 --duration 6
+python loadtests/load_test.py --base-url http://127.0.0.1:8019 --origin http://localhost:5173 --users 10 50 100 --write-users 10 --write-pacing-ms 150 --warmup 2 --duration 6
 ```
+
+For isolated staging targets (with `--allow-non-local`), pass `--smoke-secret "$SMOKE_CLIENT_SECRET"` or `--bearer-token "$TOKEN"` to run read-only benchmarks without `mock:` logins.
 
 ## Optional Locust Run
 

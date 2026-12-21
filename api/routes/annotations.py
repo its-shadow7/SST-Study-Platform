@@ -8,9 +8,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
 
 from api.core.config import settings
-from api.core.dependencies import get_current_student, require_note_access
+from api.core.dependencies import (
+    authenticate_and_require_note_access,
+    get_current_student,
+    require_note_access,
+)
 from api.core.rate_limiter import enforce_rate_limit
 from api.core.security import validate_csrf
+from api.core.timing import measure_sequential_db
 from api.repositories import RepositoryBundle, get_repositories
 from api.repositories.base import QuotaExceededError
 from api.schemas.annotation import (
@@ -92,25 +97,26 @@ async def list_user_annotations(
 @router.get("/api/notes/{note_id}/annotations", response_model=AnnotationListResponse)
 def list_lecture_annotations(
     note_id: str,
+    request: Request,
     limit: int = Query(100, ge=1, le=100),
     offset: int = Query(0, ge=0),
     cursor: Optional[str] = Query(None, max_length=512),
     include_total: Optional[bool] = Query(None),
-    user: dict = Depends(get_current_student),
     repos: RepositoryBundle = Depends(get_repositories),
 ):
     clean_id = note_id.lower().strip()
-    require_note_access(clean_id, user, repos, metadata_only=True)
+    user, _ = authenticate_and_require_note_access(request, clean_id, repos, metadata_only=True)
     try:
-        items, total, next_cursor, has_more = repos.annotations.list_for_user_cursor(
-            user_id=user["user_id"],
-            lecture_id=clean_id,
-            sort="oldest",
-            limit=limit,
-            offset=offset,
-            cursor=cursor,
-            include_total=include_total,
-        )
+        with measure_sequential_db("db_note"):
+            items, total, next_cursor, has_more = repos.annotations.list_for_user_cursor(
+                user_id=user["user_id"],
+                lecture_id=clean_id,
+                sort="oldest",
+                limit=limit,
+                offset=offset,
+                cursor=cursor,
+                include_total=include_total,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return AnnotationListResponse(

@@ -4,7 +4,7 @@ import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
 import { NotificationsDropdown } from './NotificationsDropdown';
 import { RoleBadge } from './RoleBadge';
-import { isSafeHttpsUrl } from '@/components/comments/CommentMedia';
+import { isSafeHttpsUrl } from '@/shared/lib/url';
 import {
   Search,
   Home,
@@ -147,6 +147,8 @@ export const Navbar: React.FC<NavbarProps> = ({
           {isReaderPage && (
             <div className="flex items-center p-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]">
               <button
+                type="button"
+                aria-pressed={activeTab === 'notes'}
                 onClick={() => handleSwitchTab('notes')}
                 title="View Lecture Notes"
                 className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-colors ${
@@ -159,6 +161,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <span>Notes</span>
               </button>
               <button
+                type="button"
+                aria-pressed={activeTab === 'quiz'}
                 onClick={() => handleSwitchTab('quiz')}
                 title="Practice Lecture Quiz"
                 className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-colors ${
@@ -245,6 +249,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         {/* Right: Theme Toggle / Notifications / Settings / Sign Out */}
         <div className="flex items-center gap-2">
           <button
+            type="button"
             onClick={toggleTheme}
             aria-label={`Switch to ${resolvedTheme === 'dark' ? 'light' : 'dark'} mode`}
             title={`Switch to ${resolvedTheme === 'dark' ? 'light' : 'dark'} mode`}
@@ -301,6 +306,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               </Link>
 
               <button
+                type="button"
                 onClick={() => logout()}
                 title="Sign Out"
                 aria-label="Sign out of account"

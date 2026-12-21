@@ -149,6 +149,7 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
             <button
               key={item.id}
               type="button"
+              aria-pressed={availability === item.id}
               onClick={() => setAvailability(item.id)}
               className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
                 availability === item.id
@@ -165,6 +166,7 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
           <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             type="text"
+            aria-label="Search terms, subjects, or lectures"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search terms, subjects, or lectures..."
@@ -250,13 +252,15 @@ export const TermsPage: React.FC<TermsPageProps> = ({ notes }) => {
 
                 if (isLocked) {
                   return (
-                    <Card
+                    <button
                       key={term.id}
+                      type="button"
+                      aria-disabled="true"
                       onClick={() => handleSelectTerm(term)}
-                      className="flex flex-col justify-between min-h-[175px] opacity-55 cursor-not-allowed"
+                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 flex flex-col justify-between min-h-[175px] text-left w-full opacity-55 cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg-canvas)]"
                     >
                       {cardBody}
-                    </Card>
+                    </button>
                   );
                 }
 

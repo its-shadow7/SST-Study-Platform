@@ -4,10 +4,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 from bson import ObjectId
 from pymongo import ReturnDocument
-from pymongo.errors import ConfigurationError, OperationFailure
 
+from api.core.config import settings
 from api.repositories.collections import Collections
-from api.repositories.mongo.common import _author_lookup_stages, _id_query
+from api.repositories.mongo.common import (
+    _author_lookup_stages,
+    _id_query,
+    is_transactions_unsupported_error,
+)
 from api.repositories.pagination import (
     decode_comment_cursor,
     decode_keyset_cursor,
@@ -92,30 +96,30 @@ class _MongoCommentsRepo:
                     },
                 }
             },
+            {"$unwind": "$items"},
+            {
+                "$replaceRoot": {
+                    "newRoot": {
+                        "$mergeObjects": [
+                            "$items",
+                            {"_parent_total_count": "$total_count"},
+                        ]
+                    }
+                }
+            },
+            {"$sort": {"created_at": 1, "_id": 1}},
+            *_author_lookup_stages(),
         ]
-        groups = list(self._col.aggregate(pipeline))
-        total_by_parent: Dict[str, int] = {str(g["_id"]): int(g.get("total_count", 0)) for g in groups}
+        reply_docs = list(self._col.aggregate(pipeline))
+        total_by_parent: Dict[str, int] = {}
         loaded_by_parent: Dict[str, int] = {}
-        item_ids: List[Any] = []
-        for g in groups:
-            pid = str(g["_id"])
-            items = g.get("items") or []
-            loaded_by_parent[pid] = len(items)
-            for item in items:
-                item_ids.append(item["_id"])
-
-        if not item_ids:
-            return [], total_by_parent, loaded_by_parent
-
-        reply_docs = list(
-            self._col.aggregate(
-                [
-                    {"$match": {"_id": {"$in": item_ids}}},
-                    {"$sort": {"created_at": 1, "_id": 1}},
-                    *_author_lookup_stages(),
-                ]
-            )
-        )
+        for doc in reply_docs:
+            pid = str(doc.get("parent_id") or "")
+            ptotal = doc.pop("_parent_total_count", None)
+            if pid:
+                if ptotal is not None:
+                    total_by_parent[pid] = int(ptotal)
+                loaded_by_parent[pid] = loaded_by_parent.get(pid, 0) + 1
         return reply_docs, total_by_parent, loaded_by_parent
 
     def _enrich_reply_counts(
@@ -124,26 +128,29 @@ class _MongoCommentsRepo:
         docs: List[dict],
         loaded_by_parent: Dict[str, int],
         extra_ids: Optional[List[str]] = None,
+        known_totals: Optional[Dict[str, int]] = None,
     ) -> None:
         """Annotates comments with direct `reply_count` and `has_more_replies` flags."""
-        check_ids = list({d["id"] for d in docs} | set(extra_ids or []))
-        if not check_ids:
-            return
-        counts_rows = list(
-            self._col.aggregate(
-                [
-                    {
-                        "$match": {
-                            "note_id": note_id,
-                            "parent_id": {"$in": check_ids},
-                            **self._visible_status_filter(),
-                        }
-                    },
-                    {"$group": {"_id": "$parent_id", "count": {"$sum": 1}}},
-                ]
+        counts_map: Dict[str, int] = dict(known_totals or {})
+        all_ids = list({d["id"] for d in docs} | set(extra_ids or []))
+        missing_ids = [cid for cid in all_ids if cid not in counts_map]
+        if missing_ids:
+            counts_rows = list(
+                self._col.aggregate(
+                    [
+                        {
+                            "$match": {
+                                "note_id": note_id,
+                                "parent_id": {"$in": missing_ids},
+                                **self._visible_status_filter(),
+                            }
+                        },
+                        {"$group": {"_id": "$parent_id", "count": {"$sum": 1}}},
+                    ]
+                )
             )
-        )
-        counts_map = {str(r["_id"]): int(r.get("count", 0)) for r in counts_rows}
+            for r in counts_rows:
+                counts_map[str(r["_id"])] = int(r.get("count", 0))
         for doc in docs:
             cid = doc["id"]
             total = counts_map.get(cid, 0)
@@ -265,7 +272,10 @@ class _MongoCommentsRepo:
                         if pid:
                             loaded_map[pid] = loaded_map.get(pid, 0) + 1
 
-        self._enrich_reply_counts(note_id, combined, loaded_map)
+        # Pre-seed 0 for roots and lvl1 parents that were queried (so empty reply sets skip extra aggregation)
+        known_totals: Dict[str, int] = {pid: 0 for pid in (*root_ids, *lvl1_ids)}
+        known_totals.update(total_map)
+        self._enrich_reply_counts(note_id, combined, loaded_map, known_totals=known_totals)
         return combined, next_cursor, has_more
 
     def list_replies_paginated(
@@ -453,23 +463,20 @@ class _MongoCommentsRepo:
             try:
                 with start_session() as mongo_session:
                     return mongo_session.with_transaction(_tx)
-            except (OperationFailure, ConfigurationError) as exc:
-                msg = str(exc).lower()
-                code = getattr(exc, "code", None)
-                if not (
-                    isinstance(exc, ConfigurationError)
-                    or code in (20, 263)
-                    or "transaction" in msg
-                    or "replica set" in msg
-                ):
-                    raise
-
-        # Non-transactional standalone fallback with post-delete orphan safety check
-        res = _tx(None)
-        if res == "deleted" and self._col.count_documents({"parent_id": comment_id, "status": {"$ne": "deleted"}}) > 0:
-            # Extremely narrow race: child arrived concurrently; restore tombstoned parent if needed
-            logger.warning("Concurrent child reply detected after standalone comment delete: %s", comment_id)
-        return res
+            except Exception as exc:
+                if is_transactions_unsupported_error(exc):
+                    raise RuntimeError(
+                        "MongoDB multi-document transactions are required for race-safe comment "
+                        "deletion. Configure MongoDB as a replica set (e.g., Atlas or single-node "
+                        "--replSet rs0)."
+                    ) from exc
+                raise
+        if settings.is_production:
+            raise RuntimeError(
+                "MongoDB multi-document transactions are required for race-safe comment "
+                "deletion in production."
+            )
+        return _tx(None)
 
     def report(
         self,
@@ -489,7 +496,7 @@ class _MongoCommentsRepo:
             {
                 **query,
                 "reported_by": {"$ne": user_id},
-                "status": {"$in": ["published", "reported"]},
+                **self._visible_status_filter(),
             },
             {
                 "$addToSet": {
@@ -581,14 +588,21 @@ class _MongoCommentsRepo:
             u_at = c_data.get("u")
             c_at = c_data.get("c")
             c_id = c_data.get("id")
-            if not isinstance(u_at, str) or not isinstance(c_at, str) or not isinstance(c_id, str) or not c_id:
+            if (u_at is not None and not isinstance(u_at, str)) or not isinstance(c_at, str) or not isinstance(c_id, str) or not c_id:
                 raise ValueError("Invalid moderation queue cursor.")
             raw_id = self._raw_cursor_id(c_id)
-            match_stage["$or"] = [
-                {"updated_at": {"$lt": u_at}},
-                {"updated_at": u_at, "created_at": {"$lt": c_at}},
-                {"updated_at": u_at, "created_at": c_at, "_id": {"$lt": raw_id}},
-            ]
+            if u_at is None:
+                match_stage["$or"] = [
+                    {"updated_at": None, "created_at": {"$lt": c_at}},
+                    {"updated_at": None, "created_at": c_at, "_id": {"$lt": raw_id}},
+                ]
+            else:
+                match_stage["$or"] = [
+                    {"updated_at": {"$lt": u_at}},
+                    {"updated_at": u_at, "created_at": {"$lt": c_at}},
+                    {"updated_at": u_at, "created_at": c_at, "_id": {"$lt": raw_id}},
+                    {"updated_at": None},
+                ]
 
         pipeline = [
             {"$match": match_stage},
@@ -603,7 +617,7 @@ class _MongoCommentsRepo:
             encode_keyset_cursor(
                 f"modq:{status or 'all'}",
                 {
-                    "u": str(page[-1].get("updated_at") or page[-1].get("created_at") or ""),
+                    "u": page[-1].get("updated_at") if page[-1].get("updated_at") is not None else None,
                     "c": str(page[-1].get("created_at") or ""),
                     "id": str(page[-1].get("id") or page[-1].get("_id") or ""),
                 },
@@ -616,7 +630,11 @@ class _MongoCommentsRepo:
     def resolve_moderation(self, comment_id: str, action: str) -> Optional[dict]:
         query = _id_query(comment_id)
         now_iso = datetime.now(timezone.utc).isoformat()
+        if action not in ("approve", "delete"):
+            raise ValueError(action)
+
         if action == "approve":
+            # Single-document atomic CAS update — safe without a multi-document transaction.
             cas_query = {**query, "status": {"$in": ["reported", "quarantined"]}}
             update = {
                 "$set": {
@@ -627,9 +645,23 @@ class _MongoCommentsRepo:
                     "updated_at": now_iso,
                 }
             }
-        elif action == "delete":
+            updated = self._col.find_one_and_update(
+                cas_query, update, return_document=ReturnDocument.AFTER
+            )
+            if updated is None:
+                if not self._col.find_one(query, {"_id": 1}):
+                    raise KeyError(comment_id)
+                return None
+            updated["id"] = str(updated["_id"])
+            return updated
+
+        def _tx_delete(session=None) -> Optional[dict]:
             has_children = (
-                self._col.count_documents({"parent_id": comment_id, "status": {"$ne": "deleted"}}) > 0
+                self._col.count_documents(
+                    {"parent_id": comment_id, "status": {"$ne": "deleted"}},
+                    session=session,
+                )
+                > 0
             )
             cas_query = {
                 **query,
@@ -659,18 +691,37 @@ class _MongoCommentsRepo:
                         "updated_at": now_iso,
                     }
                 }
-        else:
-            raise ValueError(action)
 
-        updated = self._col.find_one_and_update(
-            cas_query, update, return_document=ReturnDocument.AFTER
-        )
-        if updated is None:
-            if not self._col.find_one(query, {"_id": 1}):
-                raise KeyError(comment_id)
-            return None
-        updated["id"] = str(updated["_id"])
-        return updated
+            updated = self._col.find_one_and_update(
+                cas_query, update, return_document=ReturnDocument.AFTER, session=session
+            )
+            if updated is None:
+                if not self._col.find_one(query, {"_id": 1}, session=session):
+                    raise KeyError(comment_id)
+                return None
+            updated["id"] = str(updated["_id"])
+            return updated
+
+        client = getattr(self._db, "client", None)
+        start_session = getattr(client, "start_session", None)
+        if callable(start_session):
+            try:
+                with start_session() as mongo_session:
+                    return mongo_session.with_transaction(_tx_delete)
+            except Exception as exc:
+                if is_transactions_unsupported_error(exc):
+                    raise RuntimeError(
+                        "MongoDB multi-document transactions are required for atomic moderation "
+                        "deletion. Configure MongoDB as a replica set (e.g., Atlas or single-node "
+                        "--replSet rs0)."
+                    ) from exc
+                raise
+        if settings.is_production:
+            raise RuntimeError(
+                "MongoDB multi-document transactions are required for atomic moderation "
+                "deletion in production."
+            )
+        return _tx_delete(None)
 
     def add_audit_log(
         self,

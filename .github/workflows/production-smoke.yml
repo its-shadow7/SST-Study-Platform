@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       note_id:
-        description: "Lecture note_id to probe when SMOKE_BEARER_TOKEN is configured"
+        description: "Lecture note_id to probe when SMOKE_CLIENT_SECRET (preferred) or SMOKE_BEARER_TOKEN is configured"
         required: false
         default: "cn-t5-l02"
         type: string
@@ -18,11 +18,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: production-smoke
+  cancel-in-progress: false
+
 jobs:
   smoke-test:
     name: Read-Only Live Smoke Check
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || (github.event.deployment_status.state == 'success' && github.event.deployment.environment == 'Production')
+    if: github.event_name == 'workflow_dispatch' || (github.event.deployment_status.state == 'success' && (github.event.deployment.production_environment == true || (github.event.deployment.production_environment != false && (github.event.deployment.environment == 'Production' || startsWith(github.event.deployment.environment, 'Production ')))))
     environment: production
     timeout-minutes: 5
 
@@ -40,6 +44,6 @@ jobs:
           SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL || 'https://sst-study-platform.vercel.app' }}
           SMOKE_CLIENT_SECRET: ${{ secrets.SMOKE_CLIENT_SECRET }}
           SMOKE_BEARER_TOKEN: ${{ secrets.SMOKE_BEARER_TOKEN }}
-          SMOKE_NOTE_ID: ${{ inputs.note_id }}
+          SMOKE_NOTE_ID: ${{ inputs.note_id || 'cn-t5-l02' }}
           SMOKE_REQUIRE_AUTH: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.require_auth) || 'true' }}
         run: python scripts/smoke_prod.py

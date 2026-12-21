@@ -83,3 +83,17 @@ def test_cleanup_scratchpads_script_dry_run_and_confirm_drop():
     res_missing = cleanup_scratchpads(db_dry, confirm_drop=True)
     assert res_missing["action"] == "noop_missing"
     assert res_missing["document_count"] == 0
+
+
+def test_no_scratchpad_docs_or_svg_artifacts_remain():
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    assert not (repo_root / "docs" / "images" / "screen-discussions-scratchpad.png").exists()
+
+    svg_dir = repo_root / "docs" / "readme"
+    svg_files = sorted(svg_dir.glob("*.svg"))
+    assert svg_files, "Expected README SVG diagrams under docs/readme/"
+    for svg_path in svg_files:
+        text = svg_path.read_text(encoding="utf-8")
+        assert "scratchpad" not in text.lower(), f"Stale scratchpad reference in {svg_path.name}"

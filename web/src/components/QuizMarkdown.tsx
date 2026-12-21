@@ -3,6 +3,8 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
+import 'katex/dist/katex.min.css';
+import { isSafeMarkdownHref } from '@/shared/lib/url';
 
 interface QuizMarkdownProps {
   content?: string | null;
@@ -103,14 +105,20 @@ export const QuizMarkdown: React.FC<QuizMarkdownProps> = ({
               {children}
             </code>
           ),
-          a: ({ ...props }) => (
-            <a
-              {...props}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-blue-700 dark:text-blue-400 hover:underline underline-offset-2"
-            />
-          ),
+          a: ({ href, children, ...props }) =>
+            isSafeMarkdownHref(href) ? (
+              <a
+                {...props}
+                href={href?.trim()}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-blue-700 dark:text-blue-400 hover:underline underline-offset-2"
+              >
+                {children}
+              </a>
+            ) : (
+              <span className="text-zinc-500 dark:text-zinc-400">{children}</span>
+            ),
         }}
       >
         {sanitized}

@@ -389,7 +389,10 @@ def test_storage_and_gateway_hardening_regressions(tmp_path, monkeypatch):
     csp = head_res.headers["content-security-policy"]
     assert "https://content-canon.example.dev/c/" in csp
     assert "evil-attacker-host.invalid" not in csp
-    assert "frame-ancestors https://app-canon.example.dev;" in csp
+    assert "frame-ancestors https://app-canon.example.dev" in csp
+    assert "base-uri 'none'" in csp
+    assert "frame-src 'none'" in csp
+    assert "sandbox allow-scripts" in csp
     cc = head_res.headers["cache-control"]
     assert cc.startswith("private, max-age=")
     assert int(cc.split("max-age=")[1]) <= 40

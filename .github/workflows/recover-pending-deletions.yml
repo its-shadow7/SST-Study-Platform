@@ -10,6 +10,11 @@ on:
         required: true
         default: false
         type: boolean
+      confirm_phrase:
+        description: "Type RECOVER to confirm destructive execution when confirm=true"
+        required: false
+        default: ""
+        type: string
       limit:
         description: "Maximum pending accounts to inspect/recover (1-500)"
         required: false
@@ -34,12 +39,30 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Validate required secrets
+      - name: Validate required secrets and dispatch inputs
         env:
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          INPUT_EVENT: ${{ github.event_name }}
+          INPUT_CONFIRM: ${{ inputs.confirm }}
+          INPUT_CONFIRM_PHRASE: ${{ inputs.confirm_phrase }}
+          INPUT_LIMIT: ${{ inputs.limit }}
         run: |
           if [ -z "$MONGODB_URI" ]; then
-            echo "::error::MONGODB_URI secret is required in the production environment."
+            echo "::error::MONGODB_URI secret is missing in GitHub Settings -> Environments -> production. Configure MONGODB_URI (and optionally MONGODB_DB_NAME, UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN) before re-running."
+            exit 1
+          fi
+          if [ -z "$UPSTASH_REDIS_REST_URL" ] || [ -z "$UPSTASH_REDIS_REST_TOKEN" ]; then
+            echo "::warning::UPSTASH_REDIS_REST_URL/UPSTASH_REDIS_REST_TOKEN are not set in the production environment; MongoDB cleanup will proceed, but any residual Upstash CSRF tokens for recovered accounts cannot be revoked automatically."
+          fi
+          LIMIT="${INPUT_LIMIT:-50}"
+          if ! [[ "$LIMIT" =~ ^[1-9][0-9]*$ ]] || [ "$LIMIT" -lt 1 ] || [ "$LIMIT" -gt 500 ]; then
+            echo "::error::Invalid limit input '$LIMIT': must be an integer between 1 and 500."
+            exit 1
+          fi
+          if [ "$INPUT_EVENT" = "workflow_dispatch" ] && [ "$INPUT_CONFIRM" = "true" ] && [ "$INPUT_CONFIRM_PHRASE" != "RECOVER" ]; then
+            echo "::error::Manual destructive execution (confirm=true) requires confirm_phrase='RECOVER'."
             exit 1
           fi
 
@@ -59,16 +82,14 @@ jobs:
         env:
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
           MONGODB_DB_NAME: ${{ secrets.MONGODB_DB_NAME || 'sst_study' }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
           ENVIRONMENT: production
           INPUT_EVENT: ${{ github.event_name }}
           INPUT_CONFIRM: ${{ inputs.confirm }}
           INPUT_LIMIT: ${{ inputs.limit }}
         run: |
           LIMIT="${INPUT_LIMIT:-50}"
-          if ! [[ "$LIMIT" =~ ^[1-9][0-9]*$ ]]; then
-            echo "Invalid limit input: must be a positive integer" >&2
-            exit 1
-          fi
           ARGS=(--limit "$LIMIT")
           if [ "$INPUT_EVENT" = "schedule" ] || [ "$INPUT_CONFIRM" = "true" ]; then
             ARGS+=(--confirm)

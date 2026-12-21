@@ -7,6 +7,14 @@ const CACHE_TTL_MS = 60 * 1000; // 1 minute
 
 let activeCacheScope: string | null = null;
 let cacheGeneration = 0;
+const invalidationListeners = new Set<() => void>();
+
+export function subscribeNotesCacheInvalidation(listener: () => void): () => void {
+  invalidationListeners.add(listener);
+  return () => {
+    invalidationListeners.delete(listener);
+  };
+}
 
 export function buildAuthCacheScope(
   user: Pick<User, 'user_id' | 'role' | 'max_allowed_term' | 'is_special'> | null | undefined
@@ -27,6 +35,13 @@ export function setNotesCacheScope(scope: string | null): void {
 export function clearNotesCache(): void {
   cacheGeneration += 1;
   cache.clear();
+  invalidationListeners.forEach((listener) => {
+    try {
+      listener();
+    } catch {
+      // Isolate listener errors
+    }
+  });
 }
 
 /**

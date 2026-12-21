@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { Search, X, BookOpen, CornerDownLeft } from 'lucide-react';
 import { NoteIndexItem } from '@/types/note';
 import { useAuth } from '@/context/AuthContext';
+import { useCurriculumConfig } from '@/services/curriculumService';
 import { useDialogFocusTrap } from '@/shared/hooks/useDialogFocusTrap';
 
 interface SearchModalProps {
@@ -18,12 +19,14 @@ export const SearchModal: React.FC<SearchModalProps> = ({
 }) => {
   const navigate = useNavigate();
   const { user } = useAuth();
+  const { total_terms: totalTerms } = useCurriculumConfig();
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
 
-  const maxAllowedTerm = user?.max_allowed_term ?? 16;
+  const isPrivileged = user?.role === 'admin' || user?.role === 'moderator' || user?.is_special;
+  const maxAllowedTerm = isPrivileged ? totalTerms : (user?.max_allowed_term ?? totalTerms);
 
   useEffect(() => {
     if (!isOpen) return;

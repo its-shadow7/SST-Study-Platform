@@ -764,3 +764,856 @@ def test_full_app_asgi_disconnect_request_id_and_smoke_profile_parity(monkeypatc
         ).status_code
         == 403
     )
+
+
+def test_disabled_account_blocked_on_login_and_role_profile_validation_guards(monkeypatch):
+    """Regression coverage for disabled account reactivation, note_id validation, active_term cap, and live special role."""
+    from unittest.mock import MagicMock
+    from api.core.config import Settings
+    from api.repositories.mongo.users import _MongoUsersRepo
+
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "")
+    monkeypatch.setattr(settings, "ALLOW_DEV_MOCK_LOGIN", True)
+    monkeypatch.setattr(settings, "SPECIAL_EMAILS", "live-admin@example.invalid")
+    client = TestClient(app)
+
+    # 1. Disabled account cannot reactivate via POST /api/auth/google (403)
+    stu_email = "disabled.25bcs701@sst.scaler.com"
+    login_ok = client.post("/api/auth/google", json={"id_token": f"mock:{stu_email}"})
+    assert login_ok.status_code == 200
+    uid = login_ok.json()["user"]["user_id"]
+    csrf = login_ok.json()["csrf_token"]
+    in_memory_store.users[uid]["status"] = "disabled"
+
+    login_blocked = TestClient(app).post("/api/auth/google", json={"id_token": f"mock:{stu_email}"})
+    assert login_blocked.status_code == 403
+    assert in_memory_store.users[uid]["status"] == "disabled"
+
+    # Re-enable briefly to verify active_term cap on PATCH /api/users/me
+    in_memory_store.users[uid]["status"] = "active"
+    max_term = login_ok.json()["user"]["max_allowed_term"]
+    assert max_term < settings.TOTAL_TERMS
+    term_bad = client.patch(
+        "/api/users/me",
+        json={"active_term": settings.TOTAL_TERMS},
+        headers={"x-csrf-token": csrf},
+    )
+    assert term_bad.status_code == 400
+
+    # 2. Sec-Fetch-Site: cross-site blocked on POST /api/auth/google
+    cs_login = TestClient(app).post(
+        "/api/auth/google",
+        json={"id_token": "mock:cs.25bcs702@sst.scaler.com"},
+        headers={"Sec-Fetch-Site": "cross-site"},
+    )
+    assert cs_login.status_code == 403
+
+    # 3. PUT /api/notes/bad.id returns 422 without persisting corrupt note
+    adm_client = TestClient(app)
+    adm_res = adm_client.post("/api/auth/google", json={"id_token": "mock:special-admin@example.invalid"})
+    if adm_res.status_code == 403:
+        monkeypatch.setattr(settings, "SPECIAL_EMAILS", "special-admin@example.invalid")
+        adm_res = adm_client.post("/api/auth/google", json={"id_token": "mock:special-admin@example.invalid"})
+    assert adm_res.status_code == 200
+    adm_csrf = adm_res.json()["csrf_token"]
+    bad_put = adm_client.put(
+        "/api/notes/bad.id_here",
+        json={
+            "note_id": "valid-body-id",
+            "term": "Term 1",
+            "subject_code": "CS",
+            "topic_title": "Bad Path ID",
+            "summary": "Should reject",
+        },
+        headers={"x-csrf-token": adm_csrf},
+    )
+    assert bad_put.status_code == 422
+    assert in_memory_store.get_note("bad.id_here") is None
+
+    # 4. Removing email from SPECIAL_EMAILS drops admin badge even if stale is_special=True remains in DB
+    adm_uid = adm_res.json()["user"]["user_id"]
+    adm_uname = adm_res.json()["user"]["username"]
+    in_memory_store.users[adm_uid]["role"] = "student"
+    in_memory_store.users[adm_uid]["is_special"] = True
+    monkeypatch.setattr(settings, "SPECIAL_EMAILS", "")
+    prof_after = client.get(f"/api/users/{adm_uname}/profile")
+    assert prof_after.status_code == 200
+    assert prof_after.json()["role"] == "student"
+
+    # 5. Mongo upsert_on_login persists role="admin" on insert for special emails and blocks disabled users
+    fake_col = MagicMock()
+    fake_col.find_one.side_effect = [
+        None,  # lookup by google_sub_id
+        None,  # _unique_username availability check
+        {"_id": "u_adm", "google_sub_id": "s_adm", "email": "a@x.com", "role": "admin", "status": "active"},
+    ]
+    fake_db = MagicMock()
+    fake_db.__getitem__.return_value = fake_col
+    m_repo = _MongoUsersRepo(fake_db)
+    inserted = m_repo.upsert_on_login("s_adm", "a@x.com", "Admin", None, {}, is_special=True)
+    assert inserted["role"] == "admin"
+    assert fake_col.update_one.call_args[0][1]["$setOnInsert"]["role"] == "admin"
+
+    fake_col.find_one.side_effect = [{"_id": "u_dis", "status": "disabled"}]
+    with pytest.raises(PermissionError):
+        m_repo.upsert_on_login("s_dis", "d@x.com", "Dis", None, {}, is_special=False)
+
+    # 6. Production config rejects path in APP_ORIGIN, equal normalized :443 origins, and weak smoke/timing secrets
+    bad_cfg = Settings(
+        ENVIRONMENT="production",
+        APP_ORIGIN="https://app.example/login",
+        CONTENT_ORIGIN="https://app.example:443",
+        SMOKE_CLIENT_SECRET="short",
+        SERVER_TIMING_DEBUG_TOKEN="tiny",
+        UPSTASH_REDIS_REST_URL="http://insecure.upstash.io",
+        UPSTASH_REDIS_REST_TOKEN="tok",
+        OPENAI_MODERATION_ENABLED=True,
+        OPENAI_API_KEY="",
+    )
+    errs = " | ".join(bad_cfg.validate_production_invariants())
+    assert "APP_ORIGIN" in errs
+    assert "UPSTASH_REDIS_REST_URL" in errs
+    assert "OPENAI_API_KEY" in errs
+    assert "SMOKE_CLIENT_SECRET" in errs
+    assert "SERVER_TIMING_DEBUG_TOKEN" in errs
+
+
+def test_transaction_fallback_strict_csrf_epoch_and_sentry_invariant(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import MagicMock
+    from fastapi import HTTPException
+    from pymongo.errors import ConfigurationError, OperationFailure
+    from starlette.requests import Request
+    from api.core import security
+    from api.core.config import Settings
+    from api.repositories.mongo.annotations import _MongoAnnotationsRepo
+    from api.repositories.mongo.common import is_transactions_unsupported_error
+    from api.repositories.mongo.community import _MongoCommentsRepo
+    from api.repositories.mongo.users import _MongoUsersRepo
+
+    # 1. is_transactions_unsupported_error accepts ONLY explicit unsupported errors
+    assert is_transactions_unsupported_error(
+        ConfigurationError("Sessions are not supported by this MongoDB deployment")
+    ) is True
+    assert is_transactions_unsupported_error(
+        OperationFailure("Transaction numbers are only allowed on a replica set member or mongos", code=20)
+    ) is True
+    assert is_transactions_unsupported_error(ConfigurationError("no sessions")) is False
+    assert is_transactions_unsupported_error(
+        OperationFailure("Transaction 42 aborted (WriteConflict)", code=112)
+    ) is False
+    assert is_transactions_unsupported_error(
+        OperationFailure("TransactionExceededLifetimeLimitSeconds", code=290)
+    ) is False
+    assert is_transactions_unsupported_error(OperationFailure("generic atlas error", code=263)) is False
+
+    # All multi-document / check-then-write paths fail closed on standalone code=20
+    # AND re-raise WriteConflict / TransactionExceededLifetimeLimitSeconds unmodified.
+    standalone_err = OperationFailure(
+        "Transaction numbers are only allowed on a replica set member or mongos", code=20
+    )
+    sess_cm = MagicMock()
+    sess_cm.__enter__.return_value.with_transaction.side_effect = standalone_err
+    standalone_db = MagicMock()
+    standalone_db.client.start_session.return_value = sess_cm
+    standalone_col = MagicMock()
+    standalone_db.__getitem__.return_value = standalone_col
+
+    with pytest.raises(RuntimeError, match="replica set"):
+        _MongoUsersRepo(standalone_db).consume_refresh_session(
+            "h0", "h1", datetime.now(timezone.utc) + timedelta(days=1)
+        )
+    with pytest.raises(RuntimeError, match="replica set"):
+        _MongoCommentsRepo(standalone_db).delete("c1", "u1")
+    with pytest.raises(RuntimeError, match="replica set"):
+        _MongoCommentsRepo(standalone_db).resolve_moderation("c1", "delete")
+    with pytest.raises(RuntimeError, match="replica set"):
+        _MongoAnnotationsRepo(standalone_db)._run_in_transaction(lambda _s: None)
+    standalone_col.find_one_and_update.assert_not_called()
+    standalone_col.delete_one.assert_not_called()
+
+    # resolve_moderation("approve") is single-doc atomic CAS and never starts a session
+    approve_col = MagicMock()
+    approve_col.find_one_and_update.return_value = {"_id": "c1", "status": "published"}
+    approve_db = MagicMock()
+    approve_db.__getitem__.return_value = approve_col
+    approved = _MongoCommentsRepo(approve_db).resolve_moderation("c1", "approve")
+    assert approved is not None and approved["status"] == "published"
+    approve_db.client.start_session.assert_not_called()
+
+    # Re-raises WriteConflict / expiration instead of swallowing or falling back
+    for bad_exc in (
+        OperationFailure("Transaction 42 aborted (WriteConflict)", code=112),
+        OperationFailure("TransactionExceededLifetimeLimitSeconds", code=290),
+    ):
+        err_cm = MagicMock()
+        err_cm.__enter__.return_value.with_transaction.side_effect = bad_exc
+        fake_db = MagicMock()
+        fake_db.client.start_session.return_value = err_cm
+
+        with pytest.raises(OperationFailure):
+            _MongoCommentsRepo(fake_db).resolve_moderation("c1", "delete")
+        with pytest.raises(OperationFailure):
+            _MongoCommentsRepo(fake_db).delete("c1", "u1")
+        with pytest.raises(OperationFailure):
+            _MongoUsersRepo(fake_db).consume_refresh_session(
+                "h0", "h1", datetime.now(timezone.utc) + timedelta(days=1)
+            )
+
+    # 2. Upstash CSRF epoch encoding avoids collision on subs ending in `:<digits>`
+    redis_kv = {}
+
+    def _fake_upstash(cmd):
+        op = cmd[0]
+        if op == "GET":
+            return redis_kv.get(cmd[1])
+        if op == "SET":
+            redis_kv[cmd[1]] = cmd[2]
+            return "OK"
+        if op == "INCR":
+            val = int(redis_kv.get(cmd[1], "0")) + 1
+            redis_kv[cmd[1]] = str(val)
+            return val
+        if op == "EXPIRE":
+            return 1
+        return None
+
+    monkeypatch.setattr(security, "_resolve_csrf_backend", lambda: "upstash")
+    monkeypatch.setattr(security, "is_upstash_configured", lambda: True)
+    monkeypatch.setattr(security, "_get_csrf_mongo_db", lambda: None)
+    monkeypatch.setattr(security, "_csrf_upstash_cmd", _fake_upstash)
+
+    colon_sub = "dev:12345"
+    other_sub = "other_user"
+    tok_old = security.generate_csrf_token(colon_sub)
+    tok_other = security.generate_csrf_token(other_sub)
+    assert redis_kv[f"csrf:{tok_old}"] == "dev:12345"
+
+    def _csrf_req(tok: str) -> Request:
+        return Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/bookmarks/n1",
+                "headers": [(b"x-csrf-token", tok.encode("ascii"))],
+            }
+        )
+
+    security.validate_csrf(_csrf_req(tok_old), expected_sub=colon_sub)
+    security.revoke_all_csrf_tokens_for_sub(colon_sub)
+    with pytest.raises(HTTPException) as rev_exc:
+        security.validate_csrf(_csrf_req(tok_old), expected_sub=colon_sub)
+    assert rev_exc.value.status_code == 403
+    # Unrelated user unaffected
+    security.validate_csrf(_csrf_req(tok_other), expected_sub=other_sub)
+    # Newly minted token after epoch bump uses e1|dev:12345 and passes
+    tok_new = security.generate_csrf_token(colon_sub)
+    assert redis_kv[f"csrf:{tok_new}"] == "e1|dev:12345"
+    security.validate_csrf(_csrf_req(tok_new), expected_sub=colon_sub)
+
+    # 3. Production fails closed if SENTRY_DSN is set without sentry-sdk installed
+    sentry_cfg = Settings(
+        ENVIRONMENT="production",
+        SENTRY_DSN="https://public@example.ingest.sentry.io/1",
+    )
+    sentry_errs = " | ".join(sentry_cfg.validate_production_invariants())
+    assert "sentry-sdk" in sentry_errs
+    no_sentry_cfg = Settings(ENVIRONMENT="production", SENTRY_DSN="")
+    assert "SENTRY_DSN" not in " | ".join(no_sentry_cfg.validate_production_invariants())
+
+
+def _make_labeled_op_failure(message: str, code: int, label: str):
+    from pymongo.errors import OperationFailure
+
+    return OperationFailure(
+        message,
+        code=code,
+        details={"errmsg": message, "code": code, "errorLabels": [label]},
+    )
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        # Genuine unsupported standalone / deployment errors
+        (
+            __import__("pymongo.errors", fromlist=["OperationFailure"]).OperationFailure(
+                "Transaction numbers are only allowed on a replica set member or mongos", code=20
+            ),
+            True,
+        ),
+        (
+            __import__("pymongo.errors", fromlist=["OperationFailure"]).OperationFailure(
+                "Transactions are not supported on this storage engine", code=20
+            ),
+            True,
+        ),
+        (
+            __import__("pymongo.errors", fromlist=["ConfigurationError"]).ConfigurationError(
+                "Sessions are not supported by this MongoDB deployment"
+            ),
+            True,
+        ),
+        (
+            __import__("pymongo.errors", fromlist=["ConfigurationError"]).ConfigurationError(
+                "Transactions are not supported by this deployment"
+            ),
+            True,
+        ),
+        # Generic ConfigurationError must NEVER be classified as unsupported transactions
+        (
+            __import__("pymongo.errors", fromlist=["ConfigurationError"]).ConfigurationError(
+                "Invalid connection option"
+            ),
+            False,
+        ),
+        (
+            __import__("pymongo.errors", fromlist=["ConfigurationError"]).ConfigurationError(
+                "Passwords are not supported by MONGODB-X509"
+            ),
+            False,
+        ),
+        (
+            __import__("pymongo.errors", fromlist=["ConfigurationError"]).ConfigurationError(
+                "no sessions"
+            ),
+            False,
+        ),
+        # Unrelated code-20 IllegalOperation errors must NEVER match
+        (
+            __import__("pymongo.errors", fromlist=["OperationFailure"]).OperationFailure(
+                "Cannot create collection in admin", code=20
+            ),
+            False,
+        ),
+        (
+            __import__("pymongo.errors", fromlist=["OperationFailure"]).OperationFailure(
+                "IllegalOperation: invalid cursor", code=20
+            ),
+            False,
+        ),
+        # Error labels override even code-20 matches
+        (
+            _make_labeled_op_failure(
+                "Transaction numbers are only allowed on a replica set member",
+                20,
+                "TransientTransactionError",
+            ),
+            False,
+        ),
+        (
+            _make_labeled_op_failure(
+                "Transaction numbers are only allowed on a replica set member",
+                20,
+                "UnknownTransactionCommitResult",
+            ),
+            False,
+        ),
+        # WriteConflict (112) and transaction expiration (290)
+        (
+            __import__("pymongo.errors", fromlist=["OperationFailure"]).OperationFailure(
+                "WriteConflict", code=112
+            ),
+            False,
+        ),
+        (
+            _make_labeled_op_failure("WriteConflict", 112, "TransientTransactionError"),
+            False,
+        ),
+        (
+            __import__("pymongo.errors", fromlist=["OperationFailure"]).OperationFailure(
+                "TransactionExceededLifetimeLimitSeconds", code=290
+            ),
+            False,
+        ),
+        # Network and server-selection failures
+        (
+            __import__("pymongo.errors", fromlist=["AutoReconnect"]).AutoReconnect("connection reset"),
+            False,
+        ),
+        (
+            __import__("pymongo.errors", fromlist=["ServerSelectionTimeoutError"]).ServerSelectionTimeoutError(
+                "timed out"
+            ),
+            False,
+        ),
+        (
+            __import__("pymongo.errors", fromlist=["NetworkTimeout"]).NetworkTimeout("socket timeout"),
+            False,
+        ),
+        # DuplicateKeyError (WriteError subclass)
+        (
+            __import__("pymongo.errors", fromlist=["DuplicateKeyError"]).DuplicateKeyError(
+                "E11000 duplicate key error", code=11000
+            ),
+            False,
+        ),
+        # Ambiguous / auth / unrelated code-263 / unknown exceptions
+        (
+            __import__("pymongo.errors", fromlist=["OperationFailure"]).OperationFailure(
+                "OperationNotSupportedInTransaction", code=263
+            ),
+            False,
+        ),
+        (
+            __import__("pymongo.errors", fromlist=["OperationFailure"]).OperationFailure(
+                "Unauthorized", code=13
+            ),
+            False,
+        ),
+        (RuntimeError("boom"), False),
+        (ValueError("bad input"), False),
+    ],
+)
+def test_is_transactions_unsupported_error_matrix(exc, expected):
+    from unittest.mock import MagicMock
+    from api.repositories.mongo.common import is_transactions_unsupported_error
+    from scripts.sync_annotation_quotas import sync_annotation_quotas
+
+    assert is_transactions_unsupported_error(exc) is expected
+
+    # Verify sync_annotation_quotas raises RuntimeError ONLY when expected is True
+    sess_cm = MagicMock()
+    sess_cm.__enter__.return_value.with_transaction.side_effect = exc
+    fake_db = MagicMock()
+    fake_db.client.start_session.return_value = sess_cm
+    annotations_col = MagicMock()
+    annotations_col.aggregate.side_effect = [
+        [{"_id": "u1", "count": 1}],
+        [],
+    ]
+    collections_col = MagicMock()
+    collections_col.aggregate.return_value = []
+    quotas_col = MagicMock()
+    quotas_col.find.return_value = []
+
+    def _col(name):
+        if name == "annotations":
+            return annotations_col
+        if name == "annotation_collections":
+            return collections_col
+        return quotas_col
+
+    fake_db.__getitem__.side_effect = _col
+
+    if expected:
+        with pytest.raises(RuntimeError, match="replica set"):
+            sync_annotation_quotas(fake_db, confirm=True)
+    else:
+        with pytest.raises(exc.__class__):
+            sync_annotation_quotas(fake_db, confirm=True)
+
+
+def test_mongo_repos_without_start_session_fail_closed_in_production(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import MagicMock
+    from api.core.config import settings
+    from api.repositories.mongo.community import _MongoCommentsRepo
+    from api.repositories.mongo.users import _MongoUsersRepo
+
+    class _NoClientDB:
+        def __init__(self):
+            self.cols = {}
+
+        def __getitem__(self, name):
+            if name not in self.cols:
+                self.cols[name] = MagicMock()
+            return self.cols[name]
+
+    db = _NoClientDB()
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    with pytest.raises(RuntimeError, match="production"):
+        _MongoUsersRepo(db).consume_refresh_session(
+            "h0", "h1", datetime.now(timezone.utc) + timedelta(days=1)
+        )
+    with pytest.raises(RuntimeError, match="production"):
+        _MongoCommentsRepo(db).delete("c1", "u1")
+    with pytest.raises(RuntimeError, match="production"):
+        _MongoCommentsRepo(db).resolve_moderation("c1", "delete")
+    for col in db.cols.values():
+        col.find_one.assert_not_called()
+        col.find_one_and_update.assert_not_called()
+        col.delete_one.assert_not_called()
+
+
+def test_set_role_demotion_revokes_sessions_and_csrf(monkeypatch):
+    from api.core.collections import Collections
+    from scripts import set_role
+
+    class _MiniCol:
+        def __init__(self, docs):
+            self.docs = list(docs)
+
+        def find_one(self, query):
+            for doc in self.docs:
+                if "$or" in query:
+                    if any(
+                        all(doc.get(k) == v for k, v in sub.items())
+                        for sub in query["$or"]
+                    ):
+                        return doc
+                elif all(doc.get(k) == v for k, v in query.items()):
+                    return doc
+            return None
+
+        def update_one(self, query, update):
+            doc = self.find_one(query)
+            if doc is not None:
+                doc.update(update.get("$set", {}))
+                for k, v in update.get("$inc", {}).items():
+                    doc[k] = int(doc.get(k) or 0) + v
+
+        def insert_one(self, doc):
+            self.docs.append(doc)
+
+        def delete_many(self, query):
+            self.docs = [
+                d for d in self.docs if not all(d.get(k) == v for k, v in query.items())
+            ]
+
+    revoked_subs = []
+    monkeypatch.setattr(
+        set_role,
+        "revoke_all_csrf_tokens_for_sub",
+        lambda sub, best_effort=True: revoked_subs.append((sub, best_effort)),
+    )
+
+    cols = {
+        Collections.USERS: _MiniCol(
+            [
+                {
+                    "_id": "u_mod",
+                    "email": "mod.25bcs100@sst.scaler.com",
+                    "username": "mod_one",
+                    "role": "moderator",
+                    "status": "active",
+                    "google_sub_id": "sub_mod",
+                },
+                {
+                    "_id": "u_other",
+                    "email": "other.25bcs101@sst.scaler.com",
+                    "username": "other_one",
+                    "role": "student",
+                    "status": "active",
+                    "google_sub_id": "sub_other",
+                },
+            ]
+        ),
+        Collections.SESSIONS: _MiniCol(
+            [
+                {"_id": "s1", "user_id": "u_mod"},
+                {"_id": "s2", "user_id": "u_other"},
+            ]
+        ),
+        Collections.REFRESH_TOKEN_HISTORY: _MiniCol(
+            [
+                {"_id": "h1", "user_id": "u_mod"},
+                {"_id": "h2", "user_id": "u_other"},
+            ]
+        ),
+        Collections.CSRF_TOKENS: _MiniCol(
+            [
+                {"token": "t1", "sub": "sub_mod"},
+                {"token": "t2", "sub": "sub_other"},
+            ]
+        ),
+        Collections.MODERATION_LOGS: _MiniCol([]),
+    }
+
+    res = set_role.apply_role_change(cols, "mod_one", "student")
+    assert res["old_role"] == "moderator"
+    assert res["new_role"] == "student"
+    assert res["sessions_revoked"] is True
+    assert res["token_version_incremented"] is True
+    assert cols[Collections.USERS].find_one({"_id": "u_mod"})["role"] == "student"
+    assert cols[Collections.USERS].find_one({"_id": "u_mod"})["token_version"] == 1
+    assert [d["user_id"] for d in cols[Collections.SESSIONS].docs] == ["u_other"]
+    assert [d["user_id"] for d in cols[Collections.REFRESH_TOKEN_HISTORY].docs] == ["u_other"]
+    assert [d["sub"] for d in cols[Collections.CSRF_TOKENS].docs] == ["sub_other"]
+    assert revoked_subs == [("sub_mod", True)]
+    assert len(cols[Collections.MODERATION_LOGS].docs) == 1
+
+    # Promotion must NOT increment token_version or revoke sessions
+    promo = set_role.apply_role_change(cols, "other_one", "moderator")
+    assert promo["sessions_revoked"] is False
+    assert promo["token_version_incremented"] is False
+    assert cols[Collections.USERS].find_one({"_id": "u_other"}).get("token_version", 0) == 0
+    assert [d["user_id"] for d in cols[Collections.SESSIONS].docs] == ["u_other"]
+
+
+def test_admin_demotion_immediately_revokes_access_jwt_refresh_and_csrf(monkeypatch):
+    from api.core.security import hash_token, revoke_all_csrf_tokens_for_sub
+
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "")
+    monkeypatch.setattr(settings, "ALLOW_DEV_MOCK_LOGIN", True)
+
+    client_a = TestClient(app)
+    login_a = client_a.post(
+        "/api/auth/google", json={"id_token": "mock:demote_a.25bcs701@sst.scaler.com"}
+    )
+    assert login_a.status_code == 200
+    uid_a = login_a.json()["user"]["user_id"]
+    in_memory_store.users[uid_a]["role"] = "admin"
+    sub_a = in_memory_store.users[uid_a]["google_sub_id"]
+    ref_a = client_a.post(
+        "/api/auth/refresh",
+        headers={"Cookie": f"refresh_token={login_a.cookies['refresh_token']}"},
+    )
+    assert ref_a.status_code == 200
+    tok_a = ref_a.cookies["access_token"]
+    refresh_a = ref_a.cookies["refresh_token"]
+    csrf_a = ref_a.json()["csrf_token"]
+
+    client_b = TestClient(app)
+    login_b = client_b.post(
+        "/api/auth/google", json={"id_token": "mock:demote_b.25bcs702@sst.scaler.com"}
+    )
+    assert login_b.status_code == 200
+    uid_b = login_b.json()["user"]["user_id"]
+    in_memory_store.users[uid_b]["role"] = "admin"
+    ref_b = client_b.post(
+        "/api/auth/refresh",
+        headers={"Cookie": f"refresh_token={login_b.cookies['refresh_token']}"},
+    )
+    assert ref_b.status_code == 200
+    tok_b = ref_b.cookies["access_token"]
+    refresh_b = ref_b.cookies["refresh_token"]
+
+    note_payload = {
+        "note_id": "demote-guard-note-1",
+        "term": "Term 5",
+        "subject_code": "CML",
+        "topic_title": "Demotion Guard",
+        "summary": "Check immediate revocation",
+        "sections": [{"section_id": "s1", "heading": "H", "body": "B"}],
+    }
+
+    # Both admins initially succeed
+    assert (
+        client_a.get(
+            "/api/moderation/queue",
+            headers={"Authorization": f"Bearer {tok_a}"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client_a.post(
+            "/api/notes",
+            json=note_payload,
+            headers={"Authorization": f"Bearer {tok_a}", "x-csrf-token": csrf_a},
+        ).status_code
+        in (200, 201)
+    )
+
+    # Defense-in-depth: role change alone (without token_version bump) immediately returns 403
+    in_memory_store.users[uid_a]["role"] = "student"
+    assert (
+        client_a.get(
+            "/api/moderation/queue",
+            headers={"Authorization": f"Bearer {tok_a}"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client_a.post(
+            "/api/notes",
+            json=note_payload,
+            headers={"Authorization": f"Bearer {tok_a}", "x-csrf-token": csrf_a},
+        ).status_code
+        == 403
+    )
+
+    # Full demotion (mirroring scripts/set_role.py): bump token_version + revoke session & CSRF
+    in_memory_store.users[uid_a]["token_version"] = (
+        int(in_memory_store.users[uid_a].get("token_version") or 0) + 1
+    )
+    in_memory_store.revoke_session(hash_token(refresh_a))
+    revoke_all_csrf_tokens_for_sub(sub_a, best_effort=True)
+
+    # Old access JWT is immediately rejected (401) across privileged and standard endpoints
+    for method, path, kwargs in (
+        ("GET", "/api/moderation/queue", {}),
+        ("POST", "/api/notes", {"json": note_payload, "headers": {"Authorization": f"Bearer {tok_a}", "x-csrf-token": csrf_a}}),
+        ("GET", "/api/users/me", {}),
+    ):
+        hdrs = kwargs.pop("headers", {"Authorization": f"Bearer {tok_a}"})
+        resp = client_a.request(method, path, headers=hdrs, **kwargs)
+        assert resp.status_code == 401, (method, path, resp.status_code)
+
+    # Old refresh token cannot recover former permissions
+    assert (
+        client_a.post(
+            "/api/auth/refresh",
+            headers={"Cookie": f"refresh_token={refresh_a}"},
+        ).status_code
+        == 401
+    )
+
+    # Re-login issues a fresh tv=1 student token; former admin role is NOT regained
+    relogin_a = client_a.post(
+        "/api/auth/google", json={"id_token": "mock:demote_a.25bcs701@sst.scaler.com"}
+    )
+    assert relogin_a.status_code == 200
+    assert relogin_a.json()["user"]["role"] == "student"
+    fresh_tok_a = relogin_a.cookies["access_token"]
+    me_a = client_a.get("/api/users/me", headers={"Authorization": f"Bearer {fresh_tok_a}"})
+    assert me_a.status_code == 200 and me_a.json()["role"] == "student"
+    assert (
+        client_a.get(
+            "/api/moderation/queue",
+            headers={"Authorization": f"Bearer {fresh_tok_a}"},
+        ).status_code
+        == 403
+    )
+
+    # Promoting back to moderator takes effect immediately without requiring re-login
+    in_memory_store.users[uid_a]["role"] = "moderator"
+    assert (
+        client_a.get(
+            "/api/moderation/queue",
+            headers={"Authorization": f"Bearer {fresh_tok_a}"},
+        ).status_code
+        == 200
+    )
+
+    # Unrelated Admin B remains completely unaffected
+    assert (
+        client_b.get(
+            "/api/moderation/queue",
+            headers={"Authorization": f"Bearer {tok_b}"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client_b.post(
+            "/api/auth/refresh",
+            headers={"Cookie": f"refresh_token={refresh_b}"},
+        ).status_code
+        == 200
+    )
+
+
+def test_github_workflow_separation_and_pinning():
+    import re
+    from pathlib import Path
+    import yaml
+
+    wf_dir = Path(__file__).resolve().parent.parent / ".github" / "workflows"
+    workflows = {p.name: yaml.safe_load(p.read_text(encoding="utf-8")) for p in sorted(wf_dir.glob("*.yml"))}
+    assert {
+        "ci.yml",
+        "lecture-release.yml",
+        "production-smoke.yml",
+        "recover-pending-deletions.yml",
+        "scheduled-backup.yml",
+        "staging-smoke.yml",
+    }.issubset(workflows.keys())
+
+    sha_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+    for name, wf in workflows.items():
+        assert wf.get("permissions") == {"contents": "read"}, name
+        assert wf.get("concurrency"), name
+        for job_name, job in (wf.get("jobs") or {}).items():
+            assert isinstance(job.get("timeout-minutes"), int) and job["timeout-minutes"] > 0, (name, job_name)
+            for step in job.get("steps") or []:
+                uses = step.get("uses")
+                if uses:
+                    assert sha_re.match(uses), (name, job_name, uses)
+
+    assert workflows["lecture-release.yml"]["jobs"]["release-lecture"]["environment"] == "production-release"
+    for prod_wf in ("production-smoke.yml", "recover-pending-deletions.yml", "scheduled-backup.yml"):
+        for job in workflows[prod_wf]["jobs"].values():
+            assert job["environment"] == "production", prod_wf
+
+    staging = workflows["staging-smoke.yml"]
+    on_block = staging.get("on") or staging.get(True)
+    assert list(on_block.keys()) == ["workflow_dispatch"]
+    inputs = (on_block["workflow_dispatch"] or {}).get("inputs") or {}
+    assert not any("url" in k.lower() for k in inputs.keys())
+    assert staging["jobs"]["staging-smoke"]["environment"] == "staging"
+
+
+def test_all_privileged_account_and_note_routes_enforce_token_version_and_profile_guard(monkeypatch):
+    from unittest.mock import MagicMock
+    from api.repositories.mongo.users import _MongoUsersRepo
+
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "")
+    monkeypatch.setattr(settings, "ALLOW_DEV_MOCK_LOGIN", True)
+
+    client = TestClient(app)
+    login = client.post(
+        "/api/auth/google",
+        json={"id_token": "mock:allroutes.25bcs801@sst.scaler.com"},
+    )
+    assert login.status_code == 200
+    uid = login.json()["user"]["user_id"]
+    in_memory_store.users[uid]["role"] = "admin"
+    ref = client.post(
+        "/api/auth/refresh",
+        headers={"Cookie": f"refresh_token={login.cookies['refresh_token']}"},
+    )
+    assert ref.status_code == 200
+    old_tok = ref.cookies["access_token"]
+    old_csrf = ref.json()["csrf_token"]
+    note_id = next(iter(in_memory_store.notes.keys()))
+
+    # Demote and bump token_version (mirroring scripts/set_role.py)
+    in_memory_store.users[uid]["role"] = "student"
+    in_memory_store.users[uid]["token_version"] = (
+        int(in_memory_store.users[uid].get("token_version") or 0) + 1
+    )
+
+    note_body = {
+        "note_id": note_id,
+        "term": "Term 5",
+        "subject_code": "CML",
+        "topic_title": "Revoked",
+        "summary": "Should be rejected",
+        "sections": [{"section_id": "s1", "heading": "H", "body": "B"}],
+    }
+    headers = {"Authorization": f"Bearer {old_tok}", "x-csrf-token": old_csrf}
+    cases = [
+        # All 7 privileged staff routes
+        ("POST", "/api/notes", {"json": note_body}),
+        ("PUT", f"/api/notes/{note_id}", {"json": note_body}),
+        ("DELETE", f"/api/notes/{note_id}", {}),
+        ("POST", f"/api/notes/{note_id}/versions/1/rollback", {}),
+        ("GET", "/api/moderation/queue", {}),
+        ("POST", "/api/moderation/queue/c1/resolve", {"json": {"action": "approve"}}),
+        ("GET", "/api/moderation/audit-log", {}),
+        # Account-management routes
+        ("GET", "/api/users/me", {}),
+        ("PATCH", "/api/users/me", {"json": {"display_name": "Should Fail"}}),
+        ("DELETE", "/api/users/me", {}),
+        # Concurrent note+user routes (authenticate_and_require_note_access)
+        ("GET", f"/api/notes/{note_id}", {}),
+        ("POST", f"/api/notes/{note_id}/content-session", {}),
+    ]
+    for method, path, kwargs in cases:
+        resp = client.request(method, path, headers=headers, **kwargs)
+        assert resp.status_code == 401, (method, path, resp.status_code, resp.text)
+
+    # Defense-in-depth: _MongoUsersRepo.update_profile strips protected fields
+    fake_col = MagicMock()
+    fake_col.find_one.side_effect = [
+        {"_id": "u1", "role": "student", "token_version": 2, "status": "active"},
+        {"_id": "u1", "role": "student", "token_version": 2, "status": "active", "display_name": "Safe"},
+    ]
+    fake_db = MagicMock()
+    fake_db.__getitem__.return_value = fake_col
+    _MongoUsersRepo(fake_db).update_profile(
+        "u1",
+        {
+            "display_name": "Safe",
+            "role": "admin",
+            "token_version": 0,
+            "status": "active",
+            "is_special": True,
+            "google_sub_id": "hijack",
+            "email": "hijack@sst.scaler.com",
+        },
+    )
+    set_doc = fake_col.update_one.call_args.args[1]["$set"]
+    assert set_doc["display_name"] == "Safe"
+    for forbidden in ("_id", "role", "token_version", "status", "is_special", "google_sub_id", "email"):
+        assert forbidden not in set_doc

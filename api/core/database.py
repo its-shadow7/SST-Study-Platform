@@ -25,6 +25,7 @@ def ensure_mongo_indexes(db) -> None:
     """Ensures unique, compound, and TTL indexes across application collections."""
     db[Collections.USERS].create_index("google_sub_id", unique=True)
     db[Collections.USERS].create_index("username", unique=True, sparse=True)
+    db[Collections.USERS].create_index("email", sparse=True)
     db[Collections.USERS].create_index([("status", 1), ("deletion_started_at", 1)])
     db[Collections.SESSIONS].create_index("refresh_token_hash", unique=True)
     db[Collections.SESSIONS].create_index("user_id")
@@ -80,6 +81,7 @@ def ensure_mongo_indexes(db) -> None:
     db[Collections.ANNOTATIONS].create_index([("user_id", 1), ("color", 1), ("created_at", -1), ("_id", -1)])
     db[Collections.ANNOTATIONS].create_index([("user_id", 1), ("tags", 1), ("created_at", -1), ("_id", -1)])
     db[Collections.ANNOTATION_COLLECTIONS].create_index([("user_id", 1), ("name", 1)], unique=True)
+    db[Collections.ANNOTATION_COLLECTIONS].create_index([("user_id", 1), ("created_at", -1)])
     db[Collections.ANNOTATION_QUOTAS].create_index("user_id")
 
     db[Collections.NOTES].create_index("note_id", unique=True)
@@ -87,11 +89,24 @@ def ensure_mongo_indexes(db) -> None:
 
     try:
         db[Collections.NONCES].create_index("nonce", unique=True)
-        db[Collections.NONCES].create_index("created_at", expireAfterSeconds=300)
+        try:
+            db[Collections.NONCES].create_index("created_at", expireAfterSeconds=300)
+        except Exception:
+            db[Collections.NONCES].drop_index("created_at_1")
+            db[Collections.NONCES].create_index("created_at", expireAfterSeconds=300)
+    except Exception as e_nonce_idx:
+        logger.warning("Could not create index on nonces: %s", e_nonce_idx)
+
+    try:
         db[Collections.CSRF_TOKENS].create_index("token", unique=True)
-        db[Collections.CSRF_TOKENS].create_index("expires_at", expireAfterSeconds=0)
-    except Exception as e_idx:
-        logger.warning("Could not create TTL index on nonces/csrf_tokens: %s", e_idx)
+        db[Collections.CSRF_TOKENS].create_index("sub")
+        try:
+            db[Collections.CSRF_TOKENS].create_index("expires_at", expireAfterSeconds=0)
+        except Exception:
+            db[Collections.CSRF_TOKENS].drop_index("expires_at_1")
+            db[Collections.CSRF_TOKENS].create_index("expires_at", expireAfterSeconds=0)
+    except Exception as e_csrf_idx:
+        logger.warning("Could not create index on csrf_tokens: %s", e_csrf_idx)
 
 
 def get_mongo_db():
@@ -116,9 +131,10 @@ def get_mongo_db():
             from pymongo import MongoClient
             mongo_kwargs = {
                 "maxPoolSize": 10,
-                "serverSelectionTimeoutMS": 10000,
-                "connectTimeoutMS": 10000,
-                "socketTimeoutMS": 20000,
+                "maxIdleTimeMS": 60000,
+                "serverSelectionTimeoutMS": 5000,
+                "connectTimeoutMS": 5000,
+                "socketTimeoutMS": 10000,
             }
             try:
                 import certifi

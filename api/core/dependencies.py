@@ -13,6 +13,7 @@ Concurrency model:
 from concurrent.futures import ThreadPoolExecutor, wait
 import inspect
 import logging
+import re
 import threading
 import time
 from typing import Optional, Tuple
@@ -88,10 +89,20 @@ def _extract_and_verify_jwt_sub(request: Request) -> str:
     return _extract_and_verify_jwt_claims(request).get("sub")
 
 
-def _authorize_user_doc(user: Optional[dict]) -> dict:
-    """Validates active user record and normalizes role (special emails -> admin)."""
+def _authorize_user_doc(user: Optional[dict], claims: Optional[dict] = None) -> dict:
+    """Validates active user record, token_version claim, and live role (special emails -> admin)."""
     if not user or user.get("status") != "active":
         raise HTTPException(status_code=401, detail="User account is inactive or not found.")
+
+    if claims is not None:
+        expected_tv = int(user.get("token_version") or 0)
+        if expected_tv > 0:
+            raw_tv = claims.get("tv", 0)
+            if isinstance(raw_tv, bool) or not isinstance(raw_tv, int) or raw_tv != expected_tv:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Access token has been revoked. Please sign in again.",
+                )
 
     if is_special_email(user.get("email")):
         user["role"] = "admin"
@@ -129,12 +140,23 @@ def _authorize_note_doc(doc: Optional[dict], clean_id: str, user: dict) -> dict:
     return doc
 
 
+_SMOKE_ALLOWED_PATH_RE = re.compile(
+    r"^/api/notes(?:/[^/]+(?:/comments(?:/[^/]+/replies)?)?)?$"
+)
+
+
 def _smoke_principal_from_claims(claims: dict, request: Request) -> Optional[dict]:
     if claims.get("scope") == "read_only_smoke" and claims.get("sub") == "service:smoke-readonly":
         if request.method not in ("GET", "HEAD"):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Read-only smoke principal cannot perform mutations.",
+            )
+        req_path = (request.url.path or "").rstrip("/")
+        if not _SMOKE_ALLOWED_PATH_RE.match(req_path):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Read-only smoke principal is restricted to notes and comments read endpoints.",
             )
         return {
             "_id": "service:smoke-readonly",
@@ -167,7 +189,7 @@ def get_current_student(request: Request) -> dict:
     with measure_sequential_db("db_user"):
         user = repos.users.get_by_sub(sub)
     with measure_stage("auth_work"):
-        return _authorize_user_doc(user)
+        return _authorize_user_doc(user, claims=claims)
 
 
 def require_roles(allowed_roles: list[str]):
@@ -220,18 +242,22 @@ def require_note_access(
     *,
     metadata_only: bool = False,
     quiz_only: bool = False,
+    content_session_only: bool = False,
 ) -> dict:
     """
     Verifies that a note exists and that the authenticated user is allowed to access it
     based on academic term progression and publication approval status.
     - `metadata_only=True`: fetches only authorization metadata fields.
     - `quiz_only=True`: fetches authorization metadata plus quiz definition (omits note sections).
+    - `content_session_only=True`: fetches authorization metadata plus content_format/html_package.
     """
     clean_id = (note_id or "").strip()
     if metadata_only:
         loader = repos.notes.get_access_meta
     elif quiz_only:
         loader = repos.notes.get_quiz_doc
+    elif content_session_only:
+        loader = repos.notes.get_content_session_meta
     else:
         loader = repos.notes.get_by_id
 
@@ -249,6 +275,8 @@ def authenticate_and_require_note_access(
     repos: RepositoryBundle,
     *,
     metadata_only: bool = False,
+    quiz_only: bool = False,
+    content_session_only: bool = False,
 ) -> Tuple[dict, dict]:
     """
     Verifies the RS256 JWT synchronously, then executes independent `users.get_by_sub`
@@ -262,18 +290,39 @@ def authenticate_and_require_note_access(
         with measure_stage("auth_work"):
             sig = inspect.signature(override)
             user = override(request) if len(sig.parameters) > 0 else override()
-        doc = require_note_access(note_id, user, repos, metadata_only=metadata_only)
+        doc = require_note_access(
+            note_id,
+            user,
+            repos,
+            metadata_only=metadata_only,
+            quiz_only=quiz_only,
+            content_session_only=content_session_only,
+        )
         return user, doc
 
     timer = get_request_timer()
     clean_id = (note_id or "").strip()
-    loader = repos.notes.get_access_meta if metadata_only else repos.notes.get_by_id
+    if metadata_only:
+        loader = repos.notes.get_access_meta
+    elif quiz_only:
+        loader = repos.notes.get_quiz_doc
+    elif content_session_only:
+        loader = repos.notes.get_content_session_meta
+    else:
+        loader = repos.notes.get_by_id
 
     with measure_stage("auth_work"):
         claims = _extract_and_verify_jwt_claims(request)
         smoke_user = _smoke_principal_from_claims(claims, request)
         if smoke_user is not None:
-            doc = require_note_access(clean_id, smoke_user, repos, metadata_only=metadata_only)
+            doc = require_note_access(
+                clean_id,
+                smoke_user,
+                repos,
+                metadata_only=metadata_only,
+                quiz_only=quiz_only,
+                content_session_only=content_session_only,
+            )
             return smoke_user, doc
         sub = claims.get("sub")
 
@@ -294,7 +343,7 @@ def authenticate_and_require_note_access(
             timer.add("db_wait", (time.perf_counter() - db_start) * 1000.0)
 
     with measure_stage("auth_work"):
-        user = _authorize_user_doc(user_raw)
+        user = _authorize_user_doc(user_raw, claims=claims)
 
     if not doc and clean_id.lower() != clean_id:
         with measure_sequential_db("db_note"):

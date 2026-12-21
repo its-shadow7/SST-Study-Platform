@@ -145,14 +145,18 @@ def _grade_quiz_attempt(note: dict, payload: SaveQuizAttemptRequest) -> dict:
 @router.get("/api/notes/{note_id}/quiz/attempt", response_model=QuizAttemptResponse)
 def get_quiz_attempt(
     note_id: str,
-    user: dict = Depends(get_current_student),
+    request: Request,
     repos: RepositoryBundle = Depends(get_repositories),
 ):
-    """Synchronous handler (threadpool): fetches student's saved quiz progress."""
-    note = require_note_access(note_id, user, repos, quiz_only=True)
+    """Synchronous handler (threadpool): fetches user + quiz doc concurrently, then saved progress."""
+    from api.core.dependencies import authenticate_and_require_note_access
+    from api.core.timing import measure_sequential_db
+
+    user, note = authenticate_and_require_note_access(request, note_id, repos, quiz_only=True)
     clean_note_id = note["note_id"]
     user_id = user["user_id"]
-    doc = repos.quizzes.get_attempt(user_id, clean_note_id)
+    with measure_sequential_db("db_note"):
+        doc = repos.quizzes.get_attempt(user_id, clean_note_id)
     if doc:
         selected = doc.get("selected_answers", {})
         checked = doc.get("checked_questions", {})

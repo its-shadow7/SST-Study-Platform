@@ -22,8 +22,11 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from pymongo.errors import ConfigurationError, OperationFailure
+
 from api.core.collections import Collections
-from api.core.database import get_mongo_db
+from api.core.database import get_mongo_db, verify_mongo_connection
+from api.repositories.mongo.common import is_transactions_unsupported_error
 
 
 def sync_annotation_quotas(db, *, confirm: bool = False) -> Dict[str, Any]:
@@ -129,6 +132,8 @@ def sync_annotation_quotas(db, *, confirm: bool = False) -> Dict[str, Any]:
             actual_col = int(collections_col.count_documents({"user_id": _uid}, session=session))
             u_qid = f"user:{_uid}"
             cur_u = quotas_col.find_one({"_id": u_qid}, session=session)
+            if actual_ann == 0 and actual_col == 0 and cur_u is None:
+                return 0, 0, 0, 0
             if (
                 cur_u is None
                 or int(cur_u.get("annotations_count", -1)) != actual_ann
@@ -189,12 +194,19 @@ def sync_annotation_quotas(db, *, confirm: bool = False) -> Dict[str, Any]:
 
             return u_upd, l_upd, s_u, s_l
 
-        with db.client.start_session() as session:
-            du, dl, dsu, dsl = session.with_transaction(_reconcile_user)
-            user_updates += du
-            lecture_updates += dl
-            stale_user_docs += dsu
-            stale_lecture_docs += dsl
+        try:
+            with db.client.start_session() as session:
+                du, dl, dsu, dsl = session.with_transaction(_reconcile_user)
+                user_updates += du
+                lecture_updates += dl
+                stale_user_docs += dsu
+                stale_lecture_docs += dsl
+        except (OperationFailure, ConfigurationError) as exc:
+            if is_transactions_unsupported_error(exc):
+                raise RuntimeError(
+                    "sync_annotation_quotas requires a MongoDB replica set with transaction support."
+                ) from exc
+            raise
 
     return {
         "dry_run": False,
@@ -220,8 +232,17 @@ def main() -> int:
     if db is None:
         print("ERROR: MONGODB_URI is not configured or MongoDB is unavailable.", file=sys.stderr)
         return 1
+    try:
+        verify_mongo_connection()
+    except Exception as exc:
+        print(f"ERROR: MongoDB connectivity check failed ({type(exc).__name__}).", file=sys.stderr)
+        return 1
 
-    summary = sync_annotation_quotas(db, confirm=args.confirm)
+    try:
+        summary = sync_annotation_quotas(db, confirm=args.confirm)
+    except Exception as exc:
+        print(f"ERROR: Quota reconciliation failed: {exc}", file=sys.stderr)
+        return 1
     mode = "APPLIED" if not summary["dry_run"] else "DRY-RUN"
     print(
         f"[{mode}] users_checked={summary['users_checked']} "

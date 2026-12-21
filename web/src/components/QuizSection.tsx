@@ -38,6 +38,8 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
     isCompleted,
     setIsCompleted,
     isLoadingSaved,
+    loadError,
+    retryLoadAttempt,
     isSavingAttempt,
     showResetModal,
     setShowResetModal,
@@ -92,11 +94,47 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
     );
   }
 
+  if (!currentQ) {
+    return (
+      <div className="max-w-3xl mx-auto py-12 px-4 text-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] space-y-3">
+        <p className="text-sm font-semibold text-[var(--text-primary)]">No quiz questions available</p>
+        <p className="text-xs text-[var(--text-secondary)]">
+          Practice questions for this lecture have not been added yet.
+        </p>
+        {onSwitchToNotes && (
+          <button
+            type="button"
+            onClick={onSwitchToNotes}
+            className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white transition-colors"
+          >
+            Return to Lecture Notes
+          </button>
+        )}
+      </div>
+    );
+  }
+
   const currentFeedback = isChecked ? getQuestionFeedback(currentQ.id) : undefined;
   const isCurrentQuestionCorrect = Boolean(isChecked && currentFeedback?.is_correct);
 
   return (
     <div className="max-w-3xl mx-auto py-6 px-4 animate-in fade-in duration-300">
+      {loadError && (
+        <div
+          role="alert"
+          className="mb-4 flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <span>{loadError}</span>
+          <button
+            type="button"
+            onClick={retryLoadAttempt}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-700 text-white font-semibold"
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>Retry</span>
+          </button>
+        </div>
+      )}
       <QuizProgressHeader
         questions={quiz.questions}
         currentIndex={currentIndex}

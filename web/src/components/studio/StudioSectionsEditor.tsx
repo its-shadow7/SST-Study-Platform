@@ -40,6 +40,7 @@ export const StudioSectionsEditor: React.FC<StudioSectionsEditorProps> = ({
           <span>Lecture Sections ({sections.length})</span>
         </div>
         <button
+          type="button"
           onClick={onAddSection}
           className="flex items-center gap-1 text-xs text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 font-medium py-1 px-2.5 rounded-lg border border-blue-500/20 bg-blue-500/10 transition-colors"
         >
@@ -51,6 +52,7 @@ export const StudioSectionsEditor: React.FC<StudioSectionsEditorProps> = ({
       <div className="flex gap-1.5 overflow-x-auto pb-1 text-xs">
         {sections.map((sec, idx) => (
           <button
+            type="button"
             key={sec.section_id || idx}
             onClick={() => onSelectSection(idx)}
             className={`px-3 py-1.5 rounded-lg border font-medium whitespace-nowrap transition-colors ${
@@ -83,6 +85,8 @@ export const StudioSectionsEditor: React.FC<StudioSectionsEditorProps> = ({
             />
             <div className="flex items-center gap-1">
               <button
+                type="button"
+                aria-label="Move section up"
                 onClick={() => onMoveSection(activeSectionIdx, 'up')}
                 disabled={activeSectionIdx === 0}
                 className="p-1.5 rounded-lg border border-zinc-200 dark:border-white/10 text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 disabled:opacity-30"
@@ -91,6 +95,8 @@ export const StudioSectionsEditor: React.FC<StudioSectionsEditorProps> = ({
                 <ChevronUp className="w-3.5 h-3.5" />
               </button>
               <button
+                type="button"
+                aria-label="Move section down"
                 onClick={() => onMoveSection(activeSectionIdx, 'down')}
                 disabled={activeSectionIdx === sections.length - 1}
                 className="p-1.5 rounded-lg border border-zinc-200 dark:border-white/10 text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 disabled:opacity-30"
@@ -99,6 +105,8 @@ export const StudioSectionsEditor: React.FC<StudioSectionsEditorProps> = ({
                 <ChevronDown className="w-3.5 h-3.5" />
               </button>
               <button
+                type="button"
+                aria-label="Remove section"
                 onClick={() => onRemoveSection(activeSectionIdx)}
                 className="p-1.5 rounded-lg text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/20 border border-zinc-200 dark:border-white/10"
                 title="Remove Section"

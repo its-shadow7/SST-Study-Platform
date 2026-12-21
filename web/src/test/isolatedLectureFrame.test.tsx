@@ -165,6 +165,7 @@ describe('IsolatedLectureFrame Sandbox & Bridge Security', () => {
     await act(async () => {
       window.dispatchEvent(
         new MessageEvent('message', {
+          origin: 'null',
           source: fakeWin,
           data: { type: 'sst:bridge:ready', protocolVersion: BRIDGE_PROTOCOL_VERSION },
         })

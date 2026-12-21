@@ -1,4 +1,5 @@
 import logging
+import re
 from datetime import datetime, timezone
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -18,6 +19,7 @@ from api.schemas.note import NoteDocument, NoteIndexItem, NoteUpsertRequest, ser
 logger = logging.getLogger("api.routes.notes")
 
 router = APIRouter(prefix="/api/notes", tags=["Notes"])
+_VALID_NOTE_ID_RE = re.compile(r"^[a-z0-9-]+$")
 
 
 @router.get("", response_model=List[NoteIndexItem])
@@ -100,6 +102,11 @@ def update_note(
     check_rate_limit(request, action="notes_write", identifier=user["user_id"], max_requests=30, window_seconds=60)
     note_data = body.model_dump()
     clean_note_id = note_id.strip().lower()
+    if not _VALID_NOTE_ID_RE.match(clean_note_id):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid note_id format: must contain only lowercase letters, numbers, and hyphens.",
+        )
     note_data["note_id"] = clean_note_id
     note_data["last_updated"] = datetime.now(timezone.utc).isoformat()
     # Preserve server-managed publishing metadata and schema_version on routine Studio edits

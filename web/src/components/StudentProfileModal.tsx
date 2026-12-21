@@ -13,7 +13,7 @@ import {
 import { PublicUserProfile } from '@/types/note';
 import { fetchPublicUserProfile } from '@/services/userService';
 import { RoleBadge } from './RoleBadge';
-import { isSafeHttpsUrl } from '@/components/comments/CommentMedia';
+import { isSafeHttpsUrl } from '@/shared/lib/url';
 import { useDialogFocusTrap } from '@/shared/hooks/useDialogFocusTrap';
 
 export type { PublicUserProfile };

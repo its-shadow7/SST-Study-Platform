@@ -1,0 +1,112 @@
+name: Scheduled Encrypted MongoDB Backup
+
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Create and verify encrypted backup locally without uploading to off-site storage"
+        required: true
+        default: true
+        type: boolean
+      upload_s3:
+        description: "Upload encrypted v2 backup bundle to private BACKUP_S3_* storage when dry_run=false"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scheduled-backup-production
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    name: Encrypted Database Backup & Integrity Verification
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate required backup secrets (fail closed)
+        env:
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
+          BACKUP_S3_ENDPOINT: ${{ secrets.BACKUP_S3_ENDPOINT }}
+          BACKUP_S3_BUCKET: ${{ secrets.BACKUP_S3_BUCKET }}
+          BACKUP_S3_ACCESS_KEY_ID: ${{ secrets.BACKUP_S3_ACCESS_KEY_ID }}
+          BACKUP_S3_SECRET_ACCESS_KEY: ${{ secrets.BACKUP_S3_SECRET_ACCESS_KEY }}
+          INPUT_EVENT: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_UPLOAD_S3: ${{ inputs.upload_s3 }}
+        run: |
+          missing=""
+          if [ -z "$MONGODB_URI" ]; then missing="$missing MONGODB_URI"; fi
+          if [ -z "$BACKUP_ENCRYPTION_KEY" ]; then missing="$missing BACKUP_ENCRYPTION_KEY"; fi
+          need_s3="false"
+          if [ "$INPUT_EVENT" = "schedule" ]; then
+            need_s3="true"
+          elif [ "$INPUT_DRY_RUN" != "true" ] && [ "$INPUT_UPLOAD_S3" = "true" ]; then
+            need_s3="true"
+          fi
+          if [ "$need_s3" = "true" ]; then
+            for var in BACKUP_S3_ENDPOINT BACKUP_S3_BUCKET BACKUP_S3_ACCESS_KEY_ID BACKUP_S3_SECRET_ACCESS_KEY; do
+              if [ -z "${!var}" ]; then missing="$missing $var"; fi
+            done
+          fi
+          if [ -n "$missing" ]; then
+            echo "::error::Missing required secret(s) in GitHub Settings -> Environments -> production:$missing"
+            exit 1
+          fi
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: api/requirements.txt
+
+      - name: Install runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r api/requirements.txt
+
+      - name: Create, verify, and optionally upload encrypted backup
+        env:
+          ENVIRONMENT: production
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          MONGODB_DB_NAME: ${{ secrets.MONGODB_DB_NAME || 'sst_study' }}
+          BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
+          BACKUP_S3_ENDPOINT: ${{ secrets.BACKUP_S3_ENDPOINT }}
+          BACKUP_S3_BUCKET: ${{ secrets.BACKUP_S3_BUCKET }}
+          BACKUP_S3_ACCESS_KEY_ID: ${{ secrets.BACKUP_S3_ACCESS_KEY_ID }}
+          BACKUP_S3_SECRET_ACCESS_KEY: ${{ secrets.BACKUP_S3_SECRET_ACCESS_KEY }}
+          BACKUP_S3_REGION: ${{ secrets.BACKUP_S3_REGION || 'auto' }}
+          BACKUP_S3_PREFIX: ${{ secrets.BACKUP_S3_PREFIX || 'db-backups' }}
+          INPUT_EVENT: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_UPLOAD_S3: ${{ inputs.upload_s3 }}
+        run: |
+          BACKUP_DIR="$RUNNER_TEMP/sst-backup-$(date -u +%Y%m%dT%H%M%SZ)"
+          echo "BACKUP_TEMP_DIR=$BACKUP_DIR" >> "$GITHUB_ENV"
+          ARGS=(backup --out "$BACKUP_DIR" --exclude-sessions)
+          if [ "$INPUT_EVENT" = "schedule" ]; then
+            ARGS+=(--upload-s3)
+          elif [ "$INPUT_DRY_RUN" != "true" ] && [ "$INPUT_UPLOAD_S3" = "true" ]; then
+            ARGS+=(--upload-s3)
+          fi
+          python scripts/backup_restore.py "${ARGS[@]}"
+          python scripts/backup_restore.py verify --dir "$BACKUP_DIR"
+
+      - name: Remove ephemeral plaintext/encrypted backup files from runner
+        if: always()
+        run: |
+          if [ -n "${BACKUP_TEMP_DIR:-}" ] && [ -d "$BACKUP_TEMP_DIR" ]; then
+            rm -rf "$BACKUP_TEMP_DIR"
+          fi

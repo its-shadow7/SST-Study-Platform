@@ -20,23 +20,24 @@
    - Enable **Require branches to be up to date before merging**.
    - Add required check: **`CI Required Gate`** (job `ci-gate` in `.github/workflows/ci.yml`, which gates `Backend Tests (FastAPI + Pytest)`, `MongoDB 7 Integration Tests`, `Redis 7 Lua & Nonce Integration Tests`, `Browser E2E Tests (Playwright + Chromium)`, and `Frontend Tests & Build (React 19 + Vitest + Vite)`).
 
-## 2. Protect Production Environments (`Settings -> Environments`)
-1. **Separate manual approval from unattended automation (Recommended):**
-   - Put `.github/workflows/lecture-release.yml` on a dedicated **`production-release`** (or **`production-publish`**) environment with **Required reviewers** enabled so publishing a private lecture requires explicit maintainer sign-off.
-   - Keep `.github/workflows/production-smoke.yml` (runs on `deployment_status` / `workflow_dispatch`) and `.github/workflows/recover-pending-deletions.yml` (runs daily at `0 3 * * *` UTC cron) on the **`production`** environment scoped strictly to `main` (without blocking Required Reviewers, which would otherwise pause unattended cron/smoke runs awaiting manual approval). Replicate only the read/recovery secrets required by those jobs.
-   - *(Note: `.github/workflows/lecture-release.yml` currently targets `environment: production`; if Required Reviewers are enabled directly on `production`, scheduled deletion recovery and automatic smoke triggers will queue for manual approval until separated to `production-release`.)*
+## 2. Protect GitHub Environments (`Settings -> Environments`)
+1. **Three separated environments (configured in workflows):**
+   - **`production-release`** (`.github/workflows/lecture-release.yml`): Enable **Required reviewers** so publishing a private lecture requires explicit maintainer sign-off.
+   - **`production`** (`.github/workflows/production-smoke.yml`, `.github/workflows/recover-pending-deletions.yml`, `.github/workflows/scheduled-backup.yml`): Keep scoped strictly to `main` **without** blocking Required Reviewers so unattended cron backups (`02:30 UTC`), deletion recovery (`03:00 UTC`), and automatic deployment smoke checks run without stalling.
+   - **`staging`** (`.github/workflows/staging-smoke.yml`): Manual `workflow_dispatch`-only read-only smoke checks using dedicated staging secrets (`SMOKE_BASE_URL` restricted to HTTPS and rejecting the production origin, plus `SMOKE_CLIENT_SECRET` or `SMOKE_BEARER_TOKEN`). Never reuse production credentials in `staging`.
 2. **Authenticated Read-Only Smoke Secret (Required):**
    - Generate a random secret (`>= 32` chars, e.g. `python -c "import secrets; print(secrets.token_hex(32))"`).
-   - Set **`SMOKE_CLIENT_SECRET`** in **Vercel Production Environment Variables** AND in **GitHub `production` Environment Secrets**.
-   - Set **`SMOKE_BASE_URL`** in GitHub `production` Environment Secrets (e.g. `https://sst-study-platform.vercel.app`).
-   - Do **not** rely on a personal long-lived `SMOKE_BEARER_TOKEN`; `scripts/smoke_prod.py` exchanges `SMOKE_CLIENT_SECRET` at `POST /api/auth/smoke-token` for a 120-second `read_only_smoke` JWT. `.github/workflows/production-smoke.yml` fails closed if authentication is missing.
-3. **Protected Private Lecture Release Secrets (`.github/workflows/lecture-release.yml`):**
+   - Set **`SMOKE_CLIENT_SECRET`** in **Vercel Production Environment Variables** AND in **GitHub `production` Environment Secrets** (and replicate in **`production-release`** for post-activation lecture-release smoke verification). Use a separate secret in **Vercel Staging** and GitHub **`staging`**.
+   - Set **`SMOKE_BASE_URL`** in GitHub `production` (and `production-release`) Environment Secrets (e.g. `https://sst-study-platform.vercel.app`), and set a separate staging URL in GitHub `staging`.
+   - Do **not** rely on a personal long-lived `SMOKE_BEARER_TOKEN`; `scripts/smoke_prod.py` exchanges `SMOKE_CLIENT_SECRET` at `POST /api/auth/smoke-token` for a 120-second `read_only_smoke` JWT. `.github/workflows/production-smoke.yml` and `.github/workflows/staging-smoke.yml` fail closed if authentication is missing.
+3. **Protected Private Lecture Release Secrets (`production-release` — `.github/workflows/lecture-release.yml`):**
    - `PRIVATE_LECTURES_REPO`: `owner/private-repo` holding `lectures/` and `published/`.
    - `PRIVATE_LECTURES_WRITE_TOKEN` (preferred, or `PRIVATE_LECTURES_TOKEN`): Fine-grained PAT or GitHub App installation token scoped **only** to `PRIVATE_LECTURES_REPO` with `Contents: Read and Write` (never grant write scope to the public app repo).
    - `CLOUDFLARE_API_TOKEN` & `CLOUDFLARE_ACCOUNT_ID`
    - `MONGODB_URI` & `MONGODB_DB_NAME` (default: `sst_study`)
    - `CONTENT_ORIGIN` & `CONTENT_CAPABILITY_SECRET`
-4. **Operational CLI Scripts & Scheduled Recovery:**
-   - Pending deletion recovery (`.github/workflows/recover-pending-deletions.yml`): runs on a daily cron (`0 3 * * *`) with `--confirm` and supports manual `workflow_dispatch` defaulting to dry-run (`confirm: false`). CLI: `python scripts/recover_pending_deletions.py --limit 50 [--confirm]`.
+4. **Operational CLI Scripts, Scheduled Recovery & Encrypted Backups:**
+   - Pending deletion recovery (`.github/workflows/recover-pending-deletions.yml`): runs on a daily cron (`0 3 * * *`) with `--confirm` and supports manual `workflow_dispatch` defaulting to dry-run (`confirm: false`); destructive manual runs require `confirm_phrase: "RECOVER"`. Requires `MONGODB_URI` (and strongly recommended `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` for Redis CSRF epoch revocation). CLI: `python scripts/recover_pending_deletions.py --limit 50 [--confirm]`.
+   - Scheduled encrypted backups (`.github/workflows/scheduled-backup.yml`): runs daily at `02:30 UTC` (and `workflow_dispatch` with `dry_run: true` default). The workflow requires `MONGODB_URI`, `BACKUP_ENCRYPTION_KEY` (CLI also supports `BACKUP_ENCRYPTION_PASSPHRASE` / `--key-file`), and `BACKUP_S3_ENDPOINT`, `BACKUP_S3_BUCKET`, `BACKUP_S3_ACCESS_KEY_ID`, `BACKUP_S3_SECRET_ACCESS_KEY` (plus optional `BACKUP_S3_REGION`, `BACKUP_S3_PREFIX`).
    - Annotation quota reconciliation: `python scripts/sync_annotation_quotas.py [--confirm]` (reconciles both active records and stale/orphan quota documents per user).
    - GitHub Actions supply-chain pinning: all actions across `.github/workflows/*.yml` are pinned to full 40-hex commit SHAs (`checkout`, `setup-python`, `setup-node`, `upload-artifact`) with Dependabot monitoring `/`, `/api`, `/web`, `/infra/cloudflare-worker`, and `github-actions`.

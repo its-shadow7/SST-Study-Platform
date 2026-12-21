@@ -1,11 +1,13 @@
 import React from 'react';
 import { AnnotationItem } from './annotationsService';
 import { Badge } from '@/shared/ui';
-import { Edit2, Highlighter, Trash2 } from 'lucide-react';
+import { AlertTriangle, Edit2, Highlighter, RotateCcw, Trash2 } from 'lucide-react';
 
 interface HighlightsPanelProps {
   annotations: AnnotationItem[];
   detachedIds?: Set<string>;
+  error?: string | null;
+  onRetry?: () => void;
   onJump: (annotation: AnnotationItem) => void;
   onEdit: (annotation: AnnotationItem) => void;
   onDelete: (annotationId: string) => void;
@@ -21,10 +23,31 @@ const colorStripe: Record<AnnotationItem['color'], string> = {
 export const HighlightsPanel: React.FC<HighlightsPanelProps> = ({
   annotations,
   detachedIds,
+  error,
+  onRetry,
   onJump,
   onEdit,
   onDelete,
 }) => {
+  if (error && annotations.length === 0) {
+    return (
+      <div role="alert" className="py-10 px-4 text-center space-y-2.5">
+        <AlertTriangle className="w-5 h-5 mx-auto text-rose-500" />
+        <p className="text-xs font-medium text-[var(--text-primary)]">{error}</p>
+        {onRetry && (
+          <button
+            type="button"
+            onClick={onRetry}
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>Retry</span>
+          </button>
+        )}
+      </div>
+    );
+  }
+
   if (annotations.length === 0) {
     return (
       <div className="py-10 px-4 text-center space-y-2">

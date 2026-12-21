@@ -63,6 +63,7 @@ export const NoteStudioPage: React.FC = () => {
             Note Studio is reserved exclusively for Course Moderators and Administrators. Your current role does not have authorization to curate or publish lecture notes.
           </p>
           <button
+            type="button"
             onClick={() => navigate('/terms')}
             className="w-full py-2 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium text-xs transition-colors"
           >
@@ -122,6 +123,8 @@ export const NoteStudioPage: React.FC = () => {
       <header className="shrink-0 h-14 bg-white dark:bg-[#0e0e11] border-b border-zinc-200 dark:border-white/[0.08] px-4 sm:px-6 flex items-center justify-between gap-4 z-20 select-none">
         <div className="flex items-center gap-3 min-w-0">
           <button
+            type="button"
+            aria-label="Back to Terms"
             onClick={() => navigate('/terms')}
             className="p-1.5 rounded-lg border border-zinc-200 dark:border-white/10 bg-white dark:bg-white/[0.03] hover:bg-zinc-100 dark:hover:bg-white/[0.08] text-zinc-600 dark:text-zinc-300 transition-colors shrink-0"
             title="Back to Terms"
@@ -189,6 +192,8 @@ export const NoteStudioPage: React.FC = () => {
         <div className="flex items-center gap-2 shrink-0">
           {isEditing && (
             <button
+              type="button"
+              aria-label="Delete Note"
               onClick={() => setDeleteConfirmOpen(true)}
               disabled={saving}
               className="p-1.5 rounded-lg text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/20 border border-zinc-200 dark:border-white/10 transition-colors"
@@ -198,6 +203,7 @@ export const NoteStudioPage: React.FC = () => {
             </button>
           )}
           <button
+            type="button"
             onClick={() => handleSave('draft')}
             disabled={saving}
             className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-white/10 bg-white dark:bg-white/[0.03] hover:bg-zinc-100 dark:hover:bg-white/[0.08] text-xs font-medium text-zinc-700 dark:text-zinc-200 transition-colors"
@@ -205,6 +211,7 @@ export const NoteStudioPage: React.FC = () => {
             Save Draft
           </button>
           <button
+            type="button"
             onClick={() => handleSave('approved')}
             disabled={saving}
             className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium transition-colors shadow-sm disabled:opacity-50"

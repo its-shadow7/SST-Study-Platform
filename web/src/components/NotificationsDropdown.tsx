@@ -9,8 +9,9 @@ import {
   ShieldAlert,
   Info,
   Loader2,
-  ExternalLink,
+  RotateCcw,
 } from 'lucide-react';
+import { useAuth } from '@/context/AuthContext';
 import { NotificationItem } from '@/types/note';
 import {
   fetchNotifications as fetchNotificationsApi,
@@ -19,36 +20,65 @@ import {
 } from '@/services/notificationsService';
 
 export const NotificationsDropdown: React.FC = () => {
+  const { user } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState<number>(0);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [markingAll, setMarkingAll] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const reqSeqRef = useRef<number>(0);
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const navigate = useNavigate();
 
   const fetchNotifications = useCallback(async (showSpinner = false) => {
+    if (!user?.user_id) return;
+    const reqSeq = ++reqSeqRef.current;
     try {
-      if (showSpinner) setLoading(true);
+      if (showSpinner) {
+        setLoading(true);
+        setLoadError(null);
+      }
       const res = await fetchNotificationsApi();
+      if (reqSeqRef.current !== reqSeq) return;
       setNotifications(res.notifications || []);
       setUnreadCount(res.unread_count || 0);
+      setLoadError(null);
     } catch {
-      // Background poll silently fails on unauthenticated/offline states
+      if (reqSeqRef.current !== reqSeq) return;
+      if (showSpinner) {
+        setLoadError('Unable to load notifications.');
+      }
     } finally {
-      if (showSpinner) setLoading(false);
+      if (showSpinner && reqSeqRef.current === reqSeq) setLoading(false);
     }
-  }, []);
+  }, [user?.user_id]);
 
-  // Poll every 45 seconds
+  // Reset immediately on user switch and invalidate any in-flight poll
   useEffect(() => {
+    reqSeqRef.current += 1;
+    setNotifications([]);
+    setUnreadCount(0);
+    setLoadError(null);
+    if (!user?.user_id) return;
     void fetchNotifications();
     const interval = setInterval(() => {
       void fetchNotifications();
     }, 45000);
-    return () => clearInterval(interval);
-  }, [fetchNotifications]);
+    return () => {
+      clearInterval(interval);
+      reqSeqRef.current += 1;
+    };
+  }, [user?.user_id, fetchNotifications]);
+
+  useEffect(() => () => {
+    if (scrollTimerRef.current !== null) {
+      clearTimeout(scrollTimerRef.current);
+      scrollTimerRef.current = null;
+    }
+  }, []);
 
   // Refetch when dropdown opens
   useEffect(() => {
@@ -83,7 +113,8 @@ export const NotificationsDropdown: React.FC = () => {
 
   const handleMarkAsRead = async (item: NotificationItem) => {
     if (!item.read) {
-      // Optimistic update
+      // Bump seq so any older in-flight poll cannot revert optimistic read state
+      reqSeqRef.current += 1;
       setNotifications((prev) =>
         prev.map((n) => (n.id === item.id ? { ...n, read: true } : n))
       );
@@ -91,7 +122,7 @@ export const NotificationsDropdown: React.FC = () => {
       try {
         await markNotificationRead(item.id);
       } catch {
-        // Ignored
+        void fetchNotifications();
       }
     }
     if (item.link) {
@@ -101,19 +132,21 @@ export const NotificationsDropdown: React.FC = () => {
       const paramMatch = item.link.match(/[?&]commentId=([a-zA-Z0-9_-]+)/);
       const targetId = hashMatch ? hashMatch[1] : (paramMatch ? paramMatch[1] : null);
       if (targetId) {
-        setTimeout(() => {
+        if (scrollTimerRef.current !== null) clearTimeout(scrollTimerRef.current);
+        scrollTimerRef.current = setTimeout(() => {
+          scrollTimerRef.current = null;
           const el = document.getElementById(`comment-${targetId}`);
           if (el) {
             el.scrollIntoView({ behavior: 'smooth', block: 'center' });
           }
-        }, 150);
+        }, 250);
       }
     }
   };
 
   const handleMarkAllRead = async () => {
+    reqSeqRef.current += 1;
     setMarkingAll(true);
-    // Optimistic update
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
     setUnreadCount(0);
     try {
@@ -197,6 +230,18 @@ export const NotificationsDropdown: React.FC = () => {
               <div className="flex flex-col items-center justify-center py-10 text-zinc-500 dark:text-zinc-400 gap-2">
                 <Loader2 className="w-5 h-5 animate-spin text-blue-500 dark:text-blue-400" />
                 <span className="text-xs">Loading notifications...</span>
+              </div>
+            ) : loadError && notifications.length === 0 ? (
+              <div className="flex flex-col items-center justify-center py-10 px-4 text-center gap-2">
+                <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{loadError}</p>
+                <button
+                  type="button"
+                  onClick={() => void fetchNotifications(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md border border-zinc-200 dark:border-white/10 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/10"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Retry</span>
+                </button>
               </div>
             ) : notifications.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-10 px-4 text-center text-zinc-500 dark:text-zinc-400">

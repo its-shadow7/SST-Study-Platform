@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState, useCallback, useImperativeHandle } from 'react';
-import { api } from '@/services/apiClient';
 import { useTheme } from '@/context/ThemeContext';
 import {
   AnnotationAnchor,
@@ -7,21 +6,21 @@ import {
   BridgeRect,
   HighlightRestoreItem,
   LectureOutlineItem,
-  LectureToParentMessage,
   ParentToLectureMessage,
   isLectureToParentMessage,
 } from '@sst/lecture-bridge';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
 import { Skeleton } from '@/shared/ui';
+import {
+  HIGHLIGHT_BATCH_MAX_BYTES,
+  RESTORE_ACK_TIMEOUT_MS,
+  chunkHighlightRestoreBatches,
+  findScrollContainer,
+} from './bridgeUtils';
+import { ContentSessionResponse, useContentSession } from './useContentSession';
 
-export interface ContentSessionResponse {
-  note_id: string;
-  version: number;
-  entry_url: string;
-  expires_at: string;
-  bridge_protocol_version: number;
-  content_checksum: string;
-}
+export type { ContentSessionResponse };
+export { chunkHighlightRestoreBatches };
 
 export interface IsolatedLectureFrameHandle {
   navigateToSection: (sectionId: string) => void;
@@ -40,64 +39,7 @@ interface IsolatedLectureFrameProps {
   onHighlightHover?: (annotationId: string, rect: BridgeRect) => void;
   onHighlightHoverEnd?: (annotationId: string) => void;
   onHighlightsRestored?: (anchoredIds: string[], detachedIds: string[]) => void;
-}
-
-const HIGHLIGHT_BATCH_MAX_BYTES = 24_000;
-const ENVELOPE_OVERHEAD_BYTES = 160;
-const READY_TIMEOUT_MS = 15_000;
-const RESTORE_ACK_TIMEOUT_MS = 5_000;
-const MAX_TIMEOUT_DELAY_MS = 2_000_000_000;
-
-function findScrollContainer(el: HTMLElement | null): HTMLElement | Window {
-  let curr = el?.parentElement || null;
-  while (curr) {
-    try {
-      const style = window.getComputedStyle(curr);
-      if (
-        (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
-        curr.scrollHeight > curr.clientHeight
-      ) {
-        return curr;
-      }
-    } catch {
-      // ignore computedStyle failures
-    }
-    curr = curr.parentElement;
-  }
-  return window;
-}
-
-function utf8ByteLength(value: string): number {
-  if (typeof TextEncoder !== 'undefined') {
-    return new TextEncoder().encode(value).length;
-  }
-  return value.length;
-}
-
-export function chunkHighlightRestoreBatches(
-  highlights: HighlightRestoreItem[],
-  maxBytes = HIGHLIGHT_BATCH_MAX_BYTES
-): HighlightRestoreItem[][] {
-  if (highlights.length === 0) return [[]];
-  const batches: HighlightRestoreItem[][] = [];
-  let current: HighlightRestoreItem[] = [];
-  let currentBytes = ENVELOPE_OVERHEAD_BYTES;
-
-  for (const item of highlights) {
-    const itemBytes = utf8ByteLength(JSON.stringify(item)) + 1;
-    if (current.length > 0 && currentBytes + itemBytes > maxBytes) {
-      batches.push(current);
-      current = [item];
-      currentBytes = ENVELOPE_OVERHEAD_BYTES + itemBytes;
-    } else {
-      current.push(item);
-      currentBytes += itemBytes;
-    }
-  }
-  if (current.length > 0) {
-    batches.push(current);
-  }
-  return batches;
+  onFrameReady?: () => void;
 }
 
 export const IsolatedLectureFrame = React.forwardRef<
@@ -116,13 +58,15 @@ export const IsolatedLectureFrame = React.forwardRef<
       onHighlightHover,
       onHighlightHoverEnd,
       onHighlightsRestored,
+      onFrameReady,
     },
     ref
   ) => {
     const { resolvedTheme } = useTheme();
     const iframeRef = useRef<HTMLIFrameElement | null>(null);
     const portRef = useRef<MessagePort | null>(null);
-    const sessionReqIdRef = useRef<number>(0);
+    const handshakeCompletedRef = useRef<boolean>(false);
+    const droppedRestoreAcksRef = useRef<number>(0);
     const pendingRestoreBatchesRef = useRef<
       Array<{ remaining: number; anchored: string[]; detached: string[]; timerId?: number }>
     >([]);
@@ -130,7 +74,6 @@ export const IsolatedLectureFrame = React.forwardRef<
     const pendingJumpAnnotationIdRef = useRef<string | null>(null);
     const outlineItemsRef = useRef<LectureOutlineItem[]>([]);
     const lastActiveSectionRef = useRef<string>('');
-    const lastLectureKeyRef = useRef<string>(`${noteId}:${version ?? ''}`);
     const themeRef = useRef(resolvedTheme);
     themeRef.current = resolvedTheme;
     const callbacksRef = useRef({
@@ -141,6 +84,7 @@ export const IsolatedLectureFrame = React.forwardRef<
       onHighlightHover,
       onHighlightHoverEnd,
       onHighlightsRestored,
+      onFrameReady,
     });
     callbacksRef.current = {
       onOutlineChange,
@@ -150,19 +94,10 @@ export const IsolatedLectureFrame = React.forwardRef<
       onHighlightHover,
       onHighlightHoverEnd,
       onHighlightsRestored,
+      onFrameReady,
     };
 
-    const [session, setSession] = useState<ContentSessionResponse | null>(null);
-    const [loading, setLoading] = useState<boolean>(true);
-    const [error, setError] = useState<string | null>(null);
-    const [frameReady, setFrameReady] = useState<boolean>(false);
-    const [readyTimedOut, setReadyTimedOut] = useState<boolean>(false);
-    const [sessionExpired, setSessionExpired] = useState<boolean>(false);
     const [frameHeight, setFrameHeight] = useState<number | null>(null);
-
-    const sendToLecture = useCallback((msg: ParentToLectureMessage) => {
-      portRef.current?.postMessage(msg);
-    }, []);
 
     const clearPendingRestoreTimers = useCallback(() => {
       pendingRestoreBatchesRef.current.forEach((entry) => {
@@ -171,6 +106,62 @@ export const IsolatedLectureFrame = React.forwardRef<
         }
       });
       pendingRestoreBatchesRef.current = [];
+    }, []);
+
+    const resetBridgeState = useCallback(
+      (lectureChanged: boolean) => {
+        setFrameHeight(null);
+        clearPendingRestoreTimers();
+        droppedRestoreAcksRef.current = 0;
+        handshakeCompletedRef.current = false;
+        queuedHighlightsRef.current = null;
+        pendingJumpAnnotationIdRef.current = null;
+        outlineItemsRef.current = [];
+        lastActiveSectionRef.current = '';
+        if (lectureChanged) {
+          callbacksRef.current.onOutlineChange?.([]);
+          callbacksRef.current.onActiveSectionChange?.('');
+        }
+        if (portRef.current) {
+          portRef.current.onmessage = null;
+          portRef.current.close();
+          portRef.current = null;
+        }
+      },
+      [clearPendingRestoreTimers]
+    );
+
+    const {
+      session,
+      loading,
+      error,
+      setError,
+      frameReady,
+      setFrameReady,
+      readyTimedOut,
+      setReadyTimedOut,
+      sessionExpired,
+      fetchSession,
+    } = useContentSession({
+      noteId,
+      version,
+      onResetSession: resetBridgeState,
+    });
+
+    useEffect(() => {
+      return () => {
+        clearPendingRestoreTimers();
+        handshakeCompletedRef.current = false;
+        if (portRef.current) {
+          portRef.current.onmessage = null;
+          portRef.current.close();
+          portRef.current = null;
+        }
+      };
+    }, [clearPendingRestoreTimers]);
+
+    const sendToLecture = useCallback((msg: ParentToLectureMessage) => {
+      portRef.current?.postMessage(msg);
     }, []);
 
     const flushPendingJump = useCallback(() => {
@@ -225,6 +216,7 @@ export const IsolatedLectureFrame = React.forwardRef<
           const idx = pendingRestoreBatchesRef.current.indexOf(entry);
           if (idx === -1) return;
           pendingRestoreBatchesRef.current.splice(idx, 1);
+          droppedRestoreAcksRef.current += entry.remaining;
           callbacksRef.current.onHighlightsRestored?.(
             Array.from(new Set(entry.anchored)),
             Array.from(new Set(entry.detached))
@@ -275,105 +267,6 @@ export const IsolatedLectureFrame = React.forwardRef<
       }),
       [sendToLecture, dispatchRestoreHighlights]
     );
-
-    const fetchSession = useCallback(async () => {
-      const reqId = ++sessionReqIdRef.current;
-      const lectureKey = `${noteId}:${version ?? ''}`;
-      setLoading(true);
-      setSession(null);
-      setError(null);
-      setReadyTimedOut(false);
-      setSessionExpired(false);
-      setFrameReady(false);
-      setFrameHeight(null);
-      clearPendingRestoreTimers();
-      queuedHighlightsRef.current = null;
-      pendingJumpAnnotationIdRef.current = null;
-      outlineItemsRef.current = [];
-      lastActiveSectionRef.current = '';
-      if (lastLectureKeyRef.current !== lectureKey) {
-        lastLectureKeyRef.current = lectureKey;
-        callbacksRef.current.onOutlineChange?.([]);
-        callbacksRef.current.onActiveSectionChange?.('');
-      }
-      portRef.current?.close();
-      portRef.current = null;
-
-      try {
-        const suffix = version ? `?version=${encodeURIComponent(String(version))}` : '';
-        const res = await api.post<ContentSessionResponse>(
-          `/api/notes/${encodeURIComponent(noteId)}/content-session${suffix}`
-        );
-        if (reqId !== sessionReqIdRef.current) return;
-        setSession(res);
-      } catch (err: any) {
-        if (reqId !== sessionReqIdRef.current) return;
-        setSession(null);
-        setError(err?.message || 'Could not authorize isolated lecture session.');
-      } finally {
-        if (reqId === sessionReqIdRef.current) {
-          setLoading(false);
-        }
-      }
-    }, [noteId, version, clearPendingRestoreTimers]);
-
-    useEffect(() => {
-      fetchSession();
-      return () => {
-        sessionReqIdRef.current += 1;
-        clearPendingRestoreTimers();
-        portRef.current?.close();
-        portRef.current = null;
-      };
-    }, [fetchSession, clearPendingRestoreTimers]);
-
-    // 15s ready-timeout while waiting for sst:bridge:ready
-    useEffect(() => {
-      if (loading || error || !session || frameReady) {
-        return;
-      }
-      const timer = window.setTimeout(() => {
-        setReadyTimedOut(true);
-      }, READY_TIMEOUT_MS);
-      return () => window.clearTimeout(timer);
-    }, [loading, error, session, frameReady]);
-
-    // Detect capability expiration on background tab return AND active foreground reading
-    useEffect(() => {
-      if (!session?.expires_at) return;
-      const expiresMs = Date.parse(session.expires_at);
-      if (!Number.isFinite(expiresMs)) return;
-
-      const onVisibilityChange = () => {
-        if (document.visibilityState !== 'visible') return;
-        if (Date.now() >= expiresMs) {
-          setSessionExpired(true);
-        }
-      };
-      document.addEventListener('visibilitychange', onVisibilityChange);
-
-      let expiryTimer: number | undefined;
-      const scheduleForegroundExpiry = () => {
-        const remaining = expiresMs - Date.now();
-        if (remaining <= 0) return;
-        const delay = Math.min(MAX_TIMEOUT_DELAY_MS, remaining);
-        expiryTimer = window.setTimeout(() => {
-          if (Date.now() >= expiresMs) {
-            setSessionExpired(true);
-          } else {
-            scheduleForegroundExpiry();
-          }
-        }, delay);
-      };
-      scheduleForegroundExpiry();
-
-      return () => {
-        document.removeEventListener('visibilitychange', onVisibilityChange);
-        if (expiryTimer !== undefined) {
-          window.clearTimeout(expiryTimer);
-        }
-      };
-    }, [session?.expires_at]);
 
     // Parent viewport TOC scrollspy for cross-origin isolated HTML lectures
     useEffect(() => {
@@ -474,6 +367,10 @@ export const IsolatedLectureFrame = React.forwardRef<
             scrollToIframeTop(msg.top, msg.behavior || 'smooth');
             break;
           case 'sst:bridge:highlights_restored': {
+            if (droppedRestoreAcksRef.current > 0) {
+              droppedRestoreAcksRef.current -= 1;
+              return;
+            }
             const pending = pendingRestoreBatchesRef.current[0];
             if (pending) {
               pending.anchored.push(...msg.anchoredIds);
@@ -511,44 +408,61 @@ export const IsolatedLectureFrame = React.forwardRef<
         if (!win || event.source !== win) {
           return;
         }
+        // Sandboxed iframes without allow-same-origin always emit opaque 'null' origin
+        if (event.origin !== 'null') {
+          return;
+        }
         if (!isLectureToParentMessage(event.data)) {
           return;
         }
 
-        if (event.data.type === 'sst:bridge:ready') {
-          portRef.current?.close();
-          const channel = new MessageChannel();
-          portRef.current = channel.port1;
-          channel.port1.onmessage = (portEvent) => handleBridgePayload(portEvent.data);
-          channel.port1.start();
-
-          const reducedMotion = Boolean(
-            typeof window.matchMedia === 'function' &&
-              window.matchMedia('(prefers-reduced-motion: reduce)').matches
-          );
-          const initMsg: ParentToLectureMessage = {
-            type: 'sst:bridge:init',
-            protocolVersion: BRIDGE_PROTOCOL_VERSION,
-            theme: themeRef.current,
-            settings: { reducedMotion },
-          };
-          win.postMessage(initMsg, '*', [channel.port2]);
-          setReadyTimedOut(false);
-          setFrameReady(true);
-          if (queuedHighlightsRef.current) {
-            dispatchRestoreHighlights(queuedHighlightsRef.current);
-          } else {
-            flushPendingJump();
-          }
+        if (event.data.type !== 'sst:bridge:ready') {
+          // Reject all non-ready window.message payloads (before and after handshake);
+          // protocol messages must arrive exclusively over the transferred MessagePort.
           return;
         }
+        if (handshakeCompletedRef.current) {
+          return;
+        }
+        handshakeCompletedRef.current = true;
+        if (portRef.current) {
+          portRef.current.onmessage = null;
+          portRef.current.close();
+        }
+        const channel = new MessageChannel();
+        portRef.current = channel.port1;
+        channel.port1.onmessage = (portEvent) => {
+          if (portRef.current !== channel.port1) {
+            return;
+          }
+          handleBridgePayload(portEvent.data);
+        };
+        channel.port1.start();
 
-        handleBridgePayload(event.data);
+        const reducedMotion = Boolean(
+          typeof window.matchMedia === 'function' &&
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        );
+        const initMsg: ParentToLectureMessage = {
+          type: 'sst:bridge:init',
+          protocolVersion: BRIDGE_PROTOCOL_VERSION,
+          theme: themeRef.current,
+          settings: { reducedMotion },
+        };
+        win.postMessage(initMsg, '*', [channel.port2]);
+        setReadyTimedOut(false);
+        setFrameReady(true);
+        callbacksRef.current.onFrameReady?.();
+        if (queuedHighlightsRef.current) {
+          dispatchRestoreHighlights(queuedHighlightsRef.current);
+        } else {
+          flushPendingJump();
+        }
       };
 
       window.addEventListener('message', onWindowMessage);
       return () => window.removeEventListener('message', onWindowMessage);
-    }, [dispatchRestoreHighlights, flushPendingJump]);
+    }, [dispatchRestoreHighlights, flushPendingJump, setFrameReady, setReadyTimedOut]);
 
     // Sync theme changes into active lecture bridge
     useEffect(() => {
@@ -584,7 +498,7 @@ export const IsolatedLectureFrame = React.forwardRef<
           </p>
           <button
             type="button"
-            onClick={fetchSession}
+            onClick={() => void fetchSession()}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium transition-colors"
           >
             <RotateCcw className="w-3.5 h-3.5" />
@@ -609,7 +523,7 @@ export const IsolatedLectureFrame = React.forwardRef<
             </div>
             <button
               type="button"
-              onClick={fetchSession}
+              onClick={() => void fetchSession()}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition-colors"
             >
               <RotateCcw className="w-3.5 h-3.5" />
@@ -618,6 +532,7 @@ export const IsolatedLectureFrame = React.forwardRef<
           </div>
         )}
         <iframe
+          key={session.entry_url}
           ref={iframeRef}
           src={session.entry_url}
           title={title}

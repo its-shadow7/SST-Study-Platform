@@ -67,6 +67,8 @@ export const CommentSection: React.FC<CommentSectionProps> = ({ noteId }) => {
     flatComments,
     threadedTree,
     loading,
+    initialLoadError,
+    retryLoad,
     sortMode,
     setSortMode,
     hasMore,
@@ -217,6 +219,21 @@ export const CommentSection: React.FC<CommentSectionProps> = ({ noteId }) => {
           <div className="flex items-center justify-center py-10 text-zinc-500 dark:text-zinc-400 gap-2">
             <Loader2 className="w-4 h-4 animate-spin text-zinc-400" />
             <span className="text-xs">Loading comments...</span>
+          </div>
+        ) : initialLoadError && threadedTree.length === 0 ? (
+          <div
+            role="alert"
+            className="py-8 px-4 text-center rounded-xl border border-rose-500/30 bg-rose-500/5 space-y-2.5"
+          >
+            <AlertTriangle className="w-5 h-5 text-rose-500 mx-auto" />
+            <p className="text-xs font-medium text-zinc-800 dark:text-zinc-200">{initialLoadError}</p>
+            <button
+              type="button"
+              onClick={() => void retryLoad()}
+              className="px-3 py-1.5 rounded-lg border border-rose-500/30 bg-white dark:bg-white/10 text-xs font-medium text-rose-700 dark:text-rose-200 hover:bg-rose-50 dark:hover:bg-white/20 transition-colors"
+            >
+              Retry
+            </button>
           </div>
         ) : threadedTree.length === 0 ? (
           <div className="py-10 text-center rounded-xl border border-zinc-200/80 dark:border-white/5 bg-zinc-50/40 dark:bg-transparent space-y-2">

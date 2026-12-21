@@ -19,7 +19,8 @@
 
 ### `/api/health/ready` Returns `503`
 - `ENVIRONMENT=production` fails closed if MongoDB `ping` fails at startup or during readiness checks.
-- Verify `MONGODB_URI`, IP allowlisting on MongoDB Atlas, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, and RS256 keypair env vars.
+- Check the JSON response keys `mongodb`, `redis`, and `catalogue`: `catalogue` returns degraded if zero approved lectures exist in the database (run `python scripts/seed_db.py`).
+- Verify `MONGODB_URI`, IP allowlisting on MongoDB Atlas, `UPSTASH_REDIS_REST_URL` (`https://`), `UPSTASH_REDIS_REST_TOKEN`, and RS256 keypair env vars.
 
 ### HTML Lecture Iframe Fails to Load or Times Out
 - Verify `CONTENT_ORIGIN` matches the deployed Cloudflare Worker URL (no trailing slash) and `APP_ORIGIN` in `wrangler.toml` is a valid `http://` or `https://` URL (the Worker validates `APP_ORIGIN` via `new URL(...)` and fails closed with `500` if malformed).

@@ -3,6 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
+import 'katex/dist/katex.min.css';
 import rehypeSanitize from 'rehype-sanitize';
 import { commentSanitizeSchema, isSafeCommentHref } from './commentSanitize';
 import {
@@ -130,6 +131,7 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
 
           {isAuthor && !isDeleted && (
             <button
+              type="button"
               onClick={() => onDelete(comment.id)}
               title="Delete comment"
               aria-label="Delete comment"
@@ -206,6 +208,8 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
           <div className="pl-10 pt-1 flex items-center gap-3 text-xs">
             <div className="inline-flex items-center rounded-lg border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-white/[0.02]">
               <button
+                type="button"
+                aria-pressed={isUpvoted}
                 onClick={() => onVote(comment.id, 'upvote')}
                 title="Upvote"
                 aria-label="Upvote comment"
@@ -231,6 +235,8 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
               </span>
 
               <button
+                type="button"
+                aria-pressed={isDownvoted}
                 onClick={() => onVote(comment.id, 'downvote')}
                 title="Downvote"
                 aria-label="Downvote comment"
@@ -246,6 +252,7 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
 
             {currentUserId && (
               <button
+                type="button"
                 onClick={() => setIsReplying((prev) => !prev)}
                 className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-transparent hover:border-zinc-200 dark:hover:border-white/10 text-xs transition-colors ${
                   isReplying
@@ -260,6 +267,7 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
 
             {!isAuthor && (
               <button
+                type="button"
                 onClick={() => onReport(comment.id)}
                 title="Report comment"
                 aria-label="Report comment"
@@ -280,6 +288,7 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
             className="rounded-xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-transparent p-3 focus-within:border-zinc-400 dark:focus-within:border-white/20 shadow-sm dark:shadow-none transition-colors"
           >
             <textarea
+              aria-label={`Reply to @${comment.username || 'student'}`}
               value={replyContent}
               onChange={(e) => setReplyContent(e.target.value)}
               onKeyDown={handleReplyKeyDown}

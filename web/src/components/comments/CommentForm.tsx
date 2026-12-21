@@ -38,6 +38,7 @@ export const CommentForm: React.FC<CommentFormProps> = ({
         <div className="flex items-start gap-3">
           <CommentAvatar avatarUrl={user.avatar_url} name={user.username || user.display_name} />
           <textarea
+            aria-label="Write a comment"
             value={value}
             onChange={(e) => onChange(e.target.value)}
             onKeyDown={handleKeyDown}

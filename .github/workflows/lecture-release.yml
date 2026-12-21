@@ -34,7 +34,7 @@ jobs:
   release-lecture:
     name: Release Private Lecture to Production
     runs-on: ubuntu-latest
-    environment: production
+    environment: production-release
     timeout-minutes: 20
 
     steps:
@@ -75,7 +75,7 @@ jobs:
             fi
           fi
           if [ -n "$missing" ]; then
-            echo "::error::Missing required production environment secrets:$missing"
+            echo "::error::Missing required production-release environment secrets:$missing"
             exit 1
           fi
           echo "RELEASE_ACTOR=${GITHUB_ACTOR}" >> "$GITHUB_ENV"

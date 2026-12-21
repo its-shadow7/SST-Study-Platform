@@ -260,15 +260,31 @@ function findUnambiguousMatch(
     return { start: idx, end: idx + target.length };
   }
 
-  // Multiple occurrences: score by prefix + suffix exact overlap
+  // Multiple occurrences: score by prefix + suffix exact or normalized-whitespace overlap
   const scored = occurrences.map((idx) => {
     const actualPrefix = fullText.slice(Math.max(0, idx - CONTEXT_CHARS), idx);
     const actualSuffix = fullText.slice(idx + target.length, idx + target.length + CONTEXT_CHARS);
     let score = 0;
-    if (item.prefix && actualPrefix.endsWith(item.prefix.slice(-Math.min(24, item.prefix.length)))) {
+    const prefixExact = Boolean(
+      item.prefix && actualPrefix.endsWith(item.prefix.slice(-Math.min(24, item.prefix.length)))
+    );
+    const normItemPrefix = item.prefix ? normalizeWs(item.prefix) : '';
+    const prefixNormalized = Boolean(
+      normItemPrefix.length > 0 &&
+        normalizeWs(actualPrefix).endsWith(normItemPrefix.slice(-24))
+    );
+    if (prefixExact || prefixNormalized) {
       score += 2;
     }
-    if (item.suffix && actualSuffix.startsWith(item.suffix.slice(0, Math.min(24, item.suffix.length)))) {
+    const suffixExact = Boolean(
+      item.suffix && actualSuffix.startsWith(item.suffix.slice(0, Math.min(24, item.suffix.length)))
+    );
+    const normItemSuffix = item.suffix ? normalizeWs(item.suffix) : '';
+    const suffixNormalized = Boolean(
+      normItemSuffix.length > 0 &&
+        normalizeWs(actualSuffix).startsWith(normItemSuffix.slice(0, 24))
+    );
+    if (suffixExact || suffixNormalized) {
       score += 2;
     }
     if (typeof item.startOffset === 'number' && idx === item.startOffset) {

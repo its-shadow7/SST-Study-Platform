@@ -123,6 +123,7 @@ describe('Phase 9 StudioVersionManager & Courses (TermsPage)', () => {
     expect((rollbackButtons[1] as HTMLButtonElement).disabled).toBe(false);
 
     fireEvent.click(rollbackButtons[1]);
+    fireEvent.click(screen.getByRole('button', { name: /Confirm v1/i }));
     await waitFor(() =>
       expect(postSpy).toHaveBeenCalledWith('/api/notes/cn-t5-l06/versions/1/rollback')
     );

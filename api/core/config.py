@@ -1,4 +1,5 @@
 import base64
+import importlib.util
 import os
 from typing import List, Literal, Optional
 from urllib.parse import urlparse
@@ -25,7 +26,7 @@ def _env_opt_bool(key: str) -> Optional[bool]:
         return True
     if val in ("false", "0", "no"):
         return False
-    return None
+    raise ValueError(f"Invalid boolean value for {key}: expected true/false/1/0/yes/no.")
 
 
 def _env_int(key: str, default: int) -> int:
@@ -175,6 +176,41 @@ class Settings(BaseModel):
             or os.getenv("VERCEL_ENV", "").lower() == "production"
         )
 
+    @property
+    def is_deployed(self) -> bool:
+        return (
+            self.is_production
+            or bool(os.getenv("VERCEL"))
+            or self.ENVIRONMENT.lower() in ("staging", "preview")
+        )
+
+    @staticmethod
+    def _validate_https_origin(raw_url: str, label: str):
+        """Validates a strict https:// origin URL (no path/query/fragment/credentials/localhost)."""
+        val = (raw_url or "").strip()
+        if not val:
+            return None, f"{label} (must be a non-localhost https:// origin in production)"
+        try:
+            parsed = urlparse(val)
+            port = parsed.port
+        except ValueError:
+            return None, f"{label} (invalid URL or port)"
+        host = (parsed.hostname or "").lower()
+        if (
+            parsed.scheme != "https"
+            or not host
+            or host in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in ("", "/")
+            or parsed.params
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None, f"{label} (must be a non-localhost https:// origin without path/query/credentials)"
+        norm_port = 443 if port is None else port
+        return (parsed.scheme.lower(), host, norm_port), None
+
     def _validate_rsa_keypair(self) -> Optional[str]:
         """Verifies base64-encoded PEM strings parse as a matching RSA private/public keypair."""
         try:
@@ -214,6 +250,14 @@ class Settings(BaseModel):
             missing.append("MONGODB_URI")
         if not self.UPSTASH_REDIS_REST_URL.strip() or not self.UPSTASH_REDIS_REST_TOKEN.strip():
             missing.append("UPSTASH_REDIS_REST_URL/UPSTASH_REDIS_REST_TOKEN")
+        else:
+            try:
+                parsed_redis = urlparse(self.UPSTASH_REDIS_REST_URL.strip())
+                _ = parsed_redis.port
+                if parsed_redis.scheme != "https" or not parsed_redis.hostname:
+                    missing.append("UPSTASH_REDIS_REST_URL (must be a valid https:// URL in production)")
+            except ValueError:
+                missing.append("UPSTASH_REDIS_REST_URL (invalid URL or port)")
         if not self.GOOGLE_CLIENT_ID.strip():
             missing.append("GOOGLE_CLIENT_ID")
         if not self.COOKIE_SECURE:
@@ -221,16 +265,9 @@ class Settings(BaseModel):
         if self.ALLOW_DEV_MOCK_LOGIN:
             missing.append("ALLOW_DEV_MOCK_LOGIN (must be false in production)")
 
-        origin = (self.APP_ORIGIN or "").strip()
-        parsed_origin = urlparse(origin)
-        origin_host = (parsed_origin.hostname or "").lower()
-        if (
-            not origin
-            or parsed_origin.scheme != "https"
-            or not origin_host
-            or origin_host in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
-        ):
-            missing.append("APP_ORIGIN (must be a non-localhost https:// origin in production)")
+        app_key, app_err = self._validate_https_origin(self.APP_ORIGIN, "APP_ORIGIN")
+        if app_err:
+            missing.append(app_err)
 
         if self.LECTURE_STORAGE_BACKEND == "local":
             missing.append("LECTURE_STORAGE_BACKEND (must be 'worker_assets' or 's3' in production)")
@@ -242,22 +279,45 @@ class Settings(BaseModel):
                 or not self.LECTURE_S3_SECRET_ACCESS_KEY.strip()
             ):
                 missing.append("LECTURE_S3_* (required only when LECTURE_STORAGE_BACKEND=s3)")
+            else:
+                try:
+                    parsed_s3 = urlparse(self.LECTURE_S3_ENDPOINT.strip())
+                    _ = parsed_s3.port
+                    if parsed_s3.scheme != "https" or not parsed_s3.hostname:
+                        missing.append("LECTURE_S3_ENDPOINT (must be a valid https:// URL in production)")
+                except ValueError:
+                    missing.append("LECTURE_S3_ENDPOINT (invalid URL or port)")
+
+        if self.OPENAI_MODERATION_ENABLED is True and not self.OPENAI_API_KEY.strip():
+            missing.append("OPENAI_API_KEY (required when OPENAI_MODERATION_ENABLED=true)")
+
+        if self.SMOKE_CLIENT_SECRET.strip() and len(self.SMOKE_CLIENT_SECRET.strip()) < 32:
+            missing.append("SMOKE_CLIENT_SECRET (min 32 chars when set)")
+
+        if self.SERVER_TIMING_DEBUG_TOKEN.strip() and len(self.SERVER_TIMING_DEBUG_TOKEN.strip()) < 24:
+            missing.append("SERVER_TIMING_DEBUG_TOKEN (min 24 chars when set)")
+
+        if self.SENTRY_DSN.strip():
+            try:
+                parsed_sentry = urlparse(self.SENTRY_DSN.strip())
+                _ = parsed_sentry.port
+                if parsed_sentry.scheme != "https" or not parsed_sentry.hostname:
+                    missing.append("SENTRY_DSN (must be a valid https:// DSN in production)")
+            except ValueError:
+                missing.append("SENTRY_DSN (invalid URL or port)")
+            if importlib.util.find_spec("sentry_sdk") is None:
+                missing.append(
+                    "SENTRY_DSN (sentry-sdk is not installed in api/requirements.txt; "
+                    "add pinned sentry-sdk[fastapi] or unset SENTRY_DSN)"
+                )
 
         if len((self.CONTENT_CAPABILITY_SECRET or "").strip()) < 32:
             missing.append("CONTENT_CAPABILITY_SECRET (min 32 chars)")
 
-        c_origin = (self.CONTENT_ORIGIN or "").strip()
-        parsed_c = urlparse(c_origin)
-        c_host = (parsed_c.hostname or "").lower()
-        app_key = (parsed_origin.scheme.lower(), origin_host, parsed_origin.port)
-        c_key = (parsed_c.scheme.lower(), c_host, parsed_c.port)
-        if (
-            not c_origin
-            or parsed_c.scheme != "https"
-            or not c_host
-            or c_host in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
-            or c_key == app_key
-        ):
+        c_key, c_err = self._validate_https_origin(self.CONTENT_ORIGIN, "CONTENT_ORIGIN")
+        if c_err:
+            missing.append("CONTENT_ORIGIN (must be a separate non-localhost https:// origin from APP_ORIGIN)")
+        elif app_key is not None and c_key == app_key:
             missing.append("CONTENT_ORIGIN (must be a separate non-localhost https:// origin from APP_ORIGIN)")
         return missing
 

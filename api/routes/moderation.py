@@ -70,6 +70,11 @@ def resolve_moderation_item(
 
     try:
         resolved = repos.comments.resolve_moderation(clean_id, action)
+    except KeyError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Comment '{clean_id}' not found.",
+        )
     except ValueError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

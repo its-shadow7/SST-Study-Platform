@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { HighlightColor } from '@sst/lecture-bridge';
 import { AnnotationCollection, AnnotationItem } from './annotationsService';
 import { StickyNote, Trash2, X } from 'lucide-react';
@@ -60,10 +60,14 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
     setCollectionId(initialAnnotation?.collection_id || '');
   }, [mode, initialAnnotation]);
 
-  const parsedTags = tagsText
-    .split(',')
-    .map((t) => t.trim().toLowerCase())
-    .filter(Boolean);
+  const parsedTags = useMemo(
+    () =>
+      tagsText
+        .split(',')
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean),
+    [tagsText]
+  );
 
   const handleSubmit = useCallback(() => {
     if (mode === 'create') {
@@ -111,8 +115,10 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
         const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
         const left = Math.max(12, Math.min(vw - 432, anchorRect.left + anchorRect.width / 2 - 210));
         if (placement === 'below') {
+          const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
+          const rawTop = Math.max(4, anchorRect.top + anchorRect.height);
           return {
-            top: Math.max(4, anchorRect.top + anchorRect.height),
+            top: vh < 240 ? Math.max(4, rawTop) : Math.min(vh - 220, rawTop),
             left,
           };
         }
@@ -209,6 +215,7 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
       {showNoteInput && (
         <div className="space-y-2 pt-1">
           <textarea
+            aria-label="Personal annotation note"
             value={note}
             onChange={(e) => setNote(e.target.value)}
             rows={2}
@@ -216,6 +223,7 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
             className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)]"
           />
           <input
+            aria-label="Annotation tags"
             type="text"
             value={tagsText}
             onChange={(e) => setTagsText(e.target.value)}

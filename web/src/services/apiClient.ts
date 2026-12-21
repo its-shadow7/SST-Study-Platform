@@ -73,6 +73,7 @@ let authEpoch = 0;
 let lastRefreshedState: { user: User; csrfToken: string; ts: number } | null = null;
 let refreshPromise: Promise<RefreshSessionResult> | null = null;
 let refreshIsForced = false;
+let sharedRefreshCleanupTimer: ReturnType<typeof setTimeout> | null = null;
 const authSyncListeners = new Set<(event: AuthSyncEvent) => void>();
 let broadcastChannel: BroadcastChannel | null = null;
 
@@ -80,45 +81,35 @@ export function getAuthEpoch(): number {
   return authEpoch;
 }
 
+function scrubLegacySharedRefreshStorage(): void {
+  if (typeof window === 'undefined') return;
+  safeStorageRemove(window.localStorage, SHARED_REFRESH_STORAGE_KEY);
+}
+
 function readSharedRefreshState(): { user: User; csrfToken: string; ts: number } | null {
   const now = Date.now();
   if (lastRefreshedState && now - lastRefreshedState.ts > RECENT_REFRESH_WINDOW_MS) {
     lastRefreshedState = null;
   }
-  if (typeof window === 'undefined') return lastRefreshedState;
-  const raw = safeStorageGet(window.localStorage, SHARED_REFRESH_STORAGE_KEY);
-  if (!raw) return lastRefreshedState;
-  try {
-    const parsed = JSON.parse(raw);
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      parsed.user &&
-      typeof parsed.csrfToken === 'string' &&
-      typeof parsed.ts === 'number'
-    ) {
-      if (now - parsed.ts > RECENT_REFRESH_WINDOW_MS) {
-        safeStorageRemove(window.localStorage, SHARED_REFRESH_STORAGE_KEY);
-        return lastRefreshedState;
-      }
-      if (!lastRefreshedState || parsed.ts >= lastRefreshedState.ts) {
-        lastRefreshedState = parsed;
-      }
-      return parsed;
-    }
-    safeStorageRemove(window.localStorage, SHARED_REFRESH_STORAGE_KEY);
-  } catch {
-    safeStorageRemove(window.localStorage, SHARED_REFRESH_STORAGE_KEY);
-  }
+  // Never read or persist auth user PII / CSRF tokens from localStorage;
+  // coordinate live tabs in memory via BroadcastChannel + Web Locks only.
   return lastRefreshedState;
 }
 
 function writeSharedRefreshState(state: { user: User; csrfToken: string; ts: number } | null): void {
-  if (typeof window === 'undefined') return;
+  if (sharedRefreshCleanupTimer !== null) {
+    clearTimeout(sharedRefreshCleanupTimer);
+    sharedRefreshCleanupTimer = null;
+  }
+  scrubLegacySharedRefreshStorage();
   if (state) {
-    safeStorageSet(window.localStorage, SHARED_REFRESH_STORAGE_KEY, JSON.stringify(state));
-  } else {
-    safeStorageRemove(window.localStorage, SHARED_REFRESH_STORAGE_KEY);
+    sharedRefreshCleanupTimer = setTimeout(() => {
+      sharedRefreshCleanupTimer = null;
+      if (lastRefreshedState && Date.now() - lastRefreshedState.ts >= RECENT_REFRESH_WINDOW_MS) {
+        lastRefreshedState = null;
+      }
+      scrubLegacySharedRefreshStorage();
+    }, RECENT_REFRESH_WINDOW_MS + 50);
   }
 }
 
@@ -164,6 +155,7 @@ function ensureBroadcastChannel(): BroadcastChannel | null {
 }
 
 if (typeof window !== 'undefined') {
+  scrubLegacySharedRefreshStorage();
   ensureBroadcastChannel();
 }
 
@@ -261,20 +253,24 @@ async function withCrossTabLock<T>(fn: () => Promise<T>): Promise<T> {
 
 /**
  * Deduplicated, cross-tab coordinated auth session refresh.
- * Calls /api/auth/refresh under Web Locks (when available), shares results via
- * localStorage + BroadcastChannel, protects against out-of-order responses, and
- * avoids false logouts on transient network/5xx errors.
+ * Calls /api/auth/refresh under Web Locks (when available), shares short-lived
+ * state strictly in memory via BroadcastChannel (never localStorage), protects
+ * against out-of-order responses, and avoids false logouts on transient network/5xx errors.
  */
 export async function refreshAuthSession(
   options: { force?: boolean } = {}
 ): Promise<RefreshSessionResult> {
   const force = Boolean(options.force);
-  if (refreshPromise && (!force || refreshIsForced)) {
-    return refreshPromise;
-  }
-  if (force && refreshPromise) {
-    // Wait for any in-flight unforced refresh to settle, then execute a forced network refresh.
-    await refreshPromise.catch(() => undefined);
+  const requestStartedAt = Date.now();
+  while (refreshPromise) {
+    if (!force || refreshIsForced) {
+      return refreshPromise;
+    }
+    // Wait for any in-flight unforced refresh to settle, then re-check before starting a forced one.
+    const settled = await refreshPromise.catch(() => undefined);
+    if (settled?.status === 'ok' && lastRefreshedState && lastRefreshedState.ts >= requestStartedAt) {
+      return settled;
+    }
   }
 
   refreshIsForced = force;

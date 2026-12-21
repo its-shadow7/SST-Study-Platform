@@ -63,6 +63,7 @@ export const BookmarksPage: React.FC<BookmarksPageProps> = ({ notesIndex }) => {
             Click the bookmark icon on any note while reading to add it to your personal study collection.
           </p>
           <button
+            type="button"
             onClick={() => navigate('/terms')}
             className="mt-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white transition-colors shadow-sm"
           >
@@ -93,6 +94,7 @@ export const BookmarksPage: React.FC<BookmarksPageProps> = ({ notesIndex }) => {
                     </td>
                     <td className="py-3.5 px-4 font-medium text-zinc-800 dark:text-zinc-200">
                       <button
+                        type="button"
                         onClick={() => handleOpenNote(item.note_id, item.note)}
                         className="text-left hover:text-blue-600 dark:hover:text-blue-400 transition-colors flex items-center gap-1.5"
                       >
@@ -108,6 +110,8 @@ export const BookmarksPage: React.FC<BookmarksPageProps> = ({ notesIndex }) => {
                     </td>
                     <td className="py-3.5 px-4 text-right">
                       <button
+                        type="button"
+                        aria-label={`Remove bookmark for ${item.note?.topic_title || item.note_id}`}
                         onClick={() => toggleBookmark(item.note_id, item.note?.topic_title)}
                         className="p-1.5 rounded text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition-colors"
                         title="Remove bookmark"

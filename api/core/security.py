@@ -218,8 +218,59 @@ def consume_login_nonce(nonce: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# JWT key identifier (single-keypair fingerprint)
+# Cached RSA key objects & key identifier (single-keypair fingerprint)
 # ---------------------------------------------------------------------------
+_rsa_key_cache_lock = threading.Lock()
+_cached_priv_b64: Optional[str] = None
+_cached_priv_key: Any = None
+_cached_pub_b64: Optional[str] = None
+_cached_pub_key: Any = None
+_cached_kid: Optional[str] = None
+
+
+def _get_cached_private_key() -> Any:
+    global _cached_priv_b64, _cached_priv_key
+    raw_b64 = (settings.JWT_PRIVATE_KEY_B64 or "").strip()
+    if not raw_b64:
+        return None
+    if raw_b64 == _cached_priv_b64 and _cached_priv_key is not None:
+        return _cached_priv_key
+    with _rsa_key_cache_lock:
+        if raw_b64 == _cached_priv_b64 and _cached_priv_key is not None:
+            return _cached_priv_key
+        from cryptography.hazmat.primitives import serialization
+
+        pem_bytes = settings.get_private_key_pem()
+        if not pem_bytes:
+            return None
+        key_obj = serialization.load_pem_private_key(pem_bytes, password=None)
+        _cached_priv_b64 = raw_b64
+        _cached_priv_key = key_obj
+        return key_obj
+
+
+def _get_cached_public_key() -> Any:
+    global _cached_pub_b64, _cached_pub_key, _cached_kid
+    raw_b64 = (settings.JWT_PUBLIC_KEY_B64 or "").strip()
+    if not raw_b64:
+        return None
+    if raw_b64 == _cached_pub_b64 and _cached_pub_key is not None:
+        return _cached_pub_key
+    with _rsa_key_cache_lock:
+        if raw_b64 == _cached_pub_b64 and _cached_pub_key is not None:
+            return _cached_pub_key
+        from cryptography.hazmat.primitives import serialization
+
+        pem_bytes = settings.get_public_key_pem()
+        if not pem_bytes:
+            return None
+        key_obj = serialization.load_pem_public_key(pem_bytes)
+        _cached_pub_b64 = raw_b64
+        _cached_pub_key = key_obj
+        _cached_kid = hashlib.sha256(pem_bytes).hexdigest()[:16]
+        return key_obj
+
+
 def _derive_kid() -> str:
     """
     Returns a deterministic 16-hex SHA-256 fingerprint of the active RS256 public key
@@ -228,6 +279,11 @@ def _derive_kid() -> str:
     15-minute access tokens so clients re-mint tokens via /api/auth/refresh, while
     MongoDB `users` remains authoritative for roles and account status.
     """
+    raw_b64 = (settings.JWT_PUBLIC_KEY_B64 or "").strip()
+    if not raw_b64:
+        return "default"
+    if raw_b64 == _cached_pub_b64 and _cached_kid is not None:
+        return _cached_kid
     pem = settings.get_public_key_pem()
     if not pem:
         return "default"
@@ -354,15 +410,20 @@ def verify_google_id_token(token_str: str, expected_nonce: Optional[str] = None)
     return id_info
 
 
-def create_access_jwt(sub: str, email: str, role: Optional[str] = None) -> str:
+def create_access_jwt(
+    sub: str,
+    email: str,
+    role: Optional[str] = None,
+    token_version: int = 0,
+) -> str:
     """
     Creates a 15-minute RS256 signed access JWT.
-    Claims: sub, email, role, iss, aud, iat, exp, jti, plus informational `kid` header
-    (SHA-256 fingerprint of the active public key).
-    Admins receive role 'admin'; students receive role 'sst_student'.
+    Claims: sub, email, role, tv (monotonic revocation version), iss, aud, iat, exp, jti,
+    plus informational `kid` header (SHA-256 fingerprint of the active public key).
+    MongoDB `users.role` and `users.token_version` remain authoritative on every request.
     """
-    pem_bytes = settings.get_private_key_pem()
-    if not pem_bytes:
+    priv_key = _get_cached_private_key()
+    if priv_key is None:
         raise RuntimeError("JWT_PRIVATE_KEY_B64 is not configured.")
 
     now = datetime.now(timezone.utc)
@@ -376,7 +437,7 @@ def create_access_jwt(sub: str, email: str, role: Optional[str] = None) -> str:
     }
 
     is_admin = role == "admin" or is_special_email(email)
-    jwt_role = "admin" if is_admin else "sst_student"
+    jwt_role = "admin" if is_admin else ("moderator" if role == "moderator" else "sst_student")
 
     payload = {
         "iss": settings.JWT_ISSUER,
@@ -384,6 +445,7 @@ def create_access_jwt(sub: str, email: str, role: Optional[str] = None) -> str:
         "sub": sub,
         "email": email,
         "role": jwt_role,
+        "tv": max(0, int(token_version)),
         "batch_year": batch_info["batch_year"],
         "year_of_study": batch_info["year_of_study"],
         "max_allowed_term": batch_info["max_allowed_term"],
@@ -394,7 +456,7 @@ def create_access_jwt(sub: str, email: str, role: Optional[str] = None) -> str:
 
     return jwt.encode(
         payload,
-        pem_bytes,
+        priv_key,
         algorithm="RS256",
         headers={"kid": kid}
     )
@@ -405,8 +467,8 @@ def create_smoke_readonly_jwt(ttl_seconds: int = 120) -> str:
     Creates a short-lived RS256 access JWT scoped strictly to read-only smoke checks.
     Cannot be used for mutations (POST/PATCH/DELETE) or moderator/admin routes.
     """
-    pem_bytes = settings.get_private_key_pem()
-    if not pem_bytes:
+    priv_key = _get_cached_private_key()
+    if priv_key is None:
         raise RuntimeError("JWT_PRIVATE_KEY_B64 is not configured.")
 
     now = datetime.now(timezone.utc)
@@ -424,18 +486,18 @@ def create_smoke_readonly_jwt(ttl_seconds: int = 120) -> str:
         "exp": int(exp.timestamp()),
         "jti": secrets.token_hex(16),
     }
-    return jwt.encode(payload, pem_bytes, algorithm="RS256", headers={"kid": kid})
+    return jwt.encode(payload, priv_key, algorithm="RS256", headers={"kid": kid})
 
 
 def decode_access_jwt(token_str: str) -> Dict:
-    pem_bytes = settings.get_public_key_pem()
-    if not pem_bytes:
+    pub_key = _get_cached_public_key()
+    if pub_key is None:
         raise RuntimeError("JWT_PUBLIC_KEY_B64 is not configured.")
 
     try:
         claims = jwt.decode(
             token_str,
-            pem_bytes,
+            pub_key,
             algorithms=["RS256"],
             issuer=settings.JWT_ISSUER,
             audience=settings.JWT_AUDIENCE,
@@ -463,13 +525,13 @@ def decode_access_jwt(token_str: str) -> Dict:
 
 def extract_sub_from_expired_or_valid_jwt(token_str: str) -> Optional[str]:
     """Verifies RS256 signature, issuer, and audience (ignoring exp) to identify logout callers."""
-    pem_bytes = settings.get_public_key_pem()
-    if not pem_bytes or not token_str:
+    pub_key = _get_cached_public_key()
+    if pub_key is None or not token_str:
         return None
     try:
         claims = jwt.decode(
             token_str,
-            pem_bytes,
+            pub_key,
             algorithms=["RS256"],
             issuer=settings.JWT_ISSUER,
             audience=settings.JWT_AUDIENCE,
@@ -554,6 +616,16 @@ def _csrf_upstash_cmd(cmd: list) -> Any:
         )
 
 
+def _parse_csrf_value(raw_val: str) -> Tuple[str, str]:
+    """Parses `<sub_id>` (legacy/epoch 0) or `e<epoch>|<sub_id>` stored in Redis."""
+    clean = str(raw_val).strip()
+    if clean.startswith("e") and "|" in clean:
+        epoch_part, sub_part = clean[1:].split("|", 1)
+        if epoch_part.isdigit():
+            return sub_part.strip(), epoch_part
+    return clean, "0"
+
+
 def generate_csrf_token(sub: str) -> str:
     """Issues a session-bound synchronizer CSRF token persisted in a single backend."""
     clean_sub = (sub or "").strip()
@@ -565,7 +637,10 @@ def generate_csrf_token(sub: str) -> str:
     backend = _resolve_csrf_backend()
 
     if backend == "upstash":
-        res = _csrf_upstash_cmd(["SET", f"csrf:{token}", clean_sub, "EX", str(ttl)])
+        epoch_raw = _csrf_upstash_cmd(["GET", f"csrf_epoch:{clean_sub}"])
+        epoch = str(epoch_raw).strip() if epoch_raw is not None else "0"
+        stored_val = clean_sub if epoch == "0" else f"e{epoch}|{clean_sub}"
+        res = _csrf_upstash_cmd(["SET", f"csrf:{token}", stored_val, "EX", str(ttl)])
         if res is None:
             raise HTTPException(
                 status_code=503,
@@ -693,7 +768,11 @@ def validate_csrf(
         upstash_val = _csrf_upstash_cmd(["GET", f"csrf:{csrf_header}"])
         if upstash_val is None:
             raise HTTPException(status_code=403, detail="Forbidden: Unrecognised CSRF token.")
-        token_sub = str(upstash_val).strip()
+        token_sub, token_epoch = _parse_csrf_value(str(upstash_val))
+        current_epoch_raw = _csrf_upstash_cmd(["GET", f"csrf_epoch:{caller_sub}"])
+        current_epoch = str(current_epoch_raw).strip() if current_epoch_raw is not None else "0"
+        if token_sub == caller_sub and token_epoch != current_epoch:
+            raise HTTPException(status_code=403, detail="Forbidden: CSRF token has been revoked.")
     elif backend == "mongo":
         try:
             db = _get_csrf_mongo_db()
@@ -777,6 +856,44 @@ def invalidate_csrf_token(token: str) -> None:
 
     with _csrf_lock:
         _csrf_store.pop(clean, None)
+
+
+def revoke_all_csrf_tokens_for_sub(sub: str, *, best_effort: bool = False) -> None:
+    """
+    Revokes all active synchronizer CSRF tokens bound to `sub` across the active backend.
+    Uses an O(1) monotonic `csrf_epoch:{sub}` counter on Upstash Redis so tokens minted
+    before account deletion cannot be replayed after re-registration.
+    """
+    clean_sub = (sub or "").strip()
+    if not clean_sub:
+        return
+
+    with _csrf_lock:
+        stale_keys = [tok for tok, (t_sub, _) in _csrf_store.items() if t_sub == clean_sub]
+        for tok in stale_keys:
+            _csrf_store.pop(tok, None)
+
+    try:
+        db = _get_csrf_mongo_db()
+        if db is not None:
+            db[Collections.CSRF_TOKENS].delete_many({"sub": clean_sub})
+    except Exception as exc:
+        if best_effort:
+            logger.warning("Best-effort MongoDB CSRF bulk revocation failed: %s", exc)
+        else:
+            raise
+
+    if is_upstash_configured():
+        try:
+            epoch_key = f"csrf_epoch:{clean_sub}"
+            _csrf_upstash_cmd(["INCR", epoch_key])
+            epoch_ttl = max(_get_csrf_ttl_seconds() + 86400, 8 * 86400)
+            _csrf_upstash_cmd(["EXPIRE", epoch_key, str(epoch_ttl)])
+        except Exception as exc:
+            if best_effort:
+                logger.warning("Best-effort Upstash CSRF epoch revocation failed: %s", exc)
+            else:
+                raise
 
 
 def set_access_cookie(response: Response, access_token: str) -> None:

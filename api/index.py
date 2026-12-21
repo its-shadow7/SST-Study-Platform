@@ -134,7 +134,10 @@ if settings.SENTRY_DSN:
             before_send=_scrub_sentry_event,
         )
     except ImportError:
-        logger.warning("SENTRY_DSN is set but sentry-sdk is not installed; skipping Sentry initialization.")
+        logger.error(
+            "SENTRY_DSN is set but sentry-sdk is not installed in api/requirements.txt; "
+            "Sentry error tracking is disabled."
+        )
 
 
 def _init_dev_startup(db) -> None:
@@ -203,8 +206,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="SST Study Platform API",
     version="1.1",
-    docs_url=None if settings.is_production else "/api/docs",
-    openapi_url=None if settings.is_production else "/api/openapi.json",
+    docs_url=None if settings.is_deployed else "/api/docs",
+    openapi_url=None if settings.is_deployed else "/api/openapi.json",
     lifespan=lifespan,
 )
 
@@ -222,15 +225,15 @@ _DEV_CORS_ORIGINS = (
 def get_cors_allowed_origins(cfg=None) -> list[str]:
     """
     Resolves CORS allowed origins dynamically from runtime settings.
-    - Production: allows strictly the configured APP_ORIGIN (never localhost or '*').
-    - Development: allows APP_ORIGIN plus local development origins.
+    - Deployed (production/staging/Vercel): allows strictly the configured APP_ORIGIN (never localhost or '*').
+    - Local development: allows APP_ORIGIN plus local development origins.
     """
     active = cfg or settings
     origins: list[str] = []
     app_origin = (getattr(active, "APP_ORIGIN", "") or "").strip().rstrip("/")
     if app_origin and app_origin != "*":
         origins.append(app_origin)
-    if not getattr(active, "is_production", False):
+    if not (getattr(active, "is_deployed", False) or getattr(active, "is_production", False)):
         for dev_origin in _DEV_CORS_ORIGINS:
             if dev_origin not in origins:
                 origins.append(dev_origin)
@@ -444,7 +447,8 @@ class RequestContextLoggingMiddleware:
                         "duration_ms": duration_ms,
                         "timings": timings_dict,
                     }
-                )
+                ),
+                extra={"request_id": req_id},
             )
 
 
