@@ -468,15 +468,23 @@ describe('SST Lecture Bridge Protocol & Anchoring', () => {
     expect(outerMarks.map((m) => m.textContent).join('')).toBe('TCP three-way handshake ensures');
   });
 
-  it('initLectureBridge emits scroll_request, outline offsetTop, and deduplicates initial TOC messages', async () => {
+  it('initLectureBridge emits ready pre-init, sends toc/resize over MessagePort on init, deduplicates unchanged resize, and emits scroll_request', async () => {
     const { initLectureBridge } = await import('@sst/lecture-bridge');
     const originalParent = window.parent;
+    const originalScrollHeightDesc = Object.getOwnPropertyDescriptor(
+      document.documentElement,
+      'scrollHeight'
+    );
     const sentToParent: any[] = [];
     Object.defineProperty(window, 'parent', {
       configurable: true,
       value: {
         postMessage: (msg: any) => sentToParent.push(msg),
       },
+    });
+    Object.defineProperty(document.documentElement, 'scrollHeight', {
+      configurable: true,
+      value: 2400,
     });
 
     const root = document.createElement('div');
@@ -493,11 +501,11 @@ describe('SST Lecture Bridge Protocol & Anchoring', () => {
 
     const handle = initLectureBridge();
     try {
-      const tocMsgs = sentToParent.filter((m) => m.type === 'sst:bridge:toc');
-      expect(tocMsgs.length).toBe(1);
-      expect(tocMsgs[0].sections[1].offsetTop).toBe(420);
+      expect(sentToParent.some((m) => m.type === 'sst:bridge:ready')).toBe(true);
+      expect(sentToParent.filter((m) => m.type === 'sst:bridge:toc').length).toBe(0);
+      expect(sentToParent.filter((m) => m.type === 'sst:bridge:resize').length).toBe(0);
 
-      // Connect MessageChannel via sst:bridge:init -> identical outline must NOT spam a duplicate TOC
+      // Connect MessageChannel via sst:bridge:init -> toc and resize MUST be sent over MessagePort
       const channel = new MessageChannel();
       const portMsgs: any[] = [];
       channel.port1.onmessage = (ev) => portMsgs.push(ev.data);
@@ -511,6 +519,9 @@ describe('SST Lecture Bridge Protocol & Anchoring', () => {
         })
       );
 
+      // Unchanged window resize event must NOT bypass the threshold (or pass Event as truthy force)
+      window.dispatchEvent(new Event('resize'));
+
       channel.port1.postMessage({
         type: 'sst:bridge:navigate_section',
         protocolVersion: BRIDGE_PROTOCOL_VERSION,
@@ -518,7 +529,12 @@ describe('SST Lecture Bridge Protocol & Anchoring', () => {
       });
 
       await new Promise((r) => setTimeout(r, 25));
-      expect(portMsgs.filter((m) => m.type === 'sst:bridge:toc').length).toBe(0);
+      const tocMsgs = portMsgs.filter((m) => m.type === 'sst:bridge:toc');
+      expect(tocMsgs.length).toBe(1);
+      expect(tocMsgs[0].sections[1].offsetTop).toBe(420);
+      const resizeMsgs = portMsgs.filter((m) => m.type === 'sst:bridge:resize');
+      expect(resizeMsgs.length).toBe(1);
+      expect(resizeMsgs[0].height).toBe(2400);
       const scrollReq = portMsgs.find((m) => m.type === 'sst:bridge:scroll_request');
       expect(scrollReq).toBeTruthy();
       expect(scrollReq.top).toBe(420);
@@ -527,6 +543,11 @@ describe('SST Lecture Bridge Protocol & Anchoring', () => {
       handle.destroy();
       root.remove();
       Object.defineProperty(window, 'parent', { configurable: true, value: originalParent });
+      if (originalScrollHeightDesc) {
+        Object.defineProperty(document.documentElement, 'scrollHeight', originalScrollHeightDesc);
+      } else {
+        delete (document.documentElement as unknown as Record<string, unknown>).scrollHeight;
+      }
     }
   });
 });

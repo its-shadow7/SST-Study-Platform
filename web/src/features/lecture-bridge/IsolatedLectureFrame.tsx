@@ -66,6 +66,7 @@ export const IsolatedLectureFrame = React.forwardRef<
     const iframeRef = useRef<HTMLIFrameElement | null>(null);
     const portRef = useRef<MessagePort | null>(null);
     const handshakeCompletedRef = useRef<boolean>(false);
+    const hasPortResizeRef = useRef<boolean>(false);
     const droppedRestoreAcksRef = useRef<number>(0);
     const pendingRestoreBatchesRef = useRef<
       Array<{ remaining: number; anchored: string[]; detached: string[]; timerId?: number }>
@@ -114,6 +115,7 @@ export const IsolatedLectureFrame = React.forwardRef<
         clearPendingRestoreTimers();
         droppedRestoreAcksRef.current = 0;
         handshakeCompletedRef.current = false;
+        hasPortResizeRef.current = false;
         queuedHighlightsRef.current = null;
         pendingJumpAnnotationIdRef.current = null;
         outlineItemsRef.current = [];
@@ -152,6 +154,7 @@ export const IsolatedLectureFrame = React.forwardRef<
       return () => {
         clearPendingRestoreTimers();
         handshakeCompletedRef.current = false;
+        hasPortResizeRef.current = false;
         if (portRef.current) {
           portRef.current.onmessage = null;
           portRef.current.close();
@@ -395,6 +398,7 @@ export const IsolatedLectureFrame = React.forwardRef<
           }
           case 'sst:bridge:resize':
             if (typeof msg.height === 'number' && Number.isFinite(msg.height)) {
+              hasPortResizeRef.current = true;
               setFrameHeight(Math.min(200_000, Math.max(480, Math.ceil(msg.height))));
             }
             break;
@@ -417,7 +421,19 @@ export const IsolatedLectureFrame = React.forwardRef<
         }
 
         if (event.data.type !== 'sst:bridge:ready') {
-          // Reject all non-ready window.message payloads (before and after handshake);
+          // Legacy published lecture bundles emit sst:bridge:resize before MessagePort
+          // attachment and cache lastReportedHeight, suppressing the initial post-init resize.
+          // Accept window-level resize only after handshake and before the first MessagePort resize.
+          if (
+            event.data.type === 'sst:bridge:resize' &&
+            handshakeCompletedRef.current &&
+            !hasPortResizeRef.current &&
+            typeof event.data.height === 'number' &&
+            Number.isFinite(event.data.height)
+          ) {
+            setFrameHeight(Math.min(200_000, Math.max(480, Math.ceil(event.data.height))));
+          }
+          // Reject all other non-ready window.message payloads (before and after handshake);
           // protocol messages must arrive exclusively over the transferred MessagePort.
           return;
         }
@@ -450,6 +466,10 @@ export const IsolatedLectureFrame = React.forwardRef<
           settings: { reducedMotion },
         };
         win.postMessage(initMsg, '*', [channel.port2]);
+        channel.port1.postMessage({
+          type: 'sst:bridge:request_outline',
+          protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        });
         setReadyTimedOut(false);
         setFrameReady(true);
         callbacksRef.current.onFrameReady?.();

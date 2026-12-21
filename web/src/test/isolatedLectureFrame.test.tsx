@@ -211,4 +211,110 @@ describe('IsolatedLectureFrame Sandbox & Bridge Security', () => {
     });
     expect(screen.getByRole('button', { name: /Reload Session/i })).toBeTruthy();
   });
+
+  it('supports legacy post-handshake window resize once, requests outline on init, and disables window resize after port resize', async () => {
+    vi.spyOn(api, 'post').mockResolvedValue({
+      note_id: 'aml-t6-l01',
+      version: 1,
+      entry_url: 'http://127.0.0.1:8001/c/tok/lectures/aml-t6-l01/versions/1/index.html',
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      bridge_protocol_version: BRIDGE_PROTOCOL_VERSION,
+      content_checksum: 'chk-legacy',
+    });
+
+    render(<IsolatedLectureFrame noteId="aml-t6-l01" title="Legacy Resize Lecture" />);
+    const iframe = await screen.findByTitle('Legacy Resize Lecture');
+
+    const sentMsgs: any[] = [];
+    let port: MessagePort | null = null;
+    const fakeWin = {
+      postMessage: (_msg: any, _origin: string, transfer?: Transferable[]) => {
+        if (transfer && transfer[0]) {
+          port = transfer[0] as MessagePort;
+          port.onmessage = (ev) => sentMsgs.push(ev.data);
+          port.start();
+        }
+      },
+    } as unknown as Window;
+    const otherWin = { postMessage: vi.fn() } as unknown as Window;
+    Object.defineProperty(iframe, 'contentWindow', { value: fakeWin, configurable: true });
+
+    // Pre-handshake window resize must be ignored
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: 'null',
+          source: fakeWin,
+          data: { type: 'sst:bridge:resize', protocolVersion: BRIDGE_PROTOCOL_VERSION, height: 3200 },
+        })
+      );
+    });
+    expect(iframe.style.height).toBe('80vh');
+
+    // Handshake via sst:bridge:ready sends request_outline over MessagePort
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: 'null',
+          source: fakeWin,
+          data: { type: 'sst:bridge:ready', protocolVersion: BRIDGE_PROTOCOL_VERSION },
+        })
+      );
+    });
+    await waitFor(() =>
+      expect(sentMsgs.some((m) => m.type === 'sst:bridge:request_outline')).toBe(true)
+    );
+
+    // Wrong origin or wrong source post-handshake resize must be ignored
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: 'https://evil.example',
+          source: fakeWin,
+          data: { type: 'sst:bridge:resize', protocolVersion: BRIDGE_PROTOCOL_VERSION, height: 3300 },
+        })
+      );
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: 'null',
+          source: otherWin,
+          data: { type: 'sst:bridge:resize', protocolVersion: BRIDGE_PROTOCOL_VERSION, height: 3400 },
+        })
+      );
+    });
+    expect(iframe.style.height).toBe('80vh');
+
+    // Valid post-handshake window resize updates height before first MessagePort resize
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: 'null',
+          source: fakeWin,
+          data: { type: 'sst:bridge:resize', protocolVersion: BRIDGE_PROTOCOL_VERSION, height: 4321 },
+        })
+      );
+    });
+    expect(iframe.style.height).toBe('4321px');
+
+    // Once a resize arrives over MessagePort, it takes over and disables window-level fallback
+    await act(async () => {
+      port!.postMessage({
+        type: 'sst:bridge:resize',
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        height: 5555,
+      });
+    });
+    await waitFor(() => expect(iframe.style.height).toBe('5555px'));
+
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: 'null',
+          source: fakeWin,
+          data: { type: 'sst:bridge:resize', protocolVersion: BRIDGE_PROTOCOL_VERSION, height: 9999 },
+        })
+      );
+    });
+    expect(iframe.style.height).toBe('5555px');
+  });
 });

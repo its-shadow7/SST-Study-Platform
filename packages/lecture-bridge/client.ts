@@ -632,11 +632,11 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
 
   let lastReportedHeight = 0;
 
-  const sendHeight = () => {
+  const sendHeight = (force = false) => {
     const height = Math.ceil(
       Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0)
     );
-    if (height > 0 && Math.abs(height - lastReportedHeight) >= 2) {
+    if (height > 0 && (force || Math.abs(height - lastReportedHeight) >= 2)) {
       lastReportedHeight = height;
       send({
         type: 'sst:bridge:resize',
@@ -647,6 +647,8 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
     }
   };
 
+  const onWindowResize = () => sendHeight();
+
   const handleParentMessage = (raw: unknown) => {
     if (!isParentToLectureMessage(raw)) return;
     const msg = raw;
@@ -655,8 +657,8 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
       case 'sst:bridge:init':
         applyThemeToDocument(msg.theme);
         applyReaderSettings(msg.settings);
-        sendOutline(false);
-        sendHeight();
+        sendOutline(true);
+        sendHeight(true);
         break;
       case 'sst:bridge:set_theme':
         applyThemeToDocument(msg.theme);
@@ -878,7 +880,7 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
   }
 
   window.addEventListener('message', onWindowMessage);
-  window.addEventListener('resize', sendHeight);
+  window.addEventListener('resize', onWindowResize);
   document.addEventListener('mouseup', onSelectionUp);
   document.addEventListener('touchend', onSelectionUp);
   rootEl?.addEventListener('click', onRootClick);
@@ -912,13 +914,11 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
     rootEl.querySelectorAll('[data-sst-section-id]').forEach((el) => observer?.observe(el));
   }
 
-  // Announce readiness to parent shell
+  // Announce readiness to parent shell; outline and height are sent after MessagePort init
   send({
     type: 'sst:bridge:ready',
     protocolVersion: BRIDGE_PROTOCOL_VERSION,
   });
-  sendOutline();
-  sendHeight();
 
   return {
     emitInteraction(componentId, eventName, detail) {
@@ -935,7 +935,7 @@ export function initLectureBridge(options: LectureBridgeOptions = {}): LectureBr
     },
     destroy() {
       window.removeEventListener('message', onWindowMessage);
-      window.removeEventListener('resize', sendHeight);
+      window.removeEventListener('resize', onWindowResize);
       document.removeEventListener('mouseup', onSelectionUp);
       document.removeEventListener('touchend', onSelectionUp);
       rootEl?.removeEventListener('click', onRootClick);
